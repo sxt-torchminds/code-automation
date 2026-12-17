@@ -7,3 +7,6 @@ config/clients.json
 __pycache__/
 *.bak*
 tmp-*/
+
+# personal notes
+BUILD-GUIDE.md
