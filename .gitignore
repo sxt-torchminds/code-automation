@@ -1,0 +1,9 @@
+# secrets: never commit
+.env
+secrets/
+config/clients.json
+
+# leftovers
+__pycache__/
+*.bak*
+tmp-*/
