@@ -1,0 +1,76 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/sxt-torchminds/code-automation/contract/result.schema.json",
+  "title": "Stage result (runner to n8n)",
+  "description": "Body the runner POSTs to the request's resume_url, with the header X-Runner-Token. It is sent exactly once per request_id, also when the stage failed, ran past its time limit or was cut short by a restart.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["contract_version", "request_id", "run_id", "stage", "status", "summary", "runner_version", "finished_at"],
+  "properties": {
+    "contract_version": { "const": "1" },
+    "request_id": { "type": "string" },
+    "run_id": { "type": "string" },
+    "stage": { "enum": ["ping", "analyse", "build", "review", "retro"] },
+    "status": {
+      "enum": ["done", "needs_input", "failed"],
+      "description": "done: go on to the next gate. needs_input: a human must answer 'questions', then n8n sends the stage again. failed: see 'error'."
+    },
+    "summary": {
+      "type": "string",
+      "maxLength": 4000,
+      "description": "Plain-language outcome, shown to the human at the gate."
+    },
+    "questions": {
+      "type": "array",
+      "items": { "type": "string", "maxLength": 2000 },
+      "maxItems": 30,
+      "description": "Only with status needs_input."
+    },
+    "branch": {
+      "type": ["string", "null"],
+      "description": "Git branch with the change (build stage)."
+    },
+    "pull_request": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "properties": {
+        "url": { "type": "string" },
+        "number": { "type": "integer" }
+      }
+    },
+    "checks": {
+      "type": "object",
+      "description": "Gate 2 automated checks: name to {\"ok\": true|false, \"summary\": \"...\"}."
+    },
+    "memory_candidates": {
+      "type": "array",
+      "description": "Lessons proposed for the client memory repo (Gate 5)."
+    },
+    "details": {
+      "type": "object",
+      "description": "Stage-specific extra data. ping: {\"reply\": \"pong\", \"delay_seconds\": n}."
+    },
+    "error": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["code", "message", "retryable"],
+      "description": "Only with status failed.",
+      "properties": {
+        "code": {
+          "enum": ["interrupted", "timeout", "stage_error", "invalid_output"],
+          "description": "interrupted: the runner restarted or stopped during the stage. timeout: the watchdog stopped it at timeout_minutes. stage_error: the stage itself failed. invalid_output: the runner produced a result that broke this contract."
+        },
+        "message": { "type": "string", "maxLength": 4000 },
+        "retryable": {
+          "type": "boolean",
+          "description": "true when sending the same stage again (with a new request_id) may succeed."
+        }
+      }
+    },
+    "started_at": { "type": ["string", "null"], "description": "ISO 8601, UTC." },
+    "finished_at": { "type": "string", "description": "ISO 8601, UTC." },
+    "duration_seconds": { "type": ["number", "null"] },
+    "cost_usd": { "type": ["number", "null"], "description": "Claude cost of the stage; null when Claude was not called." },
+    "runner_version": { "type": "string" }
+  }
+}

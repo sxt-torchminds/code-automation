@@ -27,7 +27,7 @@ n8n runs the process, Claude Code does the engineering in a Docker "runner", and
 | `templates/` | Blank FS, TS and run request templates |
 | `runner/` | The Docker service that runs Claude Code for each stage |
 | `egress/` | The proxy that limits which internet sites the runner can reach |
-
+| `n8n/` | The n8n workflows, exported as JSON, so they are versioned with the runner they call |
 | `config/` | Per-client settings: `clients.example.json` (the real `clients.json` is never committed) |
 | `secrets.example/` | Which secret files each machine needs |
 
@@ -36,12 +36,21 @@ n8n runs the process, Claude Code does the engineering in a Docker "runner", and
 | `docker-compose.yml` | The server stack. Identical on the laptop. |
 | `docker-compose.local.yml` | The few laptop-only differences, layered on top |
 
-Coming later: `n8n/` (exported workflows), `evals/` (test set).
+Coming later: `evals/` (test set).
+
+## How n8n and the runner talk
+
+n8n sends `POST http://runner:8000/stage` with its resume URL and waits in a Wait node. The runner answers
+"accepted" at once, works in the background, then posts the result to the resume URL. Both directions carry
+the header `X-Runner-Token`. Formats: `contract/`. Details, crash handling and the watchdog: `runner/README.md`.
+
+n8n joins the runner's private network `code-runner`. That is one addition to the n8n stack's
+`docker-compose.yml` (`n8n-compose`, shared with the SAP UAT workflow), on the laptop and on the server.
 
 ## Start
 
 ```
-docker network create --internal code-runner        # once per machine
+docker network create --internal code-runner        # once per machine, before n8n and this stack start
 docker compose -f docker-compose.yml -f docker-compose.local.yml up -d --build    # laptop
 docker compose up -d --build                                                      # server
 docker compose exec runner python3 /runner/app.py selftest

@@ -23,8 +23,10 @@ services:
         FRAMEWORK_VERSION: ${FRAMEWORK_VERSION:?set FRAMEWORK_VERSION in .env}
     image: code-automation/runner:${FRAMEWORK_VERSION}
     restart: unless-stopped
+    stop_grace_period: 30s                     # time to report running stages to n8n as "interrupted"
     environment:
       FRAMEWORK_VERSION: ${FRAMEWORK_VERSION}
+      MAX_PARALLEL_JOBS: "1"                   # stages run at the same time; more wait in the queue
       TZ: ${GENERIC_TIMEZONE:?set GENERIC_TIMEZONE in .env}
       N8N_PUBLIC_URL: ${N8N_PUBLIC_URL:?set N8N_PUBLIC_URL in .env}   # resume URLs start with this...
       N8N_INTERNAL_URL: http://n8n:5678                              # ...and are called back here
@@ -37,7 +39,7 @@ services:
       no_proxy: localhost,127.0.0.1,n8n,odoo-test-db
     secrets: [claude_credential, runner_token, clients]
     volumes:
-      - work_data:/work                        # one workspace per run, deleted when the run closes
+      - work_data:/work                        # jobs/ (job state, kept 30 days) + one workspace per run
       - claude_data:/home/runner/.claude       # Claude sessions, so --resume works between stages
     networks: [code-runner]                    # internal only: no direct internet
     depends_on:

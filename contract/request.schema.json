@@ -1,0 +1,59 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/sxt-torchminds/code-automation/contract/request.schema.json",
+  "title": "Stage request (n8n to runner)",
+  "description": "Body of POST /stage. The runner answers 202 at once, works in the background and sends a result (result.schema.json) to resume_url. No repository address or credential travels here: the runner looks them up for the client.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["contract_version", "request_id", "run_id", "client", "stage", "resume_url"],
+  "properties": {
+    "contract_version": {
+      "const": "1",
+      "description": "Version of this contract. A breaking change gets a new number."
+    },
+    "request_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$",
+      "description": "Unique per stage attempt, e.g. '<n8n execution id>-build-2'. Sending the same request_id again does not start a second job (idempotency key)."
+    },
+    "run_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$",
+      "description": "One spec from intake to release. Every stage of that spec carries the same run_id."
+    },
+    "client": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{0,39}$",
+      "description": "Client key in config/clients.json, e.g. 'pilot'."
+    },
+    "project": {
+      "type": "string",
+      "maxLength": 200,
+      "description": "Free-text project or ticket name, for people reading the run log."
+    },
+    "category": {
+      "enum": ["enhancement", "report"],
+      "description": "Picks the playbook. Required by the real stages; not used by ping."
+    },
+    "stage": {
+      "enum": ["ping", "analyse", "build", "review", "retro"],
+      "description": "ping is a connection test that does not call Claude."
+    },
+    "resume_url": {
+      "type": "string",
+      "pattern": "^https?://",
+      "maxLength": 2000,
+      "description": "n8n's {{ $execution.resumeUrl }}. Must start with N8N_PUBLIC_URL; the runner calls it back on the internal network."
+    },
+    "timeout_minutes": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 480,
+      "description": "Watchdog limit for this stage. Leave out to use the stage default (runner/README.md)."
+    },
+    "input": {
+      "type": "object",
+      "description": "Stage input: the spec, the human's answers or review feedback. ping takes {\"delay_seconds\": 0-3600}."
+    }
+  }
+}

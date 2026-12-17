@@ -52,6 +52,7 @@ RUN ln -s /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
 # so neither the runner nor the agent can change it.
 RUN mkdir -p /home/runner/.claude /work \
  && chown -R odoo:odoo /home/runner /work
+COPY contract/request.schema.json contract/result.schema.json /runner/contract/
 COPY runner/app.py /runner/app.py
 
 ARG FRAMEWORK_VERSION=dev

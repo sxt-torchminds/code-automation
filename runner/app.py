@@ -1,12 +1,27 @@
 """
 runner: the service that runs Claude Code for the code-automation framework.
 
-Milestone 3 version: health check and self-test only. Stage requests (analyse, build, review, retro)
-are added in Milestone 4.
+Milestone 4 version: health check, self-test, and stage jobs with call-back to n8n. Only the 'ping'
+stage exists yet (a connection test that does not call Claude); analyse, build, review and retro
+come with their playbooks.
 
-  GET  /health     {"ok": true, "version": "..."}          no token; used by the Docker healthcheck
-  POST /selftest   checks Claude, GitHub access per client and the egress allowlist
-                   needs the header  X-Runner-Token: <secrets/runner_token>
+  GET  /health          {"ok": true, ...}                    no token; used by the Docker healthcheck
+  POST /selftest        checks Claude, GitHub access per client and the egress allowlist
+  POST /stage           starts a stage job (contract/request.schema.json); answers 202 at once
+  GET  /jobs/<id>       state and result of one job (for troubleshooting)
+  Every path but /health needs the header  X-Runner-Token: <secrets/runner_token>
+
+How a stage job runs:
+  1. n8n sends POST /stage with its resume URL. The runner checks it against the contract, saves the
+     job to /work/jobs/<request_id>.json and answers 202 (accepted). n8n then waits in a Wait node.
+  2. A worker runs the stage (at most MAX_PARALLEL_JOBS at a time; others queue).
+  3. The result (contract/result.schema.json) is POSTed to the resume URL with X-Runner-Token, so n8n
+     goes on. Failed calls are retried; a result is never lost silently.
+Safety nets:
+  - Watchdog: a stage that runs past its time limit is stopped and reported as failed/timeout.
+  - Restart or crash: a stage that was running is reported as failed/interrupted (on shutdown, or at
+    the next start after a crash); queued jobs are started again; undelivered results are sent again.
+  - Sending the same request_id twice never starts a second job.
 
 Self-test from the command line (inside the container, so no token is needed):
   docker compose exec runner python3 /runner/app.py selftest
@@ -20,16 +35,34 @@ from the container environment, and never written to a log:
 import hmac
 import json
 import os
+import queue
+import re
+import signal
 import subprocess
 import sys
+import threading
 import time
+import urllib.error
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 SECRETS_DIR = os.environ.get("SECRETS_DIR", "/run/secrets")
+CONTRACT_DIR = os.environ.get("CONTRACT_DIR", "/runner/contract")
+JOBS_DIR = os.environ.get("JOBS_DIR", "/work/jobs")
 PORT = int(os.environ.get("PORT", "8000"))
 VERSION = os.environ.get("FRAMEWORK_VERSION", "dev")
+N8N_PUBLIC_URL = os.environ.get("N8N_PUBLIC_URL", "").rstrip("/")
+N8N_INTERNAL_URL = os.environ.get("N8N_INTERNAL_URL", "").rstrip("/")
+MAX_PARALLEL_JOBS = int(os.environ.get("MAX_PARALLEL_JOBS", "1"))
+MAX_QUEUED_JOBS = int(os.environ.get("MAX_QUEUED_JOBS", "20"))
+JOB_RETENTION_DAYS = int(os.environ.get("JOB_RETENTION_DAYS", "30"))
+
+CONTRACT_VERSION = "1"
+MAX_BODY_BYTES = 1_000_000
+STAGE_TIMEOUT_MINUTES = {"ping": 5, "analyse": 30, "build": 120, "review": 45, "retro": 20}
+CALLBACK_RETRY_DELAYS = (0, 5, 15, 60, 300)     # seconds before each try: about 6 minutes in total
+KILL_GRACE_SECONDS = 10                         # SIGTERM first; SIGKILL if still alive after this
 
 # Only these variables reach child processes; secrets are added per call, and only the ones it needs.
 PASS_THROUGH = ("PATH", "LANG", "TZ", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy",
@@ -41,8 +74,11 @@ NOT_ALLOWED_URL = "https://example.com"
 
 def log(event, **fields):
     """One JSON line per event on stdout (read with docker logs). Never pass a secret here."""
-    print(json.dumps({"ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                      "event": event, **fields}), flush=True)
+    print(json.dumps({"ts": now_iso(), "event": event, **fields}, ensure_ascii=False), flush=True)
+
+
+def now_iso():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
 def read_secret(name):
@@ -78,6 +114,63 @@ def base_env():
                DISABLE_AUTOUPDATER="1",
                GIT_TERMINAL_PROMPT="0")
     return env
+
+
+# ---------------------------------------------------------------- contract (JSON Schema)
+
+def load_schema(name):
+    with open(os.path.join(CONTRACT_DIR, name), encoding="utf-8") as f:
+        return json.load(f)
+
+
+_TYPES = {"string": lambda v: isinstance(v, str),
+          "integer": lambda v: isinstance(v, int) and not isinstance(v, bool),
+          "number": lambda v: isinstance(v, (int, float)) and not isinstance(v, bool),
+          "boolean": lambda v: isinstance(v, bool),
+          "object": lambda v: isinstance(v, dict),
+          "array": lambda v: isinstance(v, list),
+          "null": lambda v: v is None}
+
+
+def schema_errors(value, schema, path="$"):
+    """Checks a value against the subset of JSON Schema the contract files use (standard library only).
+    The schema files stay the one source of truth: the runner reads them, it does not copy them."""
+    errors = []
+    if "const" in schema and value != schema["const"]:
+        errors.append(f"{path}: must be {schema['const']!r}")
+    if "enum" in schema and value not in schema["enum"]:
+        errors.append(f"{path}: must be one of: {', '.join(map(str, schema['enum']))}")
+    if "type" in schema:
+        types = schema["type"] if isinstance(schema["type"], list) else [schema["type"]]
+        if not any(_TYPES[t](value) for t in types):
+            return errors + [f"{path}: must be {' or '.join(types)}"]
+    if isinstance(value, str):
+        if len(value) < schema.get("minLength", 0):
+            errors.append(f"{path}: shorter than {schema['minLength']} characters")
+        if "maxLength" in schema and len(value) > schema["maxLength"]:
+            errors.append(f"{path}: longer than {schema['maxLength']} characters")
+        if "pattern" in schema and not re.search(schema["pattern"], value):
+            errors.append(f"{path}: does not match {schema['pattern']}")
+    if _TYPES["number"](value):
+        if "minimum" in schema and value < schema["minimum"]:
+            errors.append(f"{path}: less than {schema['minimum']}")
+        if "maximum" in schema and value > schema["maximum"]:
+            errors.append(f"{path}: more than {schema['maximum']}")
+    if isinstance(value, dict):
+        props = schema.get("properties", {})
+        errors += [f"{path}: '{k}' is required" for k in schema.get("required", []) if k not in value]
+        if schema.get("additionalProperties") is False:
+            errors += [f"{path}: '{k}' is not allowed" for k in value if k not in props]
+        for k, sub in props.items():
+            if k in value:
+                errors += schema_errors(value[k], sub, f"{path}.{k}")
+    if isinstance(value, list):
+        if "maxItems" in schema and len(value) > schema["maxItems"]:
+            errors.append(f"{path}: more than {schema['maxItems']} items")
+        if "items" in schema:
+            for i, item in enumerate(value):
+                errors += schema_errors(item, schema["items"], f"{path}[{i}]")
+    return errors
 
 
 # ---------------------------------------------------------------- self-test
@@ -147,17 +240,308 @@ def selftest():
     return result
 
 
+# ---------------------------------------------------------------- jobs: store, queue, workers
+#
+# Job file /work/jobs/<request_id>.json:  {"request": {...}, "state": ..., "result": {...} or null, ...}
+# state:  queued -> running -> finished -> delivered
+#                                       -> undeliverable   (n8n refused it, or stayed unreachable)
+
+LOCK = threading.RLock()        # guards JOBS, RUNNING and every job file write
+JOBS = {}                       # request_id -> job (all jobs not yet delivered, plus recent ones)
+RUNNING = {}                    # request_id -> subprocess.Popen of the stage's current process
+WORK_QUEUE = queue.Queue()
+STOPPING = threading.Event()
+
+
+class StageError(Exception):
+    """The stage itself failed; the message goes to the human at the gate."""
+
+
+class StageTimeout(Exception):
+    """The watchdog stopped the stage at its time limit."""
+
+
+def job_path(request_id):
+    return os.path.join(JOBS_DIR, f"{request_id}.json")
+
+
+def save_job(job):
+    """Atomic write: a crash leaves either the old file or the new one, never half a file."""
+    path = job_path(job["request"]["request_id"])
+    tmp = f"{path}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(job, f, ensure_ascii=False, indent=1)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def set_state(job, state, **fields):
+    with LOCK:
+        job.update(state=state, updated_at=now_iso(), **fields)
+        save_job(job)
+
+
+def active_count():
+    with LOCK:
+        return sum(1 for j in JOBS.values() if j["state"] in ("queued", "running"))
+
+
+def callback_url(resume_url):
+    """n8n hands out resume URLs on its public address; inside Docker it is reached by service name.
+    Only n8n's own URLs are accepted, so a request can never make the runner call another host."""
+    if not (N8N_PUBLIC_URL and N8N_INTERNAL_URL):
+        return None
+    if resume_url == N8N_PUBLIC_URL or resume_url.startswith(N8N_PUBLIC_URL + "/"):
+        return N8N_INTERNAL_URL + resume_url[len(N8N_PUBLIC_URL):]
+    return None
+
+
+def stage_timeout_seconds(request):
+    return 60 * int(request.get("timeout_minutes") or STAGE_TIMEOUT_MINUTES[request["stage"]])
+
+
+def run_process(job, argv, env, timeout_seconds, cwd=None):
+    """Runs one process of a stage under the watchdog. The process gets its own process group, so a
+    stop also reaches everything it started (Claude Code starts git, python, pre-commit...)."""
+    request_id = job["request"]["request_id"]
+    proc = subprocess.Popen(argv, env=env, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, start_new_session=True)
+    with LOCK:
+        RUNNING[request_id] = proc
+    try:
+        out, err = proc.communicate(timeout=timeout_seconds)
+    except subprocess.TimeoutExpired:
+        stop_process_group(proc)
+        raise StageTimeout(f"stopped by the watchdog after {timeout_seconds // 60} minute(s)")
+    finally:
+        with LOCK:
+            RUNNING.pop(request_id, None)
+    return proc.returncode, out, err
+
+
+def stop_process_group(proc):
+    for sig, wait in ((signal.SIGTERM, KILL_GRACE_SECONDS), (signal.SIGKILL, 5)):
+        try:
+            os.killpg(proc.pid, sig)
+        except ProcessLookupError:
+            break
+        try:
+            proc.communicate(timeout=wait)
+            break
+        except subprocess.TimeoutExpired:
+            continue
+
+
+# ---------------------------------------------------------------- stages
+
+def ping_input_errors(data):
+    delay = data.get("delay_seconds", 0)
+    if not (isinstance(delay, int) and not isinstance(delay, bool) and 0 <= delay <= 3600):
+        return ["$.input.delay_seconds: must be a whole number from 0 to 3600"]
+    return []
+
+
+def run_ping(job):
+    """Connection test: a real child process (so the watchdog and restart handling are exercised
+    exactly as for Claude), but no Claude call and no cost."""
+    request = job["request"]
+    delay = request.get("input", {}).get("delay_seconds", 0)
+    code, out, err = run_process(job, ["sh", "-c", 'sleep "$1" && echo pong', "ping", str(delay)],
+                                 base_env(), stage_timeout_seconds(request))
+    if code != 0:
+        raise StageError(f"ping process ended with code {code}: {err.strip()[-300:]}")
+    return {"status": "done", "summary": "pong", "details": {"reply": out.strip(), "delay_seconds": delay}}
+
+
+# stage -> (input check, run). Stages not listed are part of the contract but not built yet.
+STAGES = {"ping": (ping_input_errors, run_ping)}
+
+
+# ---------------------------------------------------------------- job life cycle
+
+def make_result(job, fields):
+    request = job["request"]
+    started = job.get("started_at")
+    finished = now_iso()
+    duration = None
+    if started:
+        duration = round((datetime.fromisoformat(finished) - datetime.fromisoformat(started)).total_seconds(), 1)
+    result = {"contract_version": CONTRACT_VERSION, "request_id": request["request_id"],
+              "run_id": request["run_id"], "stage": request["stage"], "started_at": started,
+              "finished_at": finished, "duration_seconds": duration, "cost_usd": None,
+              "runner_version": VERSION, **fields}
+    errors = schema_errors(result, RESULT_SCHEMA)
+    if errors:
+        log("invalid_result", request_id=request["request_id"], errors=errors[:10])
+        result = {k: result[k] for k in ("contract_version", "request_id", "run_id", "stage", "started_at",
+                                         "finished_at", "duration_seconds", "cost_usd", "runner_version")}
+        result.update(status="failed", summary="The runner produced a result that breaks the contract.",
+                      error={"code": "invalid_output", "message": "; ".join(errors[:10]), "retryable": False})
+    return result
+
+
+def failure(code, message, retryable):
+    return {"status": "failed", "summary": message,
+            "error": {"code": code, "message": message[:4000], "retryable": retryable}}
+
+
+def finish(job, fields):
+    """Stores the result once, then sends it. A job already finished (e.g. by shutdown) is left alone."""
+    with LOCK:
+        if job["state"] != "running":
+            return
+        result = make_result(job, fields)
+        set_state(job, "finished", result=result)
+    log("job_finished", request_id=job["request"]["request_id"], stage=job["request"]["stage"],
+        status=result["status"], error=(result.get("error") or {}).get("code"),
+        seconds=result["duration_seconds"])
+    threading.Thread(target=deliver, args=(job,), daemon=True).start()
+
+
+def run_job(job):
+    request = job["request"]
+    set_state(job, "running", started_at=now_iso())
+    log("job_started", request_id=request["request_id"], run_id=request["run_id"], stage=request["stage"],
+        client=request["client"], timeout_minutes=stage_timeout_seconds(request) // 60)
+    try:
+        fields = STAGES[request["stage"]][1](job)
+    except StageTimeout as e:
+        fields = failure("timeout", f"The stage ran past its time limit and was stopped: {e}.", True)
+    except StageError as e:
+        fields = failure("stage_error", str(e), False)
+    except Exception as e:                                   # a bug in the runner: report it, keep serving
+        log("job_crashed", request_id=request["request_id"], error=repr(e)[:500])
+        fields = failure("stage_error", f"Runner error: {e!r}"[:4000], True)
+    if STOPPING.is_set():
+        return                                               # shutdown() reports this job as interrupted
+    finish(job, fields)
+
+
+def worker():
+    while True:
+        request_id = WORK_QUEUE.get()
+        if STOPPING.is_set():
+            return
+        with LOCK:
+            job = JOBS.get(request_id)
+        if job and job["state"] == "queued":
+            run_job(job)
+
+
+def deliver(job, retry_delays=CALLBACK_RETRY_DELAYS, timeout=30):
+    """POSTs the result to n8n's resume URL. 2xx: n8n went on. 4xx: n8n will never accept it (the
+    execution was stopped, already resumed, or its wait limit passed). Other errors are retried."""
+    request = job["request"]
+    url = callback_url(request["resume_url"])
+    body = json.dumps(job["result"], ensure_ascii=False).encode("utf-8")
+    last_error = "no attempt made"
+    if url is None:                                          # N8N_PUBLIC_URL changed since the job came in
+        retry_delays, last_error = (), f"resume_url does not start with N8N_PUBLIC_URL ({N8N_PUBLIC_URL})"
+    for attempt, delay in enumerate(retry_delays, start=1):
+        if delay:
+            time.sleep(delay)
+        req = urllib.request.Request(url, data=body, method="POST", headers={
+            "Content-Type": "application/json", "X-Runner-Token": read_secret("runner_token")})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                status = resp.status
+        except urllib.error.HTTPError as e:
+            status, last_error = e.code, f"HTTP {e.code}"
+        except Exception as e:
+            status, last_error = None, str(e)[:300]
+        if status and 200 <= status < 300:
+            set_state(job, "delivered", delivered_at=now_iso())
+            log("callback_sent", request_id=request["request_id"], attempt=attempt, http_status=status)
+            return True
+        if status and 400 <= status < 500 and status not in (408, 429):
+            break
+        log("callback_retry", request_id=request["request_id"], attempt=attempt, error=last_error)
+    set_state(job, "undeliverable", last_error=last_error)
+    log("callback_gave_up", request_id=request["request_id"], error=last_error,
+        hint="n8n did not take the result; see the job with GET /jobs/<request_id>")
+    return False
+
+
+def recover():
+    """At start-up, finish what the previous runner process left behind (restart, crash or power loss)."""
+    os.makedirs(JOBS_DIR, exist_ok=True)
+    cutoff = datetime.now(timezone.utc) - timedelta(days=JOB_RETENTION_DAYS)
+    to_deliver, to_queue = [], []
+    for name in sorted(os.listdir(JOBS_DIR)):
+        path = os.path.join(JOBS_DIR, name)
+        if name.endswith(".tmp"):
+            os.remove(path)                                  # half-written by a crash; the old file is intact
+            continue
+        if not name.endswith(".json"):
+            continue
+        try:
+            with open(path, encoding="utf-8") as f:
+                job = json.load(f)
+            request_id = job["request"]["request_id"]
+        except Exception as e:
+            log("job_file_unreadable", file=name, error=str(e)[:200])
+            continue
+        state = job["state"]
+        if state in ("delivered", "undeliverable"):
+            if datetime.fromisoformat(job["updated_at"]) < cutoff:
+                os.remove(path)
+                continue
+        JOBS[request_id] = job
+        if state == "queued":
+            to_queue.append(job)
+        elif state == "running":
+            # the runner stopped without reporting this job (crash or power loss)
+            finish(job, failure("interrupted", "The runner stopped unexpectedly (crash or power loss) while "
+                                               "this stage was running. Send the stage again.", True))
+            log("job_interrupted", request_id=request_id, found="at start-up")
+        elif state == "finished":
+            to_deliver.append(job)
+    for job in sorted(to_queue, key=lambda j: j["accepted_at"]):
+        WORK_QUEUE.put(job["request"]["request_id"])
+        log("job_requeued", request_id=job["request"]["request_id"])
+    for job in to_deliver:
+        threading.Thread(target=deliver, args=(job,), daemon=True).start()
+
+
+def shutdown(signum, frame):
+    """docker stop / restart: report running stages as interrupted before the container goes away.
+    Queued jobs stay queued on disk and start again with the next runner process."""
+    STOPPING.set()
+    log("stopping", signal=signal.Signals(signum).name)
+    with LOCK:
+        running = [j for j in JOBS.values() if j["state"] == "running"]
+        procs = list(RUNNING.values())
+        for job in running:
+            job["result"] = make_result(job, failure(
+                "interrupted", "The runner was stopped or restarted while this stage was running. "
+                               "Send the stage again.", True))
+            set_state(job, "finished")
+    for proc in procs:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    for job in running:
+        log("job_interrupted", request_id=job["request"]["request_id"], found="at shutdown")
+        deliver(job, retry_delays=(0,), timeout=5)           # one quick try; otherwise retried at next start
+    log("stopped")
+    os._exit(0)
+
+
 # ---------------------------------------------------------------- HTTP service
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "code-automation-runner"
     sys_version = ""
 
-    def reply(self, status, body):
+    def reply(self, status, body, headers=None):
         data = json.dumps(body, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
         self.end_headers()
         self.wfile.write(data)
 
@@ -167,24 +551,87 @@ class Handler(BaseHTTPRequestHandler):
         return bool(expected) and hmac.compare_digest(given.encode(), expected.encode())
 
     def do_GET(self):
-        if self.path.rstrip("/") == "/health":
-            return self.reply(200, {"ok": True, "version": VERSION})
+        path = self.path.rstrip("/")
+        if path == "/health":
+            with LOCK:
+                states = [j["state"] for j in JOBS.values()]
+            return self.reply(200, {"ok": True, "version": VERSION,
+                                    "jobs": {"running": states.count("running"), "queued": states.count("queued")}})
+        if not self.authorised():
+            return self.reply(401, {"error": "missing or wrong X-Runner-Token"})
+        if path.startswith("/jobs/"):
+            request_id = path[len("/jobs/"):]
+            with LOCK:
+                job = JOBS.get(request_id)
+            if job is None:
+                return self.reply(404, {"error": f"no job '{request_id}'"})
+            return self.reply(200, {k: job.get(k) for k in ("state", "accepted_at", "started_at", "updated_at",
+                                                            "last_error", "result")})
         self.reply(404, {"error": "not found"})
 
     def do_POST(self):
         if not self.authorised():
             return self.reply(401, {"error": "missing or wrong X-Runner-Token"})
-        if self.path.rstrip("/") == "/selftest":
+        path = self.path.rstrip("/")
+        if path == "/selftest":
             return self.reply(200, selftest())
+        if path == "/stage":
+            return self.post_stage()
         self.reply(404, {"error": "not found"})
+
+    def post_stage(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        if length > MAX_BODY_BYTES:
+            return self.reply(413, {"error": f"body larger than {MAX_BODY_BYTES} bytes"})
+        try:
+            request = json.loads(self.rfile.read(length) or b"null")
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return self.reply(400, {"error": "body is not valid JSON"})
+        errors = schema_errors(request, REQUEST_SCHEMA)
+        if errors:
+            return self.reply(400, {"error": "request breaks the contract", "details": errors})
+        stage = request["stage"]
+        if stage not in STAGES:
+            return self.reply(501, {"error": f"stage '{stage}' is not available in runner {VERSION} yet"})
+        errors = STAGES[stage][0](request.get("input", {}))
+        if request["client"] not in load_clients():
+            errors.append(f"$.client: '{request['client']}' is not in clients.json")
+        if callback_url(request["resume_url"]) is None:
+            errors.append(f"$.resume_url: must start with N8N_PUBLIC_URL ({N8N_PUBLIC_URL or 'not set'})")
+        if errors:
+            return self.reply(400, {"error": "request breaks the contract", "details": errors})
+        request_id = request["request_id"]
+        with LOCK:
+            existing = JOBS.get(request_id)
+            if existing:                                     # a retry of a request already taken: no second job
+                return self.reply(202, {"accepted": True, "duplicate": True, "request_id": request_id,
+                                        "state": existing["state"]})
+            if active_count() >= MAX_QUEUED_JOBS:
+                return self.reply(503, {"error": "runner queue is full; try again later"},
+                                  headers={"Retry-After": "60"})
+            if STOPPING.is_set():
+                return self.reply(503, {"error": "runner is stopping"}, headers={"Retry-After": "30"})
+            job = {"request": request, "state": "queued", "result": None,
+                   "accepted_at": now_iso(), "started_at": None}
+            JOBS[request_id] = job
+            set_state(job, "queued")
+            position = active_count()
+        WORK_QUEUE.put(request_id)
+        log("job_accepted", request_id=request_id, run_id=request["run_id"], stage=stage,
+            client=request["client"], position=position)
+        self.reply(202, {"accepted": True, "duplicate": False, "request_id": request_id, "position": position})
 
     def log_message(self, fmt, *args):
         if self.path.rstrip("/") != "/health":            # the healthcheck runs every 30 s: keep logs readable
             log("http", client=self.client_address[0], message=fmt % args)
 
 
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+
+
 def startup_check():
-    """Stop at once, with a clear reason, when a secret is missing or malformed. Values are never shown."""
+    """Stop at once, with a clear reason, when a secret or setting is missing. Values are never shown."""
     problems = []
     for name in ("claude_credential", "runner_token", "clients"):
         try:
@@ -198,10 +645,16 @@ def startup_check():
                 check()
             except Exception as e:
                 problems.append(str(e))
+    for name in ("N8N_PUBLIC_URL", "N8N_INTERNAL_URL"):
+        if not os.environ.get(name):
+            problems.append(f"environment variable {name} is not set")
     if problems:
         log("startup_failed", problems=problems)
         sys.exit(1)
 
+
+REQUEST_SCHEMA = load_schema("request.schema.json")
+RESULT_SCHEMA = load_schema("result.schema.json")
 
 if __name__ == "__main__":
     if sys.argv[1:] == ["selftest"]:
@@ -209,5 +662,10 @@ if __name__ == "__main__":
         print(json.dumps(outcome, indent=2))
         sys.exit(0 if outcome["ok"] else 1)
     startup_check()
-    log("started", port=PORT, version=VERSION)
-    ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
+    signal.signal(signal.SIGTERM, shutdown)
+    signal.signal(signal.SIGINT, shutdown)
+    for _ in range(MAX_PARALLEL_JOBS):
+        threading.Thread(target=worker, daemon=True).start()
+    recover()
+    log("started", port=PORT, version=VERSION, max_parallel_jobs=MAX_PARALLEL_JOBS)
+    Server(("0.0.0.0", PORT), Handler).serve_forever()

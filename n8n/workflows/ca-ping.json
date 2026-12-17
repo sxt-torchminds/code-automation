@@ -1,0 +1,98 @@
+{
+  "name": "CA – ping",
+  "nodes": [
+    {
+      "parameters": {},
+      "id": "4f0c2a8e-1b5d-4c6e-9a1f-0d2b3c4e5f60",
+      "name": "Start ping",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [0, 0]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            { "id": "a1", "name": "client", "value": "pilot", "type": "string" },
+            { "id": "a2", "name": "delay_seconds", "value": 5, "type": "number" },
+            { "id": "a3", "name": "timeout_minutes", "value": 5, "type": "number" }
+          ]
+        },
+        "options": {}
+      },
+      "id": "5a1d3b9f-2c6e-4d7f-8b2a-1e3c4d5f6a71",
+      "name": "Ping settings",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [220, 0],
+      "notes": "delay_seconds: how long the runner's test process sleeps before answering pong (0-3600).\ntimeout_minutes: the watchdog limit. Set delay 120 + timeout 1 to see a timeout."
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://runner:8000/stage",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({\n  contract_version: \"1\",\n  request_id: $execution.id + \"-ping\",\n  run_id: \"ping-\" + $execution.id,\n  client: $json.client,\n  stage: \"ping\",\n  resume_url: $execution.resumeUrl,\n  timeout_minutes: $json.timeout_minutes,\n  input: { delay_seconds: $json.delay_seconds }\n}) }}",
+        "options": { "timeout": 30000 }
+      },
+      "id": "6b2e4c0a-3d7f-4e8a-9c3b-2f4d5e6a7b82",
+      "name": "Send to runner",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [440, 0],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "notes": "Credential: Header Auth \"Code runner\" (X-Runner-Token). The runner answers 202 at once. Retrying is safe: the same request_id never starts a second job."
+    },
+    {
+      "parameters": {
+        "resume": "webhook",
+        "httpMethod": "POST",
+        "incomingAuthentication": "headerAuth",
+        "limitWaitTime": true,
+        "limitType": "afterTimeInterval",
+        "resumeAmount": 15,
+        "resumeUnit": "minutes",
+        "options": {}
+      },
+      "id": "7c3f5d1b-4e8a-4f9b-8d4c-3a5e6f7b8c93",
+      "name": "Wait for runner",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [660, 0],
+      "webhookId": "0e5c7a2d-9b4f-4c1e-8a6d-5f7b9c1d3e24",
+      "notes": "Credential: the same Header Auth \"Code runner\", so only the runner can wake this workflow up. The wait limit (15 min) must be longer than timeout_minutes + about 6 minutes of call-back retries."
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            { "id": "b1", "name": "status", "value": "={{ $json.body ? $json.body.status : 'no reply: wait limit reached' }}", "type": "string" },
+            { "id": "b2", "name": "summary", "value": "={{ $json.body?.summary ?? '' }}", "type": "string" },
+            { "id": "b3", "name": "error_code", "value": "={{ $json.body?.error?.code ?? '' }}", "type": "string" },
+            { "id": "b4", "name": "seconds", "value": "={{ $json.body?.duration_seconds ?? '' }}", "type": "string" },
+            { "id": "b5", "name": "runner_version", "value": "={{ $json.body?.runner_version ?? '' }}", "type": "string" }
+          ]
+        },
+        "options": {}
+      },
+      "id": "8d4a6e2c-5f9b-4a0c-9e5d-4b6f7a8c9d04",
+      "name": "Result",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [880, 0]
+    }
+  ],
+  "connections": {
+    "Start ping": { "main": [[{ "node": "Ping settings", "type": "main", "index": 0 }]] },
+    "Ping settings": { "main": [[{ "node": "Send to runner", "type": "main", "index": 0 }]] },
+    "Send to runner": { "main": [[{ "node": "Wait for runner", "type": "main", "index": 0 }]] },
+    "Wait for runner": { "main": [[{ "node": "Result", "type": "main", "index": 0 }]] }
+  },
+  "settings": { "executionOrder": "v1" },
+  "pinData": {}
+}
