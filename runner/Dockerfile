@@ -1,0 +1,68 @@
+# syntax=docker/dockerfile:1
+# Runner image: Odoo 20 (the exact image the Gate 2 checks run against) + Claude Code + git + GitHub CLI.
+# Build context = repository root (see docker-compose.yml).
+# Every base image and tool version is pinned: change a pin only on purpose, then re-run the self-test.
+
+# ---- Stage 1: Node.js and Claude Code, from the official Node image (no install script piped to bash) ----
+FROM node:22-bookworm-slim@sha256:bb1bfa8eeb0ecbb463fc52f1b689d147b73f53cc57ab6cf0d22eb27504e27070 AS node
+ARG CLAUDE_CODE_VERSION=2.1.351
+RUN npm install -g @anthropic-ai/claude-code@${CLAUDE_CODE_VERSION} && npm cache clean --force
+
+# ---- Stage 2: the runner ----
+FROM odoo:20.0@sha256:6db78f0b6876775dca62bd693b847e589b0c6b9c49ff5dea3a805c0f614d0655
+
+USER root
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    DISABLE_AUTOUPDATER=1 \
+    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 \
+    HOME=/home/runner
+
+# git (repos), pandoc (FS/TS documents to markdown), tini (clean process handling), GitHub CLI (pull requests)
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl git pandoc python3-venv tini \
+ && curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg -o /usr/share/keyrings/githubcli.gpg \
+ && echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/githubcli.gpg] https://cli.github.com/packages stable main" \
+      > /etc/apt/sources.list.d/github-cli.list \
+ && apt-get update \
+ && apt-get install -y --no-install-recommends gh \
+ && rm -rf /var/lib/apt/lists/*
+
+# Gate 2 tools, each in its own virtual environment, so the system Python that Odoo runs on is never changed
+# (pip into the system Python would replace packages Odoo depends on):
+#  - pre-commit: fully isolated; it only runs the lint hooks
+#  - coverage: sees the system packages (--system-site-packages) so it can run Odoo; it has no dependencies
+#    of its own, so nothing Odoo uses is shadowed
+RUN python3 -m venv /opt/venvs/pre-commit \
+ && /opt/venvs/pre-commit/bin/pip install --no-cache-dir pre-commit==4.7.0 \
+ && python3 -m venv --system-site-packages /opt/venvs/coverage \
+ && /opt/venvs/coverage/bin/pip install --no-cache-dir coverage==7.18.0 \
+ && ln -s /opt/venvs/pre-commit/bin/pre-commit /usr/local/bin/pre-commit \
+ && ln -s /opt/venvs/coverage/bin/coverage /usr/local/bin/coverage
+
+# Node.js + Claude Code from stage 1
+COPY --from=node /usr/local/bin/node /usr/local/bin/node
+COPY --from=node /usr/local/lib/node_modules /usr/local/lib/node_modules
+RUN ln -s /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
+ && ln -s /usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe /usr/local/bin/claude \
+ && claude --version
+
+# Folders the runner writes to belong to the unprivileged "odoo" user. The service code belongs to root,
+# so neither the runner nor the agent can change it.
+RUN mkdir -p /home/runner/.claude /work \
+ && chown -R odoo:odoo /home/runner /work
+COPY runner/app.py /runner/app.py
+
+ARG FRAMEWORK_VERSION=dev
+ENV FRAMEWORK_VERSION=${FRAMEWORK_VERSION}
+LABEL org.opencontainers.image.title="code-automation runner" \
+      org.opencontainers.image.version="${FRAMEWORK_VERSION}"
+
+USER odoo
+WORKDIR /home/runner
+EXPOSE 8000
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+  CMD python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4)"
+ENTRYPOINT ["/usr/bin/tini", "--"]
+CMD ["python3", "/runner/app.py"]

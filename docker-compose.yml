@@ -1,0 +1,76 @@
+# code-automation stack: the SERVER file. Keep it identical on the laptop;
+# laptop-only differences go in docker-compose.local.yml.
+#
+#   Server:  docker compose up -d --build
+#   Laptop:  docker compose -f docker-compose.yml -f docker-compose.local.yml up -d --build
+#
+# Once per host, before the first start:
+#   1. docker network create --internal code-runner      (shared with n8n; no internet access)
+#   2. .env from .env.example; secret files as listed in secrets.example/README.md
+name: code-automation
+
+x-logging: &logging
+  driver: json-file
+  options: { max-size: "20m", max-file: "5" }
+
+services:
+  # Runs Claude Code for each stage of a run. n8n reaches it at http://runner:8000 (no published port).
+  runner:
+    build:
+      context: .
+      dockerfile: runner/Dockerfile
+      args:
+        FRAMEWORK_VERSION: ${FRAMEWORK_VERSION:?set FRAMEWORK_VERSION in .env}
+    image: code-automation/runner:${FRAMEWORK_VERSION}
+    restart: unless-stopped
+    environment:
+      FRAMEWORK_VERSION: ${FRAMEWORK_VERSION}
+      TZ: ${GENERIC_TIMEZONE:?set GENERIC_TIMEZONE in .env}
+      N8N_PUBLIC_URL: ${N8N_PUBLIC_URL:?set N8N_PUBLIC_URL in .env}   # resume URLs start with this...
+      N8N_INTERNAL_URL: http://n8n:5678                              # ...and are called back here
+      # All internet traffic goes through the egress proxy (allowlist); internal names go direct
+      HTTPS_PROXY: http://egress:3128
+      https_proxy: http://egress:3128
+      HTTP_PROXY: http://egress:3128
+      http_proxy: http://egress:3128
+      NO_PROXY: localhost,127.0.0.1,n8n,odoo-test-db
+      no_proxy: localhost,127.0.0.1,n8n,odoo-test-db
+    secrets: [claude_credential, runner_token, clients]
+    volumes:
+      - work_data:/work                        # one workspace per run, deleted when the run closes
+      - claude_data:/home/runner/.claude       # Claude sessions, so --resume works between stages
+    networks: [code-runner]                    # internal only: no direct internet
+    depends_on:
+      egress: { condition: service_started }
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    mem_limit: 6g
+    cpus: 3
+    pids_limit: 1024
+    logging: *logging
+
+  # The runner's only way to the internet: allows the hosts in egress/allowlist.txt, refuses the rest.
+  egress:
+    build: ./egress
+    image: code-automation/egress:${FRAMEWORK_VERSION}
+    restart: unless-stopped
+    networks: [code-runner, internet]
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    mem_limit: 256m
+    logging: *logging
+
+secrets:
+  claude_credential: { file: ./secrets/claude_credential }
+  runner_token:      { file: ./secrets/runner_token }
+  clients:           { file: ./config/clients.json }
+
+volumes:
+  work_data:
+  claude_data:
+
+networks:
+  code-runner:            # shared with n8n, created once per host (see top of file)
+    external: true
+    name: code-runner
+  internet: {}            # only the egress proxy is on a network with internet access

@@ -1,0 +1,9 @@
+# LOCAL OVERRIDE for this laptop, layered on top of the unchanged server docker-compose.yml.
+#   Start:  docker compose -f docker-compose.yml -f docker-compose.local.yml up -d --build
+#   Stop:   docker compose -f docker-compose.yml -f docker-compose.local.yml down
+# Only what cannot or should not be the same as on the server is changed here.
+
+services:
+  runner:
+    mem_limit: 4g        # leave memory for the other local stacks (n8n, SAP UAT)
+    cpus: 2

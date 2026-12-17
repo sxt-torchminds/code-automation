@@ -28,7 +28,24 @@ n8n runs the process, Claude Code does the engineering in a Docker "runner", and
 | `runner/` | The Docker service that runs Claude Code for each stage |
 | `egress/` | The proxy that limits which internet sites the runner can reach |
 
-Coming later: `docker-compose.yml` (server) and `docker-compose.local.yml` (laptop), `n8n/` (exported workflows), `evals/` (test set).
+| `config/` | Per-client settings: `clients.example.json` (the real `clients.json` is never committed) |
+| `secrets.example/` | Which secret files each machine needs |
+
+| File | Purpose |
+|---|---|
+| `docker-compose.yml` | The server stack. Identical on the laptop. |
+| `docker-compose.local.yml` | The few laptop-only differences, layered on top |
+
+Coming later: `n8n/` (exported workflows), `evals/` (test set).
+
+## Start
+
+```
+docker network create --internal code-runner        # once per machine
+docker compose -f docker-compose.yml -f docker-compose.local.yml up -d --build    # laptop
+docker compose up -d --build                                                      # server
+docker compose exec runner python3 /runner/app.py selftest
+```
 
 ## Related repositories
 
@@ -41,6 +58,6 @@ Each client has its own two private repositories, never shared with another clie
 
 ## Rules
 
-- Secrets (API keys, tokens, passwords) are never committed. They live in `secrets/` and `config/clients.json`, which git ignores.
+- Secrets (API keys, tokens, passwords) are never committed. They live in `secrets/` and `config/clients.json`, which git ignores (see `secrets.example/README.md`).
 - Copy `.env.example` to `.env` on each machine and fill in the values.
 - The server always runs a tagged version (`v1.0.0`, `v1.1.0` …), never an untagged commit.
