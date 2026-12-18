@@ -48,7 +48,7 @@
     },
     "details": {
       "type": "object",
-      "description": "Stage-specific extra data. ping: {\"reply\": \"pong\", \"delay_seconds\": n}."
+      "description": "Stage-specific extra data. ping: {\"reply\": \"pong\", \"delay_seconds\": n}. analyse: {\"module\", \"ts_draft\", \"acceptance_criteria\"}. retro: {\"ts_asbuilt\"}. Simulated results carry \"simulated\": true."
     },
     "error": {
       "type": "object",

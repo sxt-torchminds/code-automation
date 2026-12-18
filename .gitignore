@@ -8,5 +8,6 @@ __pycache__/
 *.bak*
 tmp-*/
 
-# personal notes
+# personal notes and session handoffs (local only)
 BUILD-GUIDE.md
+NEXT-SESSION.md

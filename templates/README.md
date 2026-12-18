@@ -9,4 +9,7 @@ Blank templates for the documents a run starts from. Required fields keep the in
 | `BRS` | Business requirements: goal and the client's terms (optional) |
 | `run-request` | Client, project, system, version, category, repository and branch |
 
+`examples/FS-SAL-07-credit-limit.md` is a complete sample FS (the design document's worked example). Use it to
+test a run when no real specification is at hand.
+
 Every template needs requirement IDs, acceptance criteria, sample data and non-functional needs (volume, speed, languages).

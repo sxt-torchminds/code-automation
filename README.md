@@ -15,7 +15,7 @@ n8n runs the process, Claude Code does the engineering in a Docker "runner", and
 6. **Review:** a second agent reviews the change and opens a pull request.
 7. **Gate 3 (human):** review and merge the pull request.
 8. **Retro:** as-built TS and proposed memories.
-9. **Gate 5 (human):** keep, edit or reject each memory.
+9. **Gate 5 (human):** keep or reject each proposed memory (editing and changing its level come in Milestone 7).
 
 ## Repository layout
 
@@ -43,6 +43,9 @@ Coming later: `evals/` (test set).
 n8n sends `POST http://runner:8000/stage` with its resume URL and waits in a Wait node. The runner answers
 "accepted" at once, works in the background, then posts the result to the resume URL. Both directions carry
 the header `X-Runner-Token`. Formats: `contract/`. Details, crash handling and the watchdog: `runner/README.md`.
+
+The workflows, the gate emails and the run log (`ca_runs`) are described in `n8n/README.md`.
+On the laptop, gate emails go to Mailpit (http://localhost:8025), defined in `docker-compose.local.yml`.
 
 n8n joins the runner's private network `code-runner`. That is one addition to the n8n stack's
 `docker-compose.yml` (`n8n-compose`, shared with the SAP UAT workflow), on the laptop and on the server.

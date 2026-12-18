@@ -1,0 +1,388 @@
+{
+  "id": "caSetup000000001",
+  "name": "CA – setup",
+  "nodes": [
+    {
+      "parameters": {},
+      "id": "8bbdd774-18e0-5b32-b6a7-def48ecc846d",
+      "name": "Run setup",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        0
+      ],
+      "notes": "Run once per n8n instance (laptop and server). Safe to run again: nothing is overwritten."
+    },
+    {
+      "parameters": {
+        "resource": "table",
+        "operation": "create",
+        "tableName": "ca_runs",
+        "columns": {
+          "column": [
+            {
+              "name": "run_id",
+              "type": "string"
+            },
+            {
+              "name": "client",
+              "type": "string"
+            },
+            {
+              "name": "project",
+              "type": "string"
+            },
+            {
+              "name": "category",
+              "type": "string"
+            },
+            {
+              "name": "mode",
+              "type": "string"
+            },
+            {
+              "name": "status",
+              "type": "string"
+            },
+            {
+              "name": "stage",
+              "type": "string"
+            },
+            {
+              "name": "requested_by",
+              "type": "string"
+            },
+            {
+              "name": "approver",
+              "type": "string"
+            },
+            {
+              "name": "fs_file",
+              "type": "string"
+            },
+            {
+              "name": "ts_file",
+              "type": "string"
+            },
+            {
+              "name": "rounds_analyse",
+              "type": "number"
+            },
+            {
+              "name": "rounds_build",
+              "type": "number"
+            },
+            {
+              "name": "gate1",
+              "type": "string"
+            },
+            {
+              "name": "gate2",
+              "type": "string"
+            },
+            {
+              "name": "gate3",
+              "type": "string"
+            },
+            {
+              "name": "gate5",
+              "type": "string"
+            },
+            {
+              "name": "branch",
+              "type": "string"
+            },
+            {
+              "name": "pr_url",
+              "type": "string"
+            },
+            {
+              "name": "summary",
+              "type": "string"
+            },
+            {
+              "name": "cost_usd",
+              "type": "number"
+            },
+            {
+              "name": "pending_gate",
+              "type": "string"
+            },
+            {
+              "name": "gate_token",
+              "type": "string"
+            },
+            {
+              "name": "gate_page",
+              "type": "string"
+            },
+            {
+              "name": "resume_url",
+              "type": "string"
+            },
+            {
+              "name": "n8n_execution",
+              "type": "string"
+            },
+            {
+              "name": "started_at",
+              "type": "date"
+            },
+            {
+              "name": "finished_at",
+              "type": "date"
+            }
+          ]
+        },
+        "options": {
+          "createIfNotExists": true
+        }
+      },
+      "id": "aa8938f7-6d67-5cd5-9623-d7ae3a35adc9",
+      "name": "Create ca_runs",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        240,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "table",
+        "operation": "create",
+        "tableName": "ca_settings",
+        "columns": {
+          "column": [
+            {
+              "name": "approver_email",
+              "type": "string"
+            },
+            {
+              "name": "sender_email",
+              "type": "string"
+            },
+            {
+              "name": "n8n_url",
+              "type": "string"
+            },
+            {
+              "name": "max_rounds",
+              "type": "number"
+            }
+          ]
+        },
+        "options": {
+          "createIfNotExists": true
+        }
+      },
+      "id": "2dad82c5-cc04-5fd4-be49-0706762b0714",
+      "name": "Create ca_settings",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        480,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "row",
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "ca_settings"
+        },
+        "returnAll": false,
+        "limit": 1
+      },
+      "id": "ee4c2292-00e6-5ed3-8a5c-2cd16eab4a13",
+      "name": "Read settings",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        720,
+        0
+      ],
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "5450cbbf-bcf1-580c-bf54-a7cf0e4376cc",
+              "leftValue": "={{ $json.approver_email }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "empty",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      },
+      "id": "f402d2ce-7495-5617-9c24-7766a45aacec",
+      "name": "No settings yet?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        960,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "row",
+        "operation": "insert",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "ca_settings"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "approver_email": "approver@code-automation.test",
+            "sender_email": "code-automation@code-automation.test",
+            "n8n_url": "http://localhost:5679",
+            "max_rounds": "={{ 3 }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "approver_email",
+              "displayName": "approver_email",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "sender_email",
+              "displayName": "sender_email",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "n8n_url",
+              "displayName": "n8n_url",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "max_rounds",
+              "displayName": "max_rounds",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "id": "b3460733-57f4-570f-82c2-4d7e81191dfc",
+      "name": "Insert default settings",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        1200,
+        -100
+      ],
+      "notes": "Laptop defaults (Mailpit catches every address). On the server, edit the row in Data tables > ca_settings: the real approver email, the sender address and the public n8n URL."
+    }
+  ],
+  "connections": {
+    "Run setup": {
+      "main": [
+        [
+          {
+            "node": "Create ca_runs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create ca_runs": {
+      "main": [
+        [
+          {
+            "node": "Create ca_settings",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create ca_settings": {
+      "main": [
+        [
+          {
+            "node": "Read settings",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read settings": {
+      "main": [
+        [
+          {
+            "node": "No settings yet?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "No settings yet?": {
+      "main": [
+        [
+          {
+            "node": "Insert default settings",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "active": false,
+  "pinData": {}
+}

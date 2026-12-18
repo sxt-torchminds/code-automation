@@ -3,7 +3,31 @@
 #   Stop:   docker compose -f docker-compose.yml -f docker-compose.local.yml down
 # Only what cannot or should not be the same as on the server is changed here.
 
+x-logging: &logging
+  driver: json-file
+  options: { max-size: "20m", max-file: "5" }
+
 services:
   runner:
     mem_limit: 4g        # leave memory for the other local stacks (n8n, SAP UAT)
     cpus: 2
+
+  # Test mailbox, laptop only: catches every gate email n8n sends, so nothing leaves this machine.
+  # Read the emails at http://localhost:8025 . n8n reaches it as mailpit:1025 (credential "Gate mail").
+  # The server has no mailpit: there "Gate mail" points at the real SMTP server.
+  mailpit:
+    image: axllent/mailpit:v1.35.1@sha256:1f1a10999bb1ff72519f4d2693b1e08d878dd90f3beeb6abb5ecf1889f960721
+    restart: unless-stopped
+    environment:
+      MP_MAX_MESSAGES: "1000"            # keeps the newest 1000 emails; it never relays mail onwards
+      TZ: ${GENERIC_TIMEZONE}
+    ports:
+      - "127.0.0.1:8025:8025"            # web inbox, this laptop only; SMTP (1025) is not published
+    networks: [code-runner, mailpit-ui]
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    mem_limit: 128m
+    logging: *logging
+
+networks:
+  mailpit-ui: {}         # publishing a port needs a non-internal network; code-runner is internal

@@ -1,9 +1,9 @@
 """
 runner: the service that runs Claude Code for the code-automation framework.
 
-Milestone 4 version: health check, self-test, and stage jobs with call-back to n8n. Only the 'ping'
-stage exists yet (a connection test that does not call Claude); analyse, build, review and retro
-come with their playbooks.
+Milestone 5 version: health check, self-test, and stage jobs with call-back to n8n. The 'ping' stage
+is a connection test that does not call Claude. analyse, build, review and retro exist only as
+simulations (request field "simulate", see simulate.py) until their playbooks come in Milestone 6.
 
   GET  /health          {"ok": true, ...}                    no token; used by the Docker healthcheck
   POST /selftest        checks Claude, GitHub access per client and the egress allowlist
@@ -47,6 +47,8 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import simulate
+
 SECRETS_DIR = os.environ.get("SECRETS_DIR", "/run/secrets")
 CONTRACT_DIR = os.environ.get("CONTRACT_DIR", "/runner/contract")
 JOBS_DIR = os.environ.get("JOBS_DIR", "/work/jobs")
@@ -63,6 +65,7 @@ MAX_BODY_BYTES = 1_000_000
 STAGE_TIMEOUT_MINUTES = {"ping": 5, "analyse": 30, "build": 120, "review": 45, "retro": 20}
 CALLBACK_RETRY_DELAYS = (0, 5, 15, 60, 300)     # seconds before each try: about 6 minutes in total
 KILL_GRACE_SECONDS = 10                         # SIGTERM first; SIGKILL if still alive after this
+SIMULATED_SECONDS = 2                           # a simulated stage answers after this pause
 
 # Only these variables reach child processes; secrets are added per call, and only the ones it needs.
 PASS_THROUGH = ("PATH", "LANG", "TZ", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy",
@@ -354,7 +357,16 @@ def run_ping(job):
     return {"status": "done", "summary": "pong", "details": {"reply": out.strip(), "delay_seconds": delay}}
 
 
-# stage -> (input check, run). Stages not listed are part of the contract but not built yet.
+def run_simulated(job):
+    """Test runs: a sample result from simulate.py after a short pause, through the same job machinery
+    (queue, job file, call-back) as a real stage. No Claude call, no repository access, no cost."""
+    request = job["request"]
+    time.sleep(SIMULATED_SECONDS)
+    return simulate.run(request, load_clients()[request["client"]]["code_repo"])
+
+
+# stage -> (input check, run). Stages not listed are part of the contract but not built yet;
+# with "simulate" in the request they are answered by run_simulated.
 STAGES = {"ping": (ping_input_errors, run_ping)}
 
 
@@ -402,10 +414,11 @@ def finish(job, fields):
 def run_job(job):
     request = job["request"]
     set_state(job, "running", started_at=now_iso())
+    simulated = bool(request.get("simulate")) and request["stage"] not in STAGES
     log("job_started", request_id=request["request_id"], run_id=request["run_id"], stage=request["stage"],
-        client=request["client"], timeout_minutes=stage_timeout_seconds(request) // 60)
+        client=request["client"], timeout_minutes=stage_timeout_seconds(request) // 60, simulated=simulated)
     try:
-        fields = STAGES[request["stage"]][1](job)
+        fields = run_simulated(job) if simulated else STAGES[request["stage"]][1](job)
     except StageTimeout as e:
         fields = failure("timeout", f"The stage ran past its time limit and was stopped: {e}.", True)
     except StageError as e:
@@ -591,9 +604,10 @@ class Handler(BaseHTTPRequestHandler):
         if errors:
             return self.reply(400, {"error": "request breaks the contract", "details": errors})
         stage = request["stage"]
-        if stage not in STAGES:
-            return self.reply(501, {"error": f"stage '{stage}' is not available in runner {VERSION} yet"})
-        errors = STAGES[stage][0](request.get("input", {}))
+        if stage not in STAGES and not request.get("simulate"):
+            return self.reply(501, {"error": f"stage '{stage}' is not available in runner {VERSION} yet "
+                                             "(only as a simulation: add \"simulate\")"})
+        errors = STAGES[stage][0](request.get("input", {})) if stage in STAGES else []
         if request["client"] not in load_clients():
             errors.append(f"$.client: '{request['client']}' is not in clients.json")
         if callback_url(request["resume_url"]) is None:

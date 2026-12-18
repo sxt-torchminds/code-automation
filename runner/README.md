@@ -7,6 +7,7 @@ n8n calls it over HTTP inside Docker (`http://runner:8000`); no port is publishe
 |---|---|
 | `Dockerfile` | Builds the image: Odoo 20 base, Claude Code, git, GitHub CLI, pandoc, pre-commit, coverage, plus the contract files (later also the playbooks and adapters) |
 | `app.py` | Small web service, Python standard library only (endpoints below) |
+| `simulate.py` | Sample results for test runs (request field `simulate`), used until the real stages exist |
 
 ## Endpoints
 
@@ -60,7 +61,12 @@ Job files are kept 30 days after delivery (`JOB_RETENTION_DAYS`), then deleted a
 | Stage | Status | Does |
 |---|---|---|
 | `ping` | built | Connection test. Runs a child process that sleeps `input.delay_seconds` (0 to 3600), then answers `pong`. No Claude call, no cost |
-| `analyse`, `build`, `review`, `retro` | Milestones 5 and 6 | Run Claude Code with the category's playbook |
+| `analyse`, `build`, `review`, `retro` | simulation only; real in Milestone 6 | Run Claude Code with the category's playbook |
+
+**Simulation.** A request with `"simulate": "done" | "needs_input" | "failed"` gets a realistic sample result
+of that kind after 2 seconds, through the same queue, job file and call-back as a real stage. It calls no AI,
+touches no repository and costs nothing. Every simulated result carries `details.simulated: true` and
+"(simulated)" in its summary. Without `simulate`, a stage that is not built yet is refused with `501`.
 
 Each run will get its own workspace `/work/<run-id>/` with only that client's code and memory, deleted when the run closes.
 

@@ -54,6 +54,10 @@
     "input": {
       "type": "object",
       "description": "Stage input: the spec, the human's answers or review feedback. ping takes {\"delay_seconds\": 0-3600}."
+    },
+    "simulate": {
+      "enum": ["done", "needs_input", "failed"],
+      "description": "Test runs only. The runner answers with a realistic sample result of this kind within seconds, without calling Claude or touching any repository (no cost). Used to test the workflow and its gates."
     }
   }
 }
