@@ -141,7 +141,7 @@ def spec_doc(kind="FS", path=SPEC, name=None):
 def start(mode, project, **over):
     doc, _ = spec_doc()
     body = {"client": "pilot", "project": project, "category": "enhancement", "priority": "normal",
-            "base_branch": "main", "mode": mode, "requested_by": "requester@code-automation.test", "documents": [doc]}
+            "mode": mode, "requested_by": "requester@code-automation.test", "documents": [doc]}
     body.update(over)
     code, text = http("POST", f"{N8N}/webhook/{P}/runs", body, {"X-CA-Token": CA_TOKEN})
     check(code == 202, f"intake answered {code}: {text[:300]}")
@@ -197,7 +197,10 @@ def decide(run_id, gate, fields, nth=-1, expect=200):
     check(code == 200, f"{run_id}: decision page for {gate} answered {code}")
     check("<form" in page and "Code automation" in page, f"{run_id}: decision page for {gate} has no form")
     q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(link).query))
-    code, page = http("POST", link.split("?")[0], form={**q, **fields})
+    # like a browser: preselected choices are sent unless the test picks another
+    preset = {k: html.unescape(v) for k, v in
+              re.findall(r'<input type="radio" name="([^"]+)" value="([^"]*)"[^>]*\bchecked', page)}
+    code, page = http("POST", link.split("?")[0], form={**q, **preset, **fields})
     check(code == expect, f"{run_id}: answering {gate} gave {code}, expected {expect}: {strip(page)[:300]}")
     return link, page
 
@@ -255,6 +258,7 @@ def close(run_id):
 def t_happy():
     """All gates by the decision pages: questions-free path, Gate 4 released, one lesson kept (edited)."""
     run = start("sim-pass", "Happy path")
+    check(run_row(run)["base_branch"] == "main", "no base branch given, but the run did not use the client's default")
     started = mails(run, "Your run has started")
     check(started, "no 'run started' email")
     wait_for(run, "waiting: Gate 1")
@@ -537,10 +541,91 @@ def t_expiry():
     check(mails(run, "Nobody answered Gate 1"), "no expiry email")
 
 
-SCENARIOS = {f.__name__[2:]: f for f in [t_happy, t_questions_reject, t_build_loops, t_round_limit, t_gate2_fail,
+def t_form():
+    """The generated intake forms: no base branch field; run mode on the laptop form only; the API takes a branch."""
+    for target in ("laptop", "server"):
+        wf = json.load(open(os.path.join(ROOT, "n8n", "workflows", target, "ca-code-run.json"), encoding="utf-8"))
+        form = next(n for n in wf["nodes"] if n["type"] == "n8n-nodes-base.formTrigger")
+        names = [f["fieldName"] for f in form["parameters"]["formFields"]["values"]]
+        check("base_branch" not in names, f"{target} form still asks for the base branch")
+        check(("mode" in names) == (target == "laptop"), f"{target} form: run mode field {'missing' if target == 'laptop' else 'shown'}")
+        check(any(f["fieldLabel"] == "Project name" for f in form["parameters"]["formFields"]["values"]), "no 'Project name' field")
+    run = start("sim-pass", "Own base branch", base_branch="release/16.0")
+    check(run_row(run)["base_branch"] == "release/16.0", "the API's base branch was not used")
+    close(run)
+
+
+def runner_request(request_id):
+    """The stage request the runner received."""
+    return runner_job(request_id)["request"]
+
+
+def runner_job(request_id):
+    """The runner's job file for a stage request (waits up to 60 s for it to arrive)."""
+    end = time.time() + 60
+    while True:
+        out = subprocess.run(["docker", "exec", RUNNER_CONTAINER, "cat", f"/work/jobs/{request_id}.json"],
+                             capture_output=True, text=True)
+        if out.returncode == 0 and out.stdout.strip():
+            return json.loads(out.stdout)
+        check(time.time() < end, f"the runner has no job {request_id}")
+        time.sleep(2)
+
+
+def t_category():
+    """'Not sure': the agent suggests the category, Gate 1 shows why and preselects it, the approver changes it, and the
+    build is sent the confirmed category. A chosen category is shown as the requester's, with the agent's view."""
+    run = start("sim-pass", "Sales report by region", category="auto")
+    check(runner_request(f"{run}-analyse-1")["category"] == "auto", "analyse was not told the category is open")
+    row = wait_for(run, "waiting: Gate 1")
+    check(row["category"] == "report", f"after analyse the category is {row['category']!r}, expected the suggestion 'report'")
+    _, link = decision_link(run, "gate1")
+    _, page = http("GET", link)
+    check("suggested by the agent" in strip(page), "Gate 1 does not say the agent suggested the category")
+    check(re.search(r'name="category" value="Report"[^>]*checked', page), "the suggested category is not preselected")
+    decide(run, "gate1", {"decision": "Approve", "category": "Enhancement", "comment": "It changes behaviour."})
+    row = wait_for(run, "waiting: Gate 3")
+    check(row["category"] == "enhancement", f"after Gate 1 the category is {row['category']!r}")
+    check("(category: Enhancement)" in row["gate1"], f"Gate 1 record lacks the category: {row['gate1']}")
+    k = kinds(run)
+    check(("category suggested", "analyse", "", "report") in k, f"no 'category suggested' event: {k}")
+    check(("category changed", "", "gate1", "enhancement") in k, f"no 'category changed' event: {k}")
+    check(runner_request(f"{run}-build-1")["category"] == "enhancement", "the build was not sent the confirmed category")
+    close(run)
+    own = start("sim-pass", "Delivery slip report", category="report")
+    wait_for(own, "waiting: Gate 1")
+    _, page = http("GET", decision_link(own, "gate1")[1])
+    check("chosen by the requester; the agent agrees" in strip(page), "a chosen category is not shown as the requester's")
+    close(own)
+
+
+def t_priority():
+    """The runner is busy: a high-priority stage that arrives later starts before a waiting low-priority one."""
+    busy = start("sim-slow", "Priority: keeps the runner busy")
+    end = time.time() + 60
+    while runner_job(f"{busy}-analyse-1")["state"] != "running":
+        check(time.time() < end, "the busy stage never started")
+        time.sleep(1)
+    low = start("sim-pass", "Priority: low, arrived first", priority="low")
+    check(runner_job(f"{low}-analyse-1")["state"] == "queued", "the low-priority stage did not wait")
+    high = start("sim-pass", "Priority: high, arrived second", priority="high")
+    check(runner_job(f"{high}-analyse-1")["state"] == "queued", "the high-priority stage did not wait")
+    wait_for(low, "waiting: Gate 1", timeout=240)
+    wait_for(high, "waiting: Gate 1", timeout=60)
+    lo, hi = runner_job(f"{low}-analyse-1"), runner_job(f"{high}-analyse-1")
+    check(hi["accepted_at"] >= lo["accepted_at"], "the test sent the stages in the wrong order")
+    check(hi["started_at"] < lo["started_at"], f"high started {hi['started_at']}, low started {lo['started_at']}: not by priority")
+    wait_for(busy, "waiting: Retry", timeout=240)
+    decide(busy, "retry", {"decision": "Stop"})
+    wait_for(busy, "failed: analyse")
+    close(low)
+    close(high)
+
+
+SCENARIOS = {f.__name__[2:]: f for f in [t_form, t_category, t_happy, t_questions_reject, t_build_loops, t_round_limit, t_gate2_fail,
                                          t_retry, t_slow, t_live_refused, t_security, t_github, t_stopped,
-                                         t_large_spec, t_reminders, t_expiry]}
-ALONE = {"expiry"}     # changes a setting, so it runs after the others
+                                         t_large_spec, t_reminders, t_priority, t_expiry]}
+ALONE = {"priority", "expiry"}     # priority needs the runner to itself; expiry changes a setting
 
 
 def run_one(name):

@@ -16,7 +16,10 @@ the job file keeps only their metadata.
 How a stage job runs:
   1. n8n sends POST /stage with its resume URL. The runner checks it against the contract, saves the
      job to /work/jobs/<request_id>.json and answers 202 (accepted). n8n then waits in a Wait node.
-  2. A worker runs the stage (at most MAX_PARALLEL_JOBS at a time; others queue).
+  2. A worker runs the stage (at most MAX_PARALLEL_JOBS at a time; others queue). A free worker takes the
+     waiting job with the highest priority (high, normal, low), the oldest first among equals. A job that has
+     waited PRIORITY_AGING_MINUTES moves up one level, so a low-priority job is never stuck behind a stream
+     of high ones. A running job is never interrupted for a higher one.
   3. The result (contract/result.schema.json) is POSTed to the resume URL with X-Runner-Token, so n8n
      goes on. Failed calls are retried; a result is never lost silently.
 Safety nets:
@@ -62,6 +65,8 @@ N8N_PUBLIC_URL = os.environ.get("N8N_PUBLIC_URL", "").rstrip("/")
 N8N_INTERNAL_URL = os.environ.get("N8N_INTERNAL_URL", "").rstrip("/")
 MAX_PARALLEL_JOBS = int(os.environ.get("MAX_PARALLEL_JOBS", "1"))
 MAX_QUEUED_JOBS = int(os.environ.get("MAX_QUEUED_JOBS", "20"))
+PRIORITY_AGING_MINUTES = int(os.environ.get("PRIORITY_AGING_MINUTES", "60"))
+PRIORITY_RANK = {"high": 0, "normal": 1, "low": 2}
 JOB_RETENTION_DAYS = int(os.environ.get("JOB_RETENTION_DAYS", "30"))
 
 CONTRACT_VERSION = "1"
@@ -259,7 +264,8 @@ def selftest():
 LOCK = threading.RLock()        # guards JOBS, RUNNING and every job file write
 JOBS = {}                       # request_id -> job (all jobs not yet delivered, plus recent ones)
 RUNNING = {}                    # request_id -> subprocess.Popen of the stage's current process
-WORK_QUEUE = queue.Queue()
+WAITING = []                    # request_ids of queued jobs; a worker takes the best one (see next_job)
+WAITING_CHANGED = threading.Condition()
 STOPPING = threading.Event()
 
 
@@ -475,9 +481,36 @@ def run_job(job):
     finish(job, fields)
 
 
+def enqueue(request_id):
+    with WAITING_CHANGED:
+        WAITING.append(request_id)
+        WAITING_CHANGED.notify()
+
+
+def queue_key(job, now):
+    """Smaller runs first: the priority level (raised one level per PRIORITY_AGING_MINUTES waited), then age."""
+    accepted = datetime.fromisoformat(job["accepted_at"])
+    waited_minutes = (now - accepted).total_seconds() / 60
+    level = PRIORITY_RANK.get(job["request"].get("priority"), PRIORITY_RANK["normal"])
+    return max(0, level - int(waited_minutes // max(1, PRIORITY_AGING_MINUTES))), accepted
+
+
+def next_job():
+    """Blocks until a job waits, then removes and returns the one to run next."""
+    with WAITING_CHANGED:
+        while not WAITING:
+            WAITING_CHANGED.wait()
+        now = datetime.now(timezone.utc)
+        with LOCK:
+            jobs = {rid: JOBS.get(rid) for rid in WAITING}
+        best = min(WAITING, key=lambda rid: queue_key(jobs[rid], now) if jobs[rid] else (-1, now))
+        WAITING.remove(best)
+        return best
+
+
 def worker():
     while True:
-        request_id = WORK_QUEUE.get()
+        request_id = next_job()
         if STOPPING.is_set():
             return
         with LOCK:
@@ -555,7 +588,7 @@ def recover():
         elif state == "finished":
             to_deliver.append(job)
     for job in sorted(to_queue, key=lambda j: j["accepted_at"]):
-        WORK_QUEUE.put(job["request"]["request_id"])
+        enqueue(job["request"]["request_id"])
         log("job_requeued", request_id=job["request"]["request_id"])
     for job in to_deliver:
         threading.Thread(target=deliver, args=(job,), daemon=True).start()
@@ -676,7 +709,7 @@ class Handler(BaseHTTPRequestHandler):
             JOBS[request_id] = job
             set_state(job, "queued")
             position = active_count()
-        WORK_QUEUE.put(request_id)
+        enqueue(request_id)
         log("job_accepted", request_id=request_id, run_id=request["run_id"], stage=stage,
             client=request["client"], position=position)
         self.reply(202, {"accepted": True, "duplicate": False, "request_id": request_id, "position": position})

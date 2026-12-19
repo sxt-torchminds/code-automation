@@ -32,12 +32,12 @@
       "description": "The project name, for people reading the run log and for the memory repo folder."
     },
     "category": {
-      "enum": ["enhancement", "report"],
-      "description": "Picks the playbook. Required by the real stages; not used by ping."
+      "enum": ["enhancement", "report", "auto"],
+      "description": "Picks the playbook. auto: the requester left it to the agent, so analyse decides which category fits and reports it in details.category; Gate 1 confirms it and later stages get the confirmed value. Required by the real stages; not used by ping."
     },
     "priority": {
       "enum": ["low", "normal", "high"],
-      "description": "From the intake form. The runner may use it to order its queue."
+      "description": "From the intake form. The runner's queue starts high before normal before low (oldest first among equals; long waits move up)."
     },
     "base_branch": {
       "type": "string",

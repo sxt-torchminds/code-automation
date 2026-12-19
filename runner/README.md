@@ -31,6 +31,9 @@ Answers of `POST /stage`: `202` accepted (also for a repeated `request_id`, with
    `/work/<run_id>/spec/<kind>-<name>` (the request then keeps only their name, size and SHA-256), saves the request to
    `/work/jobs/<request_id>.json` and answers `202`.
 2. A worker runs the stage. `MAX_PARALLEL_JOBS` (in `docker-compose.yml`) run at the same time; the rest queue.
+   A free worker takes the waiting stage with the highest `priority` (high, normal, low), the oldest first among
+   equals. A stage that has waited `PRIORITY_AGING_MINUTES` (default 60) moves up one level, so low-priority work
+   is never stuck behind a stream of high-priority work. A running stage is never interrupted.
 3. The result (`contract/result.schema.json`) is posted to the resume URL with `X-Runner-Token`.
    The n8n Wait node checks that token, so nothing else can wake the workflow.
 

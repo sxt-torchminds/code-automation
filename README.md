@@ -7,9 +7,9 @@ n8n runs the process, Claude Code does the engineering in a Docker "runner", and
 
 ## How a run works
 
-1. **Intake:** a form in n8n (or the Intake API) with the client, category, priority, base branch and the FS (TS, BRS optional).
+1. **Intake:** a form in n8n (or the Intake API) with the client, project name, category, priority and the FS (TS, BRS optional). The run starts from the client's default branch.
 2. **Analyse:** the agent checks the spec and asks questions; the approver answers them by email.
-3. **Gate 1 (human):** approve the technical spec and acceptance criteria, or reject it with what must change.
+3. **Gate 1 (human):** approve the technical spec and acceptance criteria, or reject it with what must change, and confirm the category (the requester's choice, or the agent's suggestion when the requester was not sure).
 4. **Build:** failing tests first, then code until they pass.
 5. **Gate 2 (automatic):** lint, install, tests, coverage, no core changes.
 6. **Review:** a second agent reviews the change and opens a pull request.

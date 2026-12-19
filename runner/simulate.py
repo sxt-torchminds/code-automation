@@ -62,6 +62,14 @@ def received(request):
     return lines
 
 
+def suggest_category(request):
+    """Which category the spec fits (simulated: a report when the project name says so)."""
+    fits = "report" if "report" in request.get("project", "").lower() else "enhancement"
+    why = ("The specification asks for a printed or listed output, so it is a report (simulated)." if fits == "report"
+           else "The specification changes how an existing business flow behaves, so it is an enhancement (simulated).")
+    return {"value": fits, "reason": why}
+
+
 def analyse(request, outcome):
     project = request.get("project", "")
     if outcome == "needs_input":
@@ -89,6 +97,7 @@ def analyse(request, outcome):
                        f"{len(docs)} document{'s' if len(docs) != 1 else ''} read (simulated).",
             "session_id": f"sim-{request['run_id']}-analyse",
             "details": {"simulated": True, "module": module, "ts_draft": "\n".join(lines),
+                        "category": suggest_category(request),
                         "acceptance_criteria": acs,
                         "documents": [{k: d[k] for k in ("kind", "name", "bytes", "sha256")} for d in docs]}}
 

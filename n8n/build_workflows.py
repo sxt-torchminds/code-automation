@@ -112,7 +112,7 @@ TABLES = {
 }
 COLTYPE = {t: dict(cols) for t, cols in TABLES.items()}
 # ca_runs columns the state machine recomputes at every step (the row is a projection of the run's history)
-STATE_COLUMNS = ["status", "stage", "rounds_analyse", "rounds_build", "gate1", "gate2", "gate3", "gate4",
+STATE_COLUMNS = ["status", "stage", "category", "rounds_analyse", "rounds_build", "gate1", "gate2", "gate3", "gate4",
                  "gate5", "branch", "pr_url", "commit", "session_id", "summary", "cost_usd", "pending_gate",
                  "gate_token", "gate_page", "resume_url", "pending_since", "gate_expires_at", "reminded_at",
                  "finished_at"]
@@ -132,6 +132,16 @@ def client_repos():
                 if len(parts) >= 2:
                     out[key] = f"{parts[0]}/{parts[1]}"
             return out
+    return {}
+
+
+def client_branches():
+    """client key -> the branch a run starts from when the request names none (clients.json default_branch)."""
+    for name in ("clients.json", "clients.example.json"):
+        path = os.path.join(ROOT, "config", name)
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as f:
+                return {k: (c.get("default_branch") or "main") for k, c in json.load(f).items()}
     return {}
 
 
@@ -201,12 +211,13 @@ function toDT(v) {
   const d = DateTime.fromJSDate(new Date(s));
   return d.isValid ? d : null;
 }
+const catLabel = (c) => c === 'auto' ? 'Not sure yet (the agent suggests one)' : cap(c);
 const when = (v) => { const d = toDT(v); return d ? d.setZone($now.zone).toFormat('d LLL yyyy, HH:mm') : ''; };
 const runFacts = (r) => factsTable([
   ['Run', `<strong>${esc(r.run_id)}</strong>`],
   ['Project', esc(r.project)],
   ['Client', esc(r.client)],
-  ['Category', esc(cap(r.category))],
+  ['Category', esc(catLabel(r.category))],
   ['Priority', esc(cap(r.priority))],
   ['Requested by', esc(r.requested_by)],
   ['Mode', r.mode === 'live' ? badge('Live', C.ok, C.ok_soft) : badge('Test: sample results, no AI, no cost', C.warn, C.warn_soft)],
@@ -696,7 +707,7 @@ const PAST = { Approve: 'approved', Reject: 'rejected', Merged: 'merged', 'Chang
   'Closed without merging': 'closed without merging', Released: 'released', 'UAT failed': 'UAT failed', Retry: 'retry', Stop: 'stopped' };
 answer.label = PAST[main] ?? (lessons.length ? `${kept.length} of ${lessons.length} kept` : 'answered');
 const comment = answer.comment || answer.answers || '';
-answer.record = `${answer.label} ${$now.toFormat('yyyy-MM-dd HH:mm')} by ${gatePage.recipient} (decision page)${answer.defects != null ? ` (UAT defects: ${answer.defects})` : ''}${comment ? ': ' + comment.replace(/\s+/g, ' ').slice(0, 300) : ''}`;
+answer.record = `${answer.label} ${$now.toFormat('yyyy-MM-dd HH:mm')} by ${gatePage.recipient} (decision page)${answer.category ? ` (category: ${answer.category})` : ''}${answer.defects != null ? ` (UAT defects: ${answer.defects})` : ''}${comment ? ': ' + comment.replace(/\s+/g, ' ').slice(0, 300) : ''}`;
 // n8n calls itself: same container, internal port (the stored URL carries the public host)
 const resume = String(row.resume_url).replace(/^https?:\/\/[^/]+/, 'http://127.0.0.1:5678');
 return [{ json: { ok: true, answer, gate: b.gate, run_id: row.run_id, token: b.token, resume,
@@ -794,6 +805,15 @@ const ev = (kind, f = {}) => events.push({ run_id: run.run_id, at: now, kind, st
   detail: String(f.detail ?? '').slice(0, 4000) });
 const sendsOf = (stage, all = steps) => all.filter((s) => s.action === 'stage' && s.stage === stage);
 const doneOf = (stage) => results.filter((r) => r.stage === stage && r.body?.status === 'done').at(-1)?.body;
+// The category picks the playbook. The requester chooses it or leaves it to the agent ('auto'); analyse reports
+// what it thinks (details.category); the Gate 1 approver confirms or changes it. The latest of these counts.
+function categoryNow() {
+  const fromGate1 = decisions.filter((d) => d.gate === 'gate1' && d.answer?.category).at(-1)?.answer.category;
+  if (fromGate1) return { value: fromGate1.toLowerCase(), source: 'gate1' };
+  const suggested = doneOf('analyse')?.details?.category;
+  if (run.category === 'auto' && ['enhancement', 'report'].includes(suggested?.value)) return { value: suggested.value, source: 'agent', reason: suggested.reason ?? '' };
+  return { value: run.category, source: 'requester', agent: suggested };
+}
 
 function simulateFor(stage, attempt) {
   if (run.mode === 'live') return undefined;
@@ -832,7 +852,7 @@ function toStage(stage, cause, extra) {
       : `The ${stage} stage needed more than ${run.max_rounds} rounds (max_rounds in ca_settings). Read the comments in the decisions below, then start a new run.` });
   }
   const request = { contract_version: '1', request_id: `${run.run_id}-${stage}-${attempt}`, run_id: run.run_id,
-    client: run.client, project: run.project, category: run.category, priority: run.priority,
+    client: run.client, project: run.project, category: categoryNow().value, priority: run.priority,
     base_branch: run.base_branch, requested_by: run.requested_by, stage,
     input: cause === 'retry' ? (sendsOf(stage).at(-1)?.request?.input ?? {}) : stageInput(stage, extra) };
   const simulate = simulateFor(stage, attempt);
@@ -880,7 +900,10 @@ if (inp.kind === 'start') {
   } else if (b.status === 'failed') {
     next = retryOrFail(b.error?.message ?? b.summary, b.error?.retryable === true);
   } else if (st === 'analyse') {
-    next = toGate('gate1', { stage: st, summary: b.summary, ts_draft: b.details?.ts_draft ?? '', documents: b.details?.documents ?? [] });
+    const cat = categoryNow(), said = b.details?.category;
+    if (said?.value) ev('category suggested', { stage: st, outcome: said.value, actor: 'agent', detail: said.reason ?? '' });
+    next = toGate('gate1', { stage: st, summary: b.summary, ts_draft: b.details?.ts_draft ?? '', documents: b.details?.documents ?? [],
+      category: cat.value, category_source: cat.source, category_reason: said?.reason ?? '', category_agent: said?.value ?? '' });
   } else if (st === 'review') {
     const build = doneOf('build');
     next = toGate('gate3', { stage: st, summary: b.summary, pr_url: b.pull_request?.url ?? '', branch: b.branch ?? build?.branch ?? '',
@@ -900,6 +923,8 @@ if (inp.kind === 'start') {
       : toFinish('expired', { gate: g, reason: `${GATE_NAMES[g] ?? g} was not answered within ${run.expiry_hours} hours, so the run was closed.` });
   } else {
     ev('gate decided', { gate: g, stage: inp.ctx?.stage ?? '', outcome: a.label, actor: a.actor ?? '', detail: a.comment || a.answers || '' });
+    if (g === 'gate1' && a.category && a.category.toLowerCase() !== inp.ctx?.category)
+      ev('category changed', { gate: g, outcome: a.category.toLowerCase(), actor: a.actor ?? '', detail: `${inp.ctx?.category ?? ''} → ${a.category.toLowerCase()}` });
     if (g === 'questions') next = toStage(inp.ctx.stage, 'answers');
     else if (g === 'gate1') next = a.decision === 'Approve' ? toStage('build', 'Gate 1 approved') : toStage('analyse', 'Gate 1 rejected');
     else if (g === 'gate3') {
@@ -935,6 +960,7 @@ const finishStatus = { done: 'done', closed: 'closed: not merged', expired: `exp
 const row = {
   status: next.action === 'stage' ? STATUS[next.stage] : next.action === 'gate' ? `waiting: ${GATE_NAMES[next.gate]}` : finishStatus,
   stage: all.filter((s) => s.action === 'stage').at(-1)?.stage ?? 'analyse',
+  category: categoryNow().value,
   rounds_analyse: rounds('analyse'), rounds_build: rounds('build'),
   gate1: gateHist('gate1'), gate3: gateHist('gate3'), gate4: gateHist('gate4'), gate5: gateHist('gate5'),
   gate2: lastBuild ? `${lastBuild.status === 'done' && Object.values(lastBuild.checks).every((c) => c.ok) ? 'passed' : 'failed'} ${DateTime.fromISO(builds.at(-1).at).toFormat('yyyy-MM-dd HH:mm')}: ${checksText(lastBuild.checks)}` : '',
@@ -965,10 +991,19 @@ if (gate === 'questions') {
     submit: 'Send the answers', button: 'Answer the questions' };
 } else if (gate === 'gate1') {
   const docs = (ctx.documents ?? []).map((d) => `${esc(d.kind)}: ${esc(d.name)} (${Math.round(d.bytes / 1024)} KB)`).join('<br>');
+  const catSource = ctx.category_source === 'agent' ? `suggested by the agent: ${ctx.category_reason || 'no reason given'}`
+    : ctx.category_source === 'gate1' ? 'set at an earlier Gate 1'
+    : ctx.category_agent && ctx.category_agent !== ctx.category
+      ? `chosen by the requester, but the agent thinks it is ${cap(ctx.category_agent)}: ${ctx.category_reason || 'no reason given'}`
+      : 'chosen by the requester' + (ctx.category_agent ? '; the agent agrees' : '');
   page = { kicker: 'Gate 1 · specification', title: 'Approve the technical specification',
     intro: 'Check the draft below and its acceptance criteria. Approve it to start the build, or reject it with what must change; the agent then writes a new draft.',
-    content_html: callout(esc(ctx.summary), C.accent, C.accent_soft) + (docs ? factsTable([['Documents read', docs]]) + '<div style="height:12px"></div>' : '') + md(ctx.ts_draft),
+    content_html: callout(esc(ctx.summary), C.accent, C.accent_soft)
+      + factsTable([['Category', `<strong>${esc(catLabel(ctx.category))}</strong> · ${esc(catSource)}`], ...(docs ? [['Documents read', docs]] : [])])
+      + '<div style="height:12px"></div>' + md(ctx.ts_draft),
     fields: [{ name: 'decision', type: 'radio', label: 'Decision', options: ['Approve', 'Reject'], required: true },
+      { name: 'category', type: 'radio', label: 'Category', options: ['Enhancement', 'Report'], value: cap(ctx.category), required: true,
+        hint: 'Confirm the category or change it. It picks the playbook (rules, checklist and tests) the build follows.' },
       { name: 'comment', type: 'textarea', label: 'Comment', placeholder: 'What must change? (required when you reject)', required_if: { field: 'decision', values: ['Reject'] } }],
     submit: 'Submit the decision', button: 'Review and decide' };
 } else if (gate === 'gate3') {
@@ -1015,7 +1050,7 @@ const expires = $now.plus({ hours: run.expiry_hours });
 const html = emailHtml({
   preheader: `${page.title} · ${run.project}`,
   kicker: page.kicker, title: page.title, intro: page.intro,
-  facts: runFacts(run), body: page.email_html ?? page.content_html,
+  facts: runFacts({ ...run, category: $('Next step').last().json.row.category }), body: page.email_html ?? page.content_html,
   cta: button('%%DECISION_LINK%%', page.button),
   ctaNote: primary
     ? `The button opens a page where you decide. The link works once and expires on ${esc(when(expires.toISO()))}.`
@@ -1091,14 +1126,18 @@ if (notice === 'started') {
       + (failing.length ? `<div style="font-weight:600;margin:16px 0 8px">Gate 2: failing checks</div>` + dataTable(['Check', 'Details'], failing.map(([c, s]) => [esc(c.replace(/_/g, ' ')), esc(s)])) : '') + decisionsHtml };
 }
 return [{ json: { notice, to: n.to.join(', '), subject: `[${run.run_id}] ${n.title} · ${run.project}`,
-  html: emailHtml({ preheader: n.title, kicker: n.kicker, title: n.title, intro: esc(n.intro), facts: runFacts(run),
+  html: emailHtml({ preheader: n.title, kicker: n.kicker, title: n.title, intro: esc(n.intro),
+    facts: runFacts({ ...run, category: $('Next step').isExecuted ? $('Next step').last().json.row.category : run.category }),
     body: n.body, footer: runFooter(run, run.execution_url) }) } }];
 """
 
 
+CATEGORY_AUTO_LABEL = "Not sure, let the AI suggest"   # category "auto": analyse suggests, Gate 1 confirms
+
+
 def build_code_run(target):
     wf = WF("ca-code-run", WF_CODE_RUN, "CA – code run", target)
-    default_mode = MODES[0][1] if target == "server" else MODES[1][1]
+    default_mode = MODES[1][1]  # laptop only: the server form has no run mode field, so its runs are live
 
     wf.note("Note: how it works", (-1700, -520), (
         "## CA – code run (Workflow A)\n"
@@ -1123,20 +1162,20 @@ def build_code_run(target):
             {"fieldLabel": "Project name", "fieldName": "project", "fieldType": "text",
              "placeholder": "e.g. Credit limit check on sales orders", "requiredField": True},
             {"fieldLabel": "Category", "fieldName": "category", "fieldType": "dropdown", "requiredField": True,
-             "defaultValue": "Enhancement", "fieldOptions": {"values": [{"option": "Enhancement"}, {"option": "Report"}]}},
+             "defaultValue": "Enhancement", "fieldOptions": {"values": [{"option": "Enhancement"}, {"option": "Report"},
+                                                                   {"option": CATEGORY_AUTO_LABEL}]}},
             {"fieldLabel": "Priority", "fieldName": "priority", "fieldType": "dropdown", "requiredField": True,
              "defaultValue": "Normal", "fieldOptions": {"values": [{"option": "Low"}, {"option": "Normal"}, {"option": "High"}]}},
-            {"fieldLabel": "Base branch", "fieldName": "base_branch", "fieldType": "text", "defaultValue": "main",
-             "requiredField": True},
             {"fieldLabel": "Functional specification (FS)", "fieldName": "fs_file", "fieldType": "file",
              "multipleFiles": False, "acceptFileTypes": ".pdf, .docx, .md, .txt", "requiredField": True},
             {"fieldLabel": "Technical specification (TS), optional", "fieldName": "ts_file", "fieldType": "file",
              "multipleFiles": False, "acceptFileTypes": ".pdf, .docx, .md, .txt", "requiredField": False},
             {"fieldLabel": "Business requirements (BRS), optional", "fieldName": "brs_file", "fieldType": "file",
              "multipleFiles": False, "acceptFileTypes": ".pdf, .docx, .md, .txt", "requiredField": False},
+        ] + ([] if target == "server" else [
             {"fieldLabel": "Run mode", "fieldName": "mode", "fieldType": "dropdown", "requiredField": True,
              "defaultValue": default_mode, "fieldOptions": {"values": [{"option": label} for _, label in MODES]}},
-        ]},
+        ])},
         "responseMode": "onReceived",
         "options": {"path": INTAKE_PATH, "buttonLabel": "Start the run", "appendAttribution": False,
                     "includeUserInOutput": True, "customCss": FORM_CSS,
@@ -1148,6 +1187,7 @@ def build_code_run(target):
               "that would turn it into a multi-page form and keep the requester waiting for the gates.")
     code(wf, "Read the form", (-1460, 0), f"""
 // The submitted form as an intake request: fields plus the uploaded files (base64, for the runner).
+// No base branch on the form: the run starts from the client's default branch. No run mode on the server form: live.
 const item = $input.first();
 const f = item.json;
 const KINDS = {{ fs_file: 'FS', ts_file: 'TS', brs_file: 'BRS' }};
@@ -1160,8 +1200,9 @@ for (const [key, meta] of Object.entries(item.binary ?? {{}})) {{
   documents.push({{ kind: KINDS[field], name: meta.fileName ?? key, media_type: meta.mimeType ?? '', bytes: buf.length,
     content_base64: buf.toString('base64') }});
 }}
-return [{{ json: {{ source: 'form', client: f.client, project: f.project, category: f.category, priority: f.priority,
-  base_branch: f.base_branch, mode: MODES[f.mode] ?? 'invalid', requested_by: f.user?.email ?? '', documents }} }}];
+return [{{ json: {{ source: 'form', client: f.client, project: f.project,
+  category: f.category === {json.dumps(CATEGORY_AUTO_LABEL)} ? 'auto' : f.category, priority: f.priority,
+  base_branch: '', mode: f.mode === undefined ? 'live' : (MODES[f.mode] ?? 'invalid'), requested_by: f.user?.email ?? '', documents }} }}];
 """)
     webhook(wf, "Intake API", (-1700, 300), INTAKE_API_PATH, "POST", "responseNode", auth=CA_API,
             notes="POST a JSON run request (see n8n/README.md). Header X-CA-Token. Used by other systems and by "
@@ -1170,15 +1211,16 @@ return [{{ json: {{ source: 'form', client: f.client, project: f.project, catego
     check_js = f"""
 function checkIntake(intake) {{
   const CLIENTS = {json.dumps(sorted(client_repos() or {"pilot": ""}))};
+  const BRANCHES = {json.dumps(client_branches())};   // each client's default branch (clients.json)
   const MODES = {json.dumps([k for k, _ in MODES])};
   const MAX = {MAX_DOC_MB} * 1000 * 1000;
   const errors = [];
   const lower = (v) => String(v ?? '').trim().toLowerCase();
   const client = lower(intake.client), category = lower(intake.category), priority = lower(intake.priority) || 'normal';
-  const project = String(intake.project ?? '').trim(), base_branch = String(intake.base_branch ?? '').trim() || 'main';
+  const project = String(intake.project ?? '').trim(), base_branch = String(intake.base_branch ?? '').trim() || BRANCHES[client] || 'main';
   if (!CLIENTS.includes(client)) errors.push(`Client must be one of: ${{CLIENTS.join(', ')}}.`);
   if (project.length < 3 || project.length > 200) errors.push('Project name must be 3 to 200 characters.');
-  if (!['enhancement', 'report'].includes(category)) errors.push('Category must be Enhancement or Report.');
+  if (!['enhancement', 'report', 'auto'].includes(category)) errors.push('Category must be Enhancement, Report, or auto (the agent suggests one).');
   if (!['low', 'normal', 'high'].includes(priority)) errors.push('Priority must be Low, Normal or High.');
   if (!/^[A-Za-z0-9][A-Za-z0-9._\\/-]{{0,99}}$/.test(base_branch) || base_branch.includes('..')) errors.push('Base branch is not a valid branch name.');
   if (!MODES.includes(intake.mode)) errors.push('Run mode is not one of the listed modes.');
@@ -1209,7 +1251,7 @@ const documents = (Array.isArray(b.documents) ? b.documents : []).map((d) => {
     bytes: Math.floor(content.replace(/=+$/, '').length * 3 / 4), content_base64: content };
 });
 const intake = { source: 'api', client: b.client, project: b.project, category: b.category, priority: b.priority ?? 'normal',
-  base_branch: b.base_branch ?? 'main', mode: b.mode ?? 'live', requested_by: b.requested_by ?? '', documents };
+  base_branch: b.base_branch ?? '', mode: b.mode ?? 'live', requested_by: b.requested_by ?? '', documents };
 return [{ json: { ...intake, run_id: newRunId(), errors: checkIntake(intake).errors } }];
 """)
     respond(wf, "Answer the API", (-1220, 300), "={{ JSON.stringify($json.errors.length ? { accepted: false, errors: $json.errors } : { accepted: true, run_id: $json.run_id }) }}",
