@@ -1,6 +1,6 @@
 # secrets (example)
 
-The real secrets live in `secrets/` and `config/clients.json`. Git ignores both; they are never committed.
+The real secrets live in `secrets/`. Git ignores it; they are never committed.
 Keep a copy of each value in the company password manager.
 On the server, make them readable only by root and the container user (see the server notes).
 
@@ -8,6 +8,11 @@ On the server, make them readable only by root and the container user (see the s
 |---|---|
 | `secrets/claude_credential` | An Anthropic API key (`sk-ant-api…`, preferred) or, for laptop tests only, a Claude subscription token (`sk-ant-oat…`). One value, nothing else in the file. |
 | `secrets/runner_token` | A random string shared with the n8n credential "Code runner" (header `X-Runner-Token`). |
-| `config/clients.json` | One entry per client: code repo, memory repo and that client's GitHub token. Copy `config/clients.example.json`. |
+| `secrets/github-app/` | The GitHub App, written by `python scripts/github_app_setup.py create`: `app.json` (app id and name, not secret), `private-key.pem` (proves "I am this app" to GitHub), `webhook-secret` (GitHub signs every event with it). Read by the runner only. |
+| `secrets/n8n_api_key` | An n8n API key (n8n: Settings > n8n API): `deploy.py` and the tests use it, and the n8n credential "n8n API" (CA – clients updates the intake form's client list with it). |
+| `secrets/ca_api_token` | The Intake API token (header `X-CA-Token`), random, created by `deploy.py`. |
+| `secrets/ca_admin_token` | The clients API token (header `X-CA-Admin-Token`), random, created by `deploy.py`. |
+
+There are no per-client secrets: clients are registered in n8n (`ca_clients`) and reached through the GitHub App.
 
 Each machine (laptop, server) has its own values: revoke one without breaking the other.

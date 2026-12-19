@@ -5,7 +5,7 @@ Any agent that follows this contract can replace Claude Code without changing th
 
 | File | Purpose |
 |---|---|
-| `request.schema.json` | What n8n sends for each stage (`POST /stage`): request ID, run ID, client, project, category, priority, base branch, requester, stage, resume URL, time limit, stage input, and for `analyse` the specification documents (base64) |
+| `request.schema.json` | What n8n sends for each stage (`POST /stage`): request ID, run ID, client and its profile (code repo, memory repo, Odoo version and edition), project, category, priority, base branch, requester, stage, resume URL, time limit, stage input, and for `analyse` the specification documents (base64) |
 | `result.schema.json` | What the runner posts to the resume URL: status (`done`, `needs_input`, `failed`), summary, questions, branch, commit, files changed, checks, pull request, agent session, report, memory candidates, error |
 
 Both are standard JSON Schema files. The runner reads them at start-up and checks every request and
@@ -14,7 +14,9 @@ that would break it is replaced by `failed` / `invalid_output`.
 
 ## Rules
 
-- No repository addresses or credentials travel in these messages: the runner looks them up per client.
+- No credential travels in these messages. The client's repositories travel in `client_profile`, copied from n8n's
+  client register when the run started. The runner reaches them through the GitHub App, which works only on
+  repositories the app is installed on, with a token limited to the repositories a stage needs.
 - `request_id` is unique per attempt of a stage. Sending it again never starts a second job, so n8n may retry safely.
   A new attempt of the same stage (after `failed` or `needs_input`) gets a new `request_id`, same `run_id`.
 - `contract_version` changes only for a breaking change. Adding an optional field is not breaking.

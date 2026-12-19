@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/sxt-torchminds/code-automation/contract/request.schema.json",
   "title": "Stage request (n8n to runner)",
-  "description": "Body of POST /stage. The runner answers 202 at once, works in the background and sends a result (result.schema.json) to resume_url. No repository address or credential travels here: the runner looks them up for the client.",
+  "description": "Body of POST /stage. The runner answers 202 at once, works in the background and sends a result (result.schema.json) to resume_url. No credential travels here. The client's repositories come from n8n's client register (ca_clients); the runner reaches them through the GitHub App, which works only on repositories the app is installed on, with a token limited to the repositories a stage needs.",
   "type": "object",
   "additionalProperties": false,
   "required": ["contract_version", "request_id", "run_id", "client", "stage", "resume_url"],
@@ -24,7 +24,20 @@
     "client": {
       "type": "string",
       "pattern": "^[a-z0-9][a-z0-9-]{0,39}$",
-      "description": "Client key in config/clients.json, e.g. 'pilot'."
+      "description": "Client key in n8n's client register (ca_clients), e.g. 'pilot'."
+    },
+    "client_profile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["code_repo", "memory_repo", "system", "version", "edition"],
+      "description": "The client as registered in ca_clients when the run started (later edits do not change a running run). Required for every stage but ping.",
+      "properties": {
+        "code_repo": { "type": "string", "pattern": "^https://github\\.com/[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}\\.git$", "description": "The client's code repository." },
+        "memory_repo": { "type": "string", "pattern": "^https://github\\.com/[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}\\.git$", "description": "The client's memory repository (lessons kept at Gate 5)." },
+        "system": { "enum": ["odoo"] },
+        "version": { "type": "string", "pattern": "^[0-9]{1,2}\\.0$", "description": "e.g. 20.0" },
+        "edition": { "enum": ["community", "enterprise"] }
+      }
     },
     "project": {
       "type": "string",

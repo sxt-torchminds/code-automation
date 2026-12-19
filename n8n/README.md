@@ -8,30 +8,33 @@ end to end by a script. The n8n instance itself is the existing `n8n-compose` st
 |---|---|---|
 | **CA – code run** | Workflow A | One execution per run, from intake to the end: stages, gates, record, emails |
 | **CA – decision** | gate forms | The decision pages behind the gate emails; checks each answer and wakes the run |
-| **CA – GitHub events** | Workflow B | Gate 3 from GitHub: merged, changes requested or closed wakes the run by itself |
+| **CA – GitHub events** | Workflow B | Gate 3 from GitHub: the GitHub App reports every client repo's pull request events to one signed address; merged, changes requested or closed wakes the run by itself |
+| **CA – clients** | client register | The Add a client form (admins) and the clients API: checks the GitHub App can reach the client's repos, registers the client, puts it on the intake form |
 | **CA – scheduler** | reminders | Every 15 minutes: reminds people about gates waiting longer than `reminder_hours` |
 | **CA – error alert** | alerting | When any CA workflow crashes: closes the affected run in the record and emails the team |
 | CA – ping | connection test | n8n to runner and back, no AI (`workflows/ca-ping.json`, imported by hand) |
 
 All names start with `CA – `, to keep them apart from the SAP UAT workflows on the same n8n.
 
-## Layouts: five workflows or one
+## Layouts: six workflows or one
 
 The same design is generated in two layouts, which can run side by side on one n8n:
 
 | | `split` (standard) | `single` (for comparison) |
 |---|---|---|
-| Workflows | the five above | **CA – all-in-one**: the same five parts as labelled sections of one canvas (88 nodes) |
-| Web addresses | `/form/ca-new-run`, `/webhook/ca/...` | `/form/ca-all-new-run`, `/webhook/ca-all/...` |
+| Workflows | the six above | **CA – all-in-one**: the same six parts as labelled sections of one canvas (122 nodes) |
+| Web addresses | `/form/ca-new-run`, `/form/ca-add-client`, `/webhook/ca/...` | `/form/ca-all-new-run`, `/form/ca-all-add-client`, `/webhook/ca-all/...` |
 | Error alert | a separate workflow, so it still works when a run workflow is broken | an Error Trigger inside the same workflow (n8n runs it when that workflow fails) |
 | Releasing a change | per part: a new reminder text does not touch running runs | everything at once, so not while any run waits at a gate |
-| Execution list | one kind of execution per list | runs, page views, GitHub events and the 15-minute checks in one list |
+| Execution list | one kind of execution per list | runs, page views, GitHub events, clients added and the 15-minute checks in one list |
 | Deploy | `python n8n/deploy.py` | `python n8n/deploy.py --layout single` |
 | Tests | `python n8n/tests/run_tests.py` | `CA_LAYOUT=single python n8n/tests/run_tests.py` |
 
 Both use the same data tables. Each layout's decision pages and GitHub part work for any run (they act on the run's
-own resume address); each layout's reminders go only to its own runs. In both, every entry point (a run, a gate link,
-a GitHub event, the 15-minute check, a failure) starts its own execution: one canvas is not one execution.
+own resume address); each layout's reminders go only to its own runs. Adding a client in either layout puts it on both
+layouts' intake forms. In both, every entry point (a run, a gate link, a GitHub event, a client added, the 15-minute
+check, a failure) starts its own execution: one canvas is not one execution. The GitHub App has one webhook address:
+point it at the split layout's (`/webhook/ca/github`).
 
 ## Files
 
@@ -100,6 +103,7 @@ result of an earlier attempt is recognised and ignored.
 | `ca_run_events` | event: run started, stage sent, stage result, gate opened, gate decided, gate expired, reminder sent, GitHub event ignored, run finished | appended, never changed |
 | `ca_memory_decisions` | lesson decided at Gate 5: kept / kept, edited / rejected, original and final wording, levels, curator | appended |
 | `ca_settings` | the one settings row | by people |
+| `ca_clients` | client: short name, name, code repo, memory repo, default branch, Odoo version and edition, active, who added or changed it and when | by CA – clients; by people for small edits |
 
 `ca_runs` holds the status, stage, rounds, one column per gate (every decision, oldest first, with who, when and the
 comment), the Gate 2 checks, branch, commit, pull request, agent session, cost, the open gate, and links to the n8n
@@ -118,7 +122,7 @@ time to decision, UAT defects, cost per run, lessons kept.
 | `gate_expiry_hours` | 336 (14 days) | A gate closes the run as expired after this |
 | `reminder_hours` | 48 | First reminder after this, then at most one a day |
 | `gate4_enabled` | true | Gate 4 (UAT and release sign-off) on or off |
-| `github_repos` | from `config/clients.json` | `client=owner/repo;…`: which repositories Workflow B accepts events from |
+| `admin_emails` | the approver | Who may use the Add a client form (comma-separated); they also get its confirmation emails |
 
 ## Intake API
 
@@ -131,7 +135,7 @@ time to decision, UAT defects, cost per run, lessons kept.
 ```
 
 Answers `202 {"accepted": true, "run_id": "R-…"}`, or `400 {"accepted": false, "errors": [...]}` listing every
-problem. The form and the API go through the same checks: known client, category, priority, a valid branch name, an
+problem. The form and the API go through the same checks: an active client in `ca_clients`, category, priority, a valid branch name, an
 FS document, at most 4 documents of different kinds, .pdf/.docx/.md/.txt only, no path characters, at most 10 MB each.
 
 `category` is `enhancement`, `report` or `auto`. With `auto` (the form's "Not sure, let the AI suggest") the analyse
@@ -143,11 +147,60 @@ always holds the current value; `ca_run_events` records "category suggested" and
 `priority` (`low`, `normal`, `high`) orders the runner's queue: a free runner takes the highest-priority waiting stage
 first (oldest first among equals; a stage that has waited an hour moves up a level). A running stage is never interrupted.
 
-`base_branch` is optional: without it the run starts from the client's `default_branch` in `config/clients.json`
+`base_branch` is optional: without it the run starts from the client's `default_branch` in `ca_clients`
 (`main` when not set). The form has no base branch field, so form runs always use the client's default branch.
+Each run keeps a copy of its client's repositories, Odoo version and edition (`ca_runs`), and sends them to the runner
+with every stage (`client_profile`); editing the client later does not change a run already started.
 
 `mode` (optional, default `live`) is `live` or a test scenario (`sim-pass`, `sim-questions`, `sim-build-questions`, `sim-gate2-fail`,
 `sim-review-retry`, `sim-slow`, `sim-github`): test scenarios are answered by the runner's simulation (no AI, no cost).
+
+## Clients
+
+The client register is the `ca_clients` table. A client is added once its GitHub side is ready: the Code automation
+GitHub App (README, "GitHub App") is installed on the client's code repository and on its memory repository. Nothing
+secret is entered anywhere: GitHub access is the app's, with a token limited to the run's repositories each time.
+
+**People:** the **Add a client** form (`/form/ca-add-client`, n8n login, only `admin_emails`): client name, short name,
+code repository, memory repository, default branch (optional, `main`), Odoo version, edition. The page then says
+"Client added" or lists every problem.
+
+**Systems:** `POST <n8n>/webhook/ca/clients` with header `X-CA-Admin-Token` (value in `secrets/ca_admin_token`):
+
+```json
+{"action": "add", "client": "acme", "display_name": "Acme Sdn Bhd", "code_repo": "acme-co/acme-odoo-addons",
+ "memory_repo": "our-company/memory-acme", "default_branch": "main", "version": "20.0", "edition": "community",
+ "actor": "admin@example.com"}
+```
+
+| Answer | When |
+|---|---|
+| `201` | Added: saved in `ca_clients`, on the intake form(s), confirmation email sent |
+| `400` | A field is wrong (all problems listed) |
+| `409` | The short name exists, or the code repo already belongs to another client |
+| `422` | The GitHub App cannot reach a repo: not installed, a missing permission, an archived repo, or no such branch |
+| `502` / `503` | GitHub could not be asked (unreachable), or the GitHub App is not set up on the runner yet |
+
+`{"action": "deactivate", "client": "acme"}` takes a client off the intake form and refuses new runs for it (`200`);
+runs already started go on, and its history stays. Small edits (name, default branch, version) can be made in the table;
+for another repository, deactivate the client and add it again under a new short name.
+
+What happens on add: the request is checked, the runner asks GitHub as the app whether it is installed on both repos
+with the permissions runs need (contents and pull requests: write) and whether the default branch exists, the client
+is saved, every intake form on this n8n gets the new client list (through the n8n API: the `n8n API` credential), and
+the admins get a confirmation email. The intake form's list is also rewritten from the table at every deploy.
+
+Upgrading from `config/clients.json`: the first deploy copies its clients into `ca_clients` (repositories only; the
+GitHub App replaces their tokens, so revoke those once the app is installed).
+
+## GitHub events
+
+GitHub sends the pull request events of every repository the app is installed on to one address,
+`<n8n>/webhook/ca/github`. CA – GitHub events hands the exact bytes and GitHub's signature (`X-Hub-Signature-256`)
+to the runner, which holds the app's webhook secret and checks it (HMAC-SHA256, constant-time compare). An unsigned
+or wrongly signed delivery is refused with `401` before anything is read; when the runner cannot check, `503` (GitHub
+shows the failed delivery, which can be redelivered from the app's settings). A signed event decides Gate 3 only when
+its repository is a client's code repo in `ca_clients` and its branch is a run branch (`run/R-…`).
 
 ## Environments
 
@@ -155,8 +208,7 @@ The laptop build mirrors the server build; they differ only where they must:
 
 | | Laptop | Server |
 |---|---|---|
-| GitHub Trigger (Workflow B) | disabled (GitHub cannot reach a laptop) | enabled: n8n registers a signed webhook (secret generated by n8n, `X-Hub-Signature-256` checked) |
-| GitHub replay webhook `ca/test/github` | enabled, for the tests (needs `X-CA-Token`) | disabled |
+| GitHub App webhook `ca/github` | the same; GitHub reaches it only through a tunnel, so the tests send signed deliveries | the public HTTPS address |
 | Intake form run mode | a field, defaulting to a test mode | no field: every form run is live |
 | Email | Mailpit, http://localhost:8025 | the real SMTP server (`Gate mail` credential) |
 
@@ -173,10 +225,12 @@ python n8n/deploy.py --target server --url https://<n8n address> --container <n8
 container. It is safe to run again: it only adds what is missing (tables, columns, settings values, credentials),
 never drops or overwrites, and it refuses to replace CA – code run while a run waits in it (`--force` overrides).
 Credentials keep fixed IDs; their values come from `secrets/` and are never printed. The three original credentials
-(`Code runner`, `Gate mail`, `Gate decision`) are created by hand once per instance, as before; on the server also
-put a GitHub token with `admin:repo_hook` in `secrets/github_webhook_token` for `GitHub webhooks`.
+(`Code runner`, `Gate mail`, `Gate decision`) are created by hand once per instance, as before. `deploy.py` creates
+the others: `CA API` and `CA admin API` (random values in `secrets/ca_api_token` and `secrets/ca_admin_token`) and
+`n8n API` (the key in `secrets/n8n_api_key`; CA – clients uses it to update the intake form's client list. On the
+server, create a separate n8n API key for it).
 
-n8n runs an error workflow only when it is published; `deploy.py` publishes all five.
+n8n runs an error workflow only when it is published; `deploy.py` publishes all six.
 
 ## Testing
 
@@ -186,11 +240,14 @@ python n8n/tests/run_tests.py happy github           # some of them
 ```
 
 Each scenario starts a real run through the Intake API, reads the real emails in Mailpit, opens and submits the real
-decision pages, replays real GitHub payloads and checks the record through the n8n API.
+decision pages, sends GitHub webhook deliveries signed with the app's webhook secret (as GitHub does) and checks the
+record through the n8n API. The runner's GitHub App code has its own unit tests against a pretend GitHub:
+`python runner/tests/test_github_app.py`.
 
 | Scenario | Proves |
 |---|---|
-| `form` | The generated forms: no base branch field, run mode on the laptop form only, "Project name"; the API's own base branch is used |
+| `form` | The generated forms: no base branch field, run mode on the laptop form only, "Project name"; the Add a client form needs a login and asks for no secret; the deployed intake form lists exactly the active clients; the API's own base branch is used |
+| `clients` | Admin token required; every bad field listed; duplicate name or repo refused; a repo the app cannot reach refused; a new client is saved, put on the intake form, confirmed by email, and starts runs from its own branch with its own profile; deactivated, it is off the form and refused (GitHub check simulated) |
 | `category` | "Not sure": analyse suggests the category, Gate 1 shows why and preselects it, the approver changes it, the build gets the confirmed one; a chosen category is shown as the requester's |
 | `happy` | Every gate by its page, Gate 4 released, a lesson kept with edited wording; record, events, memory decisions, closing email; the FS file reaches the runner byte for byte (SHA-256) |
 | `questions_reject` | Questions loop; the answers reach analyse; Gate 1 reject needs a comment and its feedback reaches analyse; closed at Gate 3 |
@@ -201,16 +258,17 @@ decision pages, replays real GitHub payloads and checks the record through the n
 | `slow` | No result within the wait limit opens the retry gate; the late result of the first attempt is ignored |
 | `live_refused` | Live mode on a runner without real stages fails with a clear reason |
 | `security` | API token required; every bad field reported; forged, other-gate and used links refused; the resume URL alone cannot wake a run; bad answers re-shown; client data never global |
-| `github` | Events from other repos, other branches, unknown runs and approvals are ignored and logged; changes requested and merge wake the run; a late event is ignored |
+| `github` | GitHub's ping answered; unsigned, wrongly signed and malformed deliveries refused (401); events from other repos, other branches, unknown runs and approvals ignored and logged; changes requested and merge wake the run; a late event is ignored |
 | `stopped` | A run stopped in n8n is detected by the next answer and marked stopped |
 | `large_spec` | A 240 KB technical spec draft renders in the email and on the page |
 | `reminders` | One reminder after `reminder_hours`, at most one a day, logged, link works |
 | `priority` | With the runner busy, a high-priority stage that arrived later starts before a waiting low-priority one |
 | `expiry` | An unanswered gate: the link says expired and the run closes as expired |
 
-Not covered by these tests (check by hand): the real GitHub delivery (server only), a real SMTP server, the intake
-**form**'s file upload (submit it yourself in a browser; the API covers the same checks), and CA – error alert after
-a real crash.
+Not covered by these tests (check by hand): GitHub itself (a real delivery to the webhook, and the runner's checks
+against real repositories, once the GitHub App exists), a real SMTP server, the intake **form**'s file upload and the
+Add a client form while signed in (submit them yourself in a browser; the APIs behind them are covered), and
+CA – error alert after a real crash.
 
 ## Stopping a run by hand
 

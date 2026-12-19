@@ -6,14 +6,17 @@ End-to-end path tests for the CA workflows on the laptop stack (n8n + runner in 
     CA_LAYOUT=single python n8n/tests/run_tests.py   # the same tests against CA – all-in-one
 
 Each scenario starts a real run through the Intake API, reads the real emails in Mailpit, opens and submits
-the real decision pages, replays real GitHub payloads, and checks the run's record in the data tables
-through the n8n API. Nothing is mocked inside n8n; the runner answers with its simulation (no AI, no cost).
+the real decision pages, sends GitHub's webhook payloads signed with the GitHub App's webhook secret (as GitHub
+does), and checks the run's record in the data tables through the n8n API. Nothing is mocked inside n8n; the
+runner answers with its simulation (no AI, no cost), and checks a new client's GitHub access in simulation.
 
-Needs: the stack running, n8n/deploy.py done, secrets/n8n_api_key and secrets/ca_api_token.
+Needs: the stack running, n8n/deploy.py done, secrets/n8n_api_key, secrets/ca_api_token, secrets/ca_admin_token
+and secrets/github-app/webhook-secret (python scripts/github_app_setup.py init makes one before the app exists).
 Standard library only. Secret values are never printed.
 """
 import concurrent.futures as cf
 import hashlib
+import hmac
 import base64
 import html
 import json
@@ -24,6 +27,7 @@ import sys
 import threading
 import time
 import traceback
+import uuid
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -41,11 +45,13 @@ P = {"split": "ca", "single": "ca-all"}[LAYOUT]               # their web addres
 
 
 def secret(name):
-    with open(os.path.join(ROOT, "secrets", name), encoding="utf-8") as f:
+    with open(os.path.join(ROOT, "secrets", name), encoding="utf-8-sig") as f:
         return f.read().strip()
 
 
-API_KEY, CA_TOKEN = secret("n8n_api_key"), secret("ca_api_token")
+API_KEY, CA_TOKEN, ADMIN_TOKEN = secret("n8n_api_key"), secret("ca_api_token"), secret("ca_admin_token")
+WEBHOOK_SECRET = secret(os.path.join("github-app", "webhook-secret"))
+CODE_RUN_WF = {"split": "caCodeRun0000001", "single": "caAllInOne000001"}[LAYOUT]
 PRINT = threading.Lock()
 
 
@@ -60,10 +66,13 @@ def check(cond, msg):
 
 # ---------------------------------------------------------------- HTTP
 
-def http(method, url, body=None, headers=None, form=None, timeout=60):
+def http(method, url, body=None, headers=None, form=None, timeout=60, raw=None):
     data = None
     h = dict(headers or {})
-    if form is not None:
+    if raw is not None:
+        data = raw
+        h.setdefault("Content-Type", "application/json")
+    elif form is not None:
         data = urllib.parse.urlencode(form).encode()
         h["Content-Type"] = "application/x-www-form-urlencoded"
     elif body is not None:
@@ -213,8 +222,15 @@ def kinds(run_id):
     return [(e["kind"], e.get("stage") or "", e.get("gate") or "", e.get("outcome") or "") for e in events(run_id)]
 
 
-def github(event, payload):
-    return http("POST", f"{N8N}/webhook/{P}/test/github", payload, {"X-CA-Token": CA_TOKEN, "X-GitHub-Event": event})
+def github(event, payload, key=None, signature=None):
+    """Delivers a webhook as GitHub does: the exact bytes, signed with HMAC-SHA256 (X-Hub-Signature-256)."""
+    raw = json.dumps(payload, separators=(",", ":")).encode()
+    sig = signature if signature is not None else \
+        "sha256=" + hmac.new((key or WEBHOOK_SECRET).encode(), raw, hashlib.sha256).hexdigest()
+    headers = {"X-GitHub-Event": event, "X-GitHub-Delivery": str(uuid.uuid4()), "User-Agent": "GitHub-Hookshot/test"}
+    if sig:
+        headers["X-Hub-Signature-256"] = sig
+    return http("POST", f"{N8N}/webhook/{P}/github", headers=headers, raw=raw)
 
 
 def pr_payload(run_id, action, merged=False, repo=REPO, branch=None):
@@ -258,7 +274,11 @@ def close(run_id):
 def t_happy():
     """All gates by the decision pages: questions-free path, Gate 4 released, one lesson kept (edited)."""
     run = start("sim-pass", "Happy path")
-    check(run_row(run)["base_branch"] == "main", "no base branch given, but the run did not use the client's default")
+    row, pilot = run_row(run), rows("ca_clients", client="pilot")[0]
+    check(row["base_branch"] == pilot["default_branch"], "no base branch given, but the run did not use the client's default")
+    profile = {k: pilot[k] for k in ("code_repo", "memory_repo", "system", "version", "edition")}
+    check({k: row[k] for k in profile} == profile, f"the run did not keep the client's profile: {row}")
+    check(runner_request(f"{run}-analyse-1")["client_profile"] == profile, "the stage request lacks the client profile")
     started = mails(run, "Your run has started")
     check(started, "no 'run started' email")
     wait_for(run, "waiting: Gate 1")
@@ -443,7 +463,9 @@ def t_security():
 
 
 def t_github():
-    """Gate 3 through GitHub events (replayed): ignored events, changes requested, merge."""
+    """Gate 3 through signed GitHub App events: forged deliveries refused, ignored events, changes requested, merge."""
+    code, text = github("ping", {"zen": "Keep it logically awesome.", "hook_id": 1})
+    check(code == 200 and "ping" in text, f"ping: {code} {text[:200]}")
     run = start("sim-github", "GitHub events")
     wait_for(run, "waiting: Gate 1")
     decide(run, "gate1", {"decision": "Approve", "comment": ""})
@@ -451,14 +473,19 @@ def t_github():
     msg, _ = decision_link(run, "gate3")
     check("peer review" in strip(mail_html(msg)), "Gate 3 email is not the GitHub version")
     for name, ev, payload, reason in [
-        ("wrong repo", "pull_request", pr_payload(run, "closed", True, repo="someone/else"), "not a client repo"),
+        ("wrong repo", "pull_request", pr_payload(run, "closed", True, repo="someone/else"), "not the code repo of a client"),
         ("not a run branch", "pull_request", pr_payload(run, "closed", True, branch="feature/x"), "not a run branch"),
         ("unknown run", "pull_request", pr_payload("R-20000101-1", "closed", True), "not found"),
         ("approved review", "pull_request_review", review_payload(run, "approved", "LGTM"), "does not decide"),
     ]:
         code, text = github(ev, payload)
         check(code == 200 and "ignored" in text and reason in text, f"{name}: {code} {text[:200]}")
-    check(run_row(run)["status"] == "waiting: Gate 3", "an ignored event moved the run")
+    merge = pr_payload(run, "closed", True)
+    for name, kwargs in [("unsigned", {"signature": ""}), ("wrong secret", {"key": "not-the-secret"}),
+                         ("malformed signature", {"signature": "sha1=abc"})]:
+        code, text = github("pull_request", merge, **kwargs)
+        check(code == 401 and "not signed" in text, f"{name} delivery: {code} {text[:200]}")
+    check(run_row(run)["status"] == "waiting: Gate 3", "an ignored or forged event moved the run")
     code, text = github("pull_request_review", review_payload(run, "changes_requested", "Please add a docstring."))
     check(code == 200 and "resumed" in text, f"changes requested: {code} {text[:200]}")
     wait_for(run, lambda r: r["status"] == "waiting: Gate 3" and r["rounds_build"] == 2, what="Gate 3 again")
@@ -550,9 +577,104 @@ def t_form():
         check("base_branch" not in names, f"{target} form still asks for the base branch")
         check(("mode" in names) == (target == "laptop"), f"{target} form: run mode field {'missing' if target == 'laptop' else 'shown'}")
         check(any(f["fieldLabel"] == "Project name" for f in form["parameters"]["formFields"]["values"]), "no 'Project name' field")
+        clients = json.load(open(os.path.join(ROOT, "n8n", "workflows", target, "ca-clients.json"), encoding="utf-8"))
+        add = next(n for n in clients["nodes"] if n["type"] == "n8n-nodes-base.formTrigger")
+        check([f["fieldName"] for f in add["parameters"]["formFields"]["values"]] ==
+              ["display_name", "client", "code_repo", "memory_repo", "default_branch", "version", "edition"],
+              f"{target}: Add a client form fields changed")
+        check(add["parameters"]["authentication"] == "n8nUserAuth", f"{target}: Add a client form is open to anyone")
+        check(not any("token" in f["fieldName"] or f["fieldType"] == "password" for f in add["parameters"]["formFields"]["values"]),
+              f"{target}: Add a client form asks for a secret")
+    # the deployed intake form lists the registered clients (written from ca_clients)
+    wf = api("GET", f"/workflows/{CODE_RUN_WF}")
+    form = next(n for n in wf["nodes"] if n["type"] == "n8n-nodes-base.formTrigger" and n["name"].endswith("Intake form"))
+    listed = [o["option"] for f in form["parameters"]["formFields"]["values"] if f["fieldName"] == "client"
+              for o in f["fieldOptions"]["values"]]
+    active = [r for r in rows("ca_clients") if r.get("active") is not False]
+    check(sorted(listed) == sorted(f"{r['display_name']} ({r['client']})" for r in active), f"intake form lists {listed}")
     run = start("sim-pass", "Own base branch", base_branch="release/16.0")
     check(run_row(run)["base_branch"] == "release/16.0", "the API's base branch was not used")
     close(run)
+
+
+def admin(body, token=None):
+    return http("POST", f"{N8N}/webhook/{P}/clients", body, {"X-CA-Admin-Token": token or ADMIN_TOKEN}, timeout=180)
+
+
+def intake_options():
+    wf = api("GET", f"/workflows/{CODE_RUN_WF}")
+    form = next(n for n in wf["nodes"] if n["type"] == "n8n-nodes-base.formTrigger" and n["name"].endswith("Intake form"))
+    return [o["option"] for f in form["parameters"]["formFields"]["values"] if f["fieldName"] == "client"
+            for o in f["fieldOptions"]["values"]]
+
+
+def client_mails(key):
+    q = f'subject:"({key})"'
+    res = json.loads(http("GET", f"{MAILPIT}/api/v1/search?" + urllib.parse.urlencode({"query": q, "limit": 50}))[1])
+    return sorted(res.get("messages", []), key=lambda m: m["Created"])
+
+
+def delete_client(key):
+    flt = {"type": "and", "filters": [{"columnName": "client", "condition": "eq", "value": key}]}
+    api("DELETE", f"/data-tables/{table_id('ca_clients')}/rows/delete", query={"filter": json.dumps(flt)})
+
+
+def t_clients():
+    """Add a client: admin token required; every bad field listed; duplicates refused; the GitHub App check decides;
+    a new client is saved, listed on the intake form, confirmed by email and can start runs from its own branch with
+    its own profile; deactivated, it is off the form and refused at intake."""
+    key = "t" + uuid.uuid4().hex[:8]
+    code, _ = admin({"action": "add", "client": key}, token="wrong")
+    check(code in (401, 403), f"clients API with a wrong token answered {code}")
+    code, text = admin({"action": "add", "client": "Bad Name!", "display_name": "x", "code_repo": "not a repo",
+                        "memory_repo": "", "version": "9.0", "edition": "x"})
+    errors = json.loads(text).get("errors", [])
+    check(code == 400 and len(errors) >= 6, f"bad request: {code} {errors}")
+    good = {"action": "add", "client": key, "display_name": f"Test client {key}", "code_repo": f"test-owner/{key}-addons",
+            "memory_repo": f"https://github.com/test-owner/memory-{key}.git", "default_branch": "develop",
+            "version": "17.0", "edition": "Enterprise", "actor": "admin@code-automation.test"}
+    pilot = rows("ca_clients", client="pilot")[0]
+    code, text = admin({**good, "client": "pilot"})
+    check(code == 409 and "already exists" in text, f"duplicate short name: {code} {text[:200]}")
+    code, text = admin({**good, "code_repo": pilot["code_repo"]})
+    check(code == 409 and "already the code repository of client pilot" in text, f"repo used twice: {code} {text[:200]}")
+    code, text = admin({**good, "simulate": "not_installed"})
+    check(code == 422 and f"not installed on test-owner/memory-{key}" in text, f"app not installed: {code} {text[:300]}")
+    check(not rows("ca_clients", client=key), "a client the app cannot reach was saved")
+    try:
+        code, text = admin({**good, "simulate": "ok"})
+        body = json.loads(text)
+        check(code == 201 and body["ok"] and body["client"] == key, f"add: {code} {text[:300]}")
+        check(body["forms_updated"] and not body["forms_failed"], f"intake forms not refreshed: {body}")
+        row = rows("ca_clients", client=key)[0]
+        check(row["code_repo"] == f"https://github.com/test-owner/{key}-addons.git" and row["active"] is True
+              and row["edition"] == "enterprise" and row["added_by"] == "admin@code-automation.test", f"saved row: {row}")
+        check(f"Test client {key} ({key})" in intake_options(), "the intake form does not list the new client")
+        mail = [m for m in client_mails(key) if "Client added" in m["Subject"]]
+        check(mail and "Simulated" in strip(mail_html(mail[-1])), "no 'Client added' email")
+        code, text = admin({**good, "simulate": "ok"})
+        check(code == 409, f"adding the same client twice answered {code}")
+        run = start("sim-pass", "First run of a new client", client=key)
+        r = run_row(run)
+        check(r["base_branch"] == "develop" and r["code_repo"] == row["code_repo"], f"new client's run: {r}")
+        check(runner_request(f"{run}-analyse-1")["client_profile"] == {
+            "code_repo": row["code_repo"], "memory_repo": row["memory_repo"], "system": "odoo", "version": "17.0",
+            "edition": "enterprise"}, "the stage request does not carry the new client's profile")
+        close(run)
+        code, text = admin({"action": "deactivate", "client": key, "actor": "admin@code-automation.test"})
+        check(code == 200 and json.loads(text)["ok"], f"deactivate: {code} {text[:200]}")
+        check(f"Test client {key} ({key})" not in intake_options(), "a deactivated client is still on the intake form")
+        check(rows("ca_clients", client=key)[0]["active"] is False, "not marked inactive")
+        doc, _ = spec_doc()
+        code, text = http("POST", f"{N8N}/webhook/{P}/runs", {"client": key, "project": "After deactivation", "category": "report",
+                                                              "mode": "sim-pass", "documents": [doc]}, {"X-CA-Token": CA_TOKEN})
+        check(code == 400 and "Client must be one of" in text, f"a deactivated client could start a run: {code}")
+        code, _ = admin({"action": "deactivate", "client": key})
+        check(code == 409, f"deactivating twice answered {code}")
+        code, _ = admin({"action": "deactivate", "client": "no-such-client"})
+        check(code == 404, f"deactivating an unknown client answered {code}")
+    finally:
+        delete_client(key)
 
 
 def runner_request(request_id):
@@ -622,10 +744,11 @@ def t_priority():
     close(high)
 
 
-SCENARIOS = {f.__name__[2:]: f for f in [t_form, t_category, t_happy, t_questions_reject, t_build_loops, t_round_limit, t_gate2_fail,
+SCENARIOS = {f.__name__[2:]: f for f in [t_form, t_clients, t_category, t_happy, t_questions_reject, t_build_loops, t_round_limit, t_gate2_fail,
                                          t_retry, t_slow, t_live_refused, t_security, t_github, t_stopped,
                                          t_large_spec, t_reminders, t_priority, t_expiry]}
-ALONE = {"priority", "expiry"}     # priority needs the runner to itself; expiry changes a setting
+ALONE = {"priority", "expiry", "clients"}  # priority needs the runner to itself; expiry changes a setting;
+                                           # clients republishes the intake workflow (its webhooks blink)
 
 
 def run_one(name):

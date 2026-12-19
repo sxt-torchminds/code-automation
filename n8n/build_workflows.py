@@ -9,9 +9,10 @@ Deploy with n8n/deploy.py (see n8n/README.md). An experiment in the n8n editor i
 here: the next deploy overwrites it.
 
 The two targets differ only in what cannot be the same:
-  laptop: GitHub cannot reach the laptop, so the GitHub Trigger is disabled and a token-protected replay
-          webhook takes its place (used by the automated tests); the intake form defaults to a test mode.
-  server: the GitHub Trigger is enabled and the replay webhook disabled; the intake form defaults to Live.
+  laptop: the intake form has a run mode field that defaults to a test mode.
+  server: the intake form has no run mode field: every run started from the form is live.
+Both receive GitHub's events at the same signed address (the GitHub App's webhook); on the laptop GitHub
+reaches it only through a tunnel, so the automated tests send signed deliveries themselves.
 
 Standard library only. n8n version this targets: 2.48 (node versions are pinned per node below).
 """
@@ -29,33 +30,43 @@ WF_DECISION = "caDecision000001"
 WF_ERROR = "caErrorAlert0001"
 WF_GITHUB = "caGithubEvents01"
 WF_SCHEDULER = "caScheduler00001"
+WF_CLIENTS = "caClients0000001"
 # Credentials (n8n/README.md). Names must match; IDs are fixed, deploy.py creates the ones that are missing.
 CODE_RUNNER = {"httpHeaderAuth": {"id": "abZknKDWb14Aa1J5", "name": "Code runner"}}
 GATE_DECISION = {"httpHeaderAuth": {"id": "caGateDecision01", "name": "Gate decision"}}
 GATE_MAIL = {"smtp": {"id": "caGateMail000001", "name": "Gate mail"}}
 CA_API = {"httpHeaderAuth": {"id": "caApiToken000001", "name": "CA API"}}
-GITHUB_API = {"githubApi": {"id": "caGithubApi00001", "name": "GitHub webhooks"}}
+CA_ADMIN = {"httpHeaderAuth": {"id": "caAdminToken0001", "name": "CA admin API"}}
+N8N_API = {"httpHeaderAuth": {"id": "caN8nApiKey00001", "name": "n8n API"}}
+# Header each httpHeaderAuth credential sends (deploy.py creates them with these names)
+HEADERS = {"CA API": "X-CA-Token", "CA admin API": "X-CA-Admin-Token", "n8n API": "X-N8N-API-KEY",
+           "Code runner": "X-Runner-Token", "Gate decision": "X-Gate-Token"}
 
-RUNNER_URL = "http://runner:8000/stage"
+RUNNER = "http://runner:8000"
+RUNNER_URL = f"{RUNNER}/stage"
+SELF = "http://127.0.0.1:5678"   # this n8n, from inside its container
 WF_ALL_IN_ONE = "caAllInOne000001"
 # Two layouts of the same design (n8n/README.md, "Layouts"):
 #   split:  five workflows, one per entry point (the standard layout)
 #   single: CA – all-in-one, every entry point on one canvas (for comparison)
 # Both run side by side on one n8n, so each has its own web addresses; both use the same data tables.
 LAYOUTS = {
-    "split": {"prefix": "ca", "intake": "ca-new-run", "code_run": WF_CODE_RUN},
-    "single": {"prefix": "ca-all", "intake": "ca-all-new-run", "code_run": WF_ALL_IN_ONE},
+    "split": {"prefix": "ca", "intake": "ca-new-run", "add_client": "ca-add-client", "code_run": WF_CODE_RUN},
+    "single": {"prefix": "ca-all", "intake": "ca-all-new-run", "add_client": "ca-all-add-client", "code_run": WF_ALL_IN_ONE},
 }
 
 
 def use_layout(name):
     """Points the path and ID globals the builders read at the given layout."""
-    global DECISION_PATH, INTAKE_PATH, INTAKE_API_PATH, REPLAY_PATH, REMINDERS_PATH, CODE_RUN_ID
+    global DECISION_PATH, INTAKE_PATH, INTAKE_API_PATH, GITHUB_PATH, REMINDERS_PATH, CODE_RUN_ID
+    global ADD_CLIENT_PATH, CLIENTS_API_PATH
     L = LAYOUTS[name]
     DECISION_PATH = f"{L['prefix']}/decision"
     INTAKE_PATH = L["intake"]
     INTAKE_API_PATH = f"{L['prefix']}/runs"
-    REPLAY_PATH = f"{L['prefix']}/test/github"
+    GITHUB_PATH = f"{L['prefix']}/github"
+    ADD_CLIENT_PATH = L["add_client"]
+    CLIENTS_API_PATH = f"{L['prefix']}/clients"
     REMINDERS_PATH = f"{L['prefix']}/admin/reminders"
     CODE_RUN_ID = L["code_run"]
 
@@ -82,7 +93,8 @@ STAGE_WAIT_MINUTES = {"analyse": 40, "build": 130, "review": 55, "retro": 30, "r
 TABLES = {
     "ca_runs": [
         ("run_id", "string"), ("client", "string"), ("project", "string"), ("category", "string"),
-        ("priority", "string"), ("mode", "string"), ("base_branch", "string"), ("status", "string"),
+        ("priority", "string"), ("mode", "string"), ("base_branch", "string"), ("code_repo", "string"),
+        ("memory_repo", "string"), ("system", "string"), ("version", "string"), ("edition", "string"), ("status", "string"),
         ("stage", "string"), ("requested_by", "string"), ("approver", "string"), ("curator", "string"),
         ("fs_file", "string"), ("ts_file", "string"), ("documents", "string"),
         ("rounds_analyse", "number"), ("rounds_build", "number"),
@@ -107,7 +119,15 @@ TABLES = {
     "ca_settings": [
         ("approver_email", "string"), ("sender_email", "string"), ("n8n_url", "string"), ("max_rounds", "number"),
         ("curator_email", "string"), ("gate_expiry_hours", "number"), ("reminder_hours", "number"),
-        ("gate4_enabled", "boolean"), ("github_repos", "string"),
+        ("gate4_enabled", "boolean"), ("admin_emails", "string"),
+    ],
+    # The client register: one row per client, written by CA – clients ("Add a client"). No secret in it: GitHub
+    # access comes from the GitHub App installed on the client's repositories.
+    "ca_clients": [
+        ("client", "string"), ("display_name", "string"), ("code_repo", "string"), ("memory_repo", "string"),
+        ("default_branch", "string"), ("system", "string"), ("version", "string"), ("edition", "string"),
+        ("active", "boolean"), ("added_by", "string"), ("added_at", "date"), ("changed_by", "string"),
+        ("changed_at", "date"),
     ],
 }
 COLTYPE = {t: dict(cols) for t, cols in TABLES.items()}
@@ -118,31 +138,32 @@ STATE_COLUMNS = ["status", "stage", "category", "rounds_analyse", "rounds_build"
                  "finished_at"]
 
 
-def client_repos():
-    """client key -> 'owner/repo' of its code repository (no secrets are read)."""
-    for name in ("clients.json", "clients.example.json"):
-        path = os.path.join(ROOT, "config", name)
-        if os.path.exists(path):
-            with open(path, encoding="utf-8") as f:
-                data = json.load(f)
-            out = {}
-            for key, c in data.items():
-                url = c.get("code_repo", "").removesuffix(".git")
-                parts = url.split("github.com/")[-1].split("/")
-                if len(parts) >= 2:
-                    out[key] = f"{parts[0]}/{parts[1]}"
-            return out
-    return {}
+# The intake form's client list comes from ca_clients. A Form Trigger's options are fixed in the workflow, so
+# deploy.py and CA – clients ("Add a client") write the current list into it; the generated files hold a
+# placeholder until then.
+CLIENT_PLACEHOLDER = "(no client yet: add one with the Add a client form)"
+ODOO_VERSIONS = ["20.0", "19.0", "18.0", "17.0", "16.0"]
 
 
-def client_branches():
-    """client key -> the branch a run starts from when the request names none (clients.json default_branch)."""
-    for name in ("clients.json", "clients.example.json"):
-        path = os.path.join(ROOT, "config", name)
-        if os.path.exists(path):
-            with open(path, encoding="utf-8") as f:
-                return {k: (c.get("default_branch") or "main") for k, c in json.load(f).items()}
-    return {}
+def client_label(row):
+    """How a client appears in the intake form's list: 'Acme Sdn Bhd (acme)'. Read the form takes the key back."""
+    return f"{row.get('display_name') or row['client']} ({row['client']})"
+
+
+def set_client_options(workflow, clients):
+    """Writes the active clients into every intake form of a workflow (the CA – clients JS does the same).
+    Returns how many forms were changed."""
+    labels = sorted((client_label(c) for c in clients if c.get("client") and c.get("active") is not False),
+                    key=str.lower) or [CLIENT_PLACEHOLDER]
+    changed = 0
+    for node in workflow["nodes"]:
+        if node["type"] == "n8n-nodes-base.formTrigger" and node["name"].endswith("Intake form"):
+            for field in node["parameters"]["formFields"]["values"]:
+                if field.get("fieldName") == "client":
+                    field["fieldOptions"] = {"values": [{"option": x} for x in labels]}
+                    field.pop("defaultValue", None)
+                    changed += 1
+    return changed
 
 
 # ---------------------------------------------------------------- design (emails, pages, forms)
@@ -451,6 +472,13 @@ def insert_events(wf, name, pos):
     return insert(wf, name, pos, "ca_run_events", {k: f"={{{{ $json.{k} }}}}" for k, _ in TABLES["ca_run_events"]})
 
 
+def read_clients(wf, name, pos):
+    """Every row of ca_clients (the client register). One empty item when there is none."""
+    return wf.add(name, "n8n-nodes-base.dataTable", 1.1, {
+        "resource": "row", "operation": "get", "dataTableId": table("ca_clients"), "returnAll": True}, pos,
+        alwaysOutputData=True)
+
+
 def read_settings(wf, name, pos):
     return wf.add(name, "n8n-nodes-base.dataTable", 1.1, {
         "resource": "row", "operation": "get", "dataTableId": table("ca_settings"),
@@ -507,8 +535,8 @@ def respond(wf, name, pos, body_expr, code_expr, content_type="text/html; charse
             {"name": "Referrer-Policy", "value": "no-referrer"}]}}}, pos)
 
 
-def webhook(wf, name, pos, path, method, response, auth=None, **extra):
-    params = {"httpMethod": method, "path": path, "responseMode": response, "options": {}}
+def webhook(wf, name, pos, path, method, response, auth=None, options=None, **extra):
+    params = {"httpMethod": method, "path": path, "responseMode": response, "options": options or {}}
     kw = dict(extra)
     if auth:
         params["authentication"] = "headerAuth"
@@ -854,6 +882,7 @@ function toStage(stage, cause, extra) {
   const request = { contract_version: '1', request_id: `${run.run_id}-${stage}-${attempt}`, run_id: run.run_id,
     client: run.client, project: run.project, category: categoryNow().value, priority: run.priority,
     base_branch: run.base_branch, requested_by: run.requested_by, stage,
+    client_profile: { code_repo: run.code_repo, memory_repo: run.memory_repo, system: run.system, version: run.version, edition: run.edition },
     input: cause === 'retry' ? (sendsOf(stage).at(-1)?.request?.input ?? {}) : stageInput(stage, extra) };
   const simulate = simulateFor(stage, attempt);
   if (simulate) request.simulate = simulate;
@@ -1092,7 +1121,7 @@ let n;
 if (notice === 'started') {
   n = { to: [run.requested_by || run.approver], kicker: 'Run started', title: 'Your run has started',
     intro: 'The agent is analysing the specification. The approver gets an email whenever a decision is needed; you get one when the run ends.',
-    body: factsTable([['Base branch', `<code>${esc(run.base_branch)}</code>`], ['Approver', esc(run.approver)]]) + '<div style="height:12px"></div>' + docsTable
+    body: factsTable([['Repository', `<code>${esc(String(run.code_repo).replace(/^https:\/\/github\.com\/|\.git$/g, ''))}</code>`], ['Base branch', `<code>${esc(run.base_branch)}</code>`], ['Approver', esc(run.approver)]]) + '<div style="height:12px"></div>' + docsTable
       + `<div style="font-weight:600;margin:16px 0 8px">What happens next</div><ol style="margin:0;padding-left:22px"><li>Analyse: questions if needed, then a technical spec draft</li><li>Gate 1: the approver approves the spec</li><li>Build: tests first, then code; Gate 2 checks it automatically</li><li>Review, then Gate 3: a developer reviews and merges the pull request</li>${run.gate4_enabled ? '<li>Gate 4: UAT result and release sign-off</li>' : ''}<li>Retro, then Gate 5: lessons are kept, edited or rejected</li></ol>` };
 } else if (notice === 'rejected') {
   n = { to: [run.requested_by || run.approver], kicker: 'Run not started', title: 'The run could not start',
@@ -1158,7 +1187,7 @@ def build_code_run(target):
                            "at each gate by email. You get a confirmation email with the run number.",
         "formFields": {"values": [
             {"fieldLabel": "Client", "fieldName": "client", "fieldType": "dropdown", "requiredField": True,
-             "defaultValue": "pilot", "fieldOptions": {"values": [{"option": k} for k in (client_repos() or {"pilot": ""})]}},
+             "fieldOptions": {"values": [{"option": CLIENT_PLACEHOLDER}]}},
             {"fieldLabel": "Project name", "fieldName": "project", "fieldType": "text",
              "placeholder": "e.g. Credit limit check on sales orders", "requiredField": True},
             {"fieldLabel": "Category", "fieldName": "category", "fieldType": "dropdown", "requiredField": True,
@@ -1184,7 +1213,8 @@ def build_code_run(target):
                                                       "number is on its way."}}},
     }, (-1700, 0), webhookId=nid("ca-code-run", "intake/webhook"),
         notes="Only people logged in to n8n can open this form. No Form node may follow it in this workflow: "
-              "that would turn it into a multi-page form and keep the requester waiting for the gates.")
+              "that would turn it into a multi-page form and keep the requester waiting for the gates. The client "
+              "list is written from ca_clients by deploy.py and by CA – clients (Add a client).")
     code(wf, "Read the form", (-1460, 0), f"""
 // The submitted form as an intake request: fields plus the uploaded files (base64, for the runner).
 // No base branch on the form: the run starts from the client's default branch. No run mode on the server form: live.
@@ -1200,25 +1230,29 @@ for (const [key, meta] of Object.entries(item.binary ?? {{}})) {{
   documents.push({{ kind: KINDS[field], name: meta.fileName ?? key, media_type: meta.mimeType ?? '', bytes: buf.length,
     content_base64: buf.toString('base64') }});
 }}
-return [{{ json: {{ source: 'form', client: f.client, project: f.project,
+const client = (String(f.client ?? '').match(/\\(([a-z0-9-]+)\\)$/) ?? [])[1] ?? f.client;   // 'Acme Sdn Bhd (acme)' -> acme
+return [{{ json: {{ source: 'form', client, project: f.project,
   category: f.category === {json.dumps(CATEGORY_AUTO_LABEL)} ? 'auto' : f.category, priority: f.priority,
   base_branch: '', mode: f.mode === undefined ? 'live' : (MODES[f.mode] ?? 'invalid'), requested_by: f.user?.email ?? '', documents }} }}];
 """)
     webhook(wf, "Intake API", (-1700, 300), INTAKE_API_PATH, "POST", "responseNode", auth=CA_API,
             notes="POST a JSON run request (see n8n/README.md). Header X-CA-Token. Used by other systems and by "
                   "the automated tests; the form is the way in for people.")
+    read_clients(wf, "Read clients for the API", (-1460, 300))
     # The intake checks, shared by the API path (which must answer before it joins the form path) and 'New run'.
     check_js = f"""
-function checkIntake(intake) {{
-  const CLIENTS = {json.dumps(sorted(client_repos() or {"pilot": ""}))};
-  const BRANCHES = {json.dumps(client_branches())};   // each client's default branch (clients.json)
+function checkIntake(intake, rows) {{
+  // rows: ca_clients. Only active clients can start runs; each run starts from its client's default branch.
+  const known = Object.fromEntries((rows ?? []).filter((r) => r?.client && r.active !== false).map((r) => [r.client, r]));
+  const CLIENTS = Object.keys(known).sort();
   const MODES = {json.dumps([k for k, _ in MODES])};
   const MAX = {MAX_DOC_MB} * 1000 * 1000;
   const errors = [];
   const lower = (v) => String(v ?? '').trim().toLowerCase();
   const client = lower(intake.client), category = lower(intake.category), priority = lower(intake.priority) || 'normal';
-  const project = String(intake.project ?? '').trim(), base_branch = String(intake.base_branch ?? '').trim() || BRANCHES[client] || 'main';
-  if (!CLIENTS.includes(client)) errors.push(`Client must be one of: ${{CLIENTS.join(', ')}}.`);
+  const profile = known[client];
+  const project = String(intake.project ?? '').trim(), base_branch = String(intake.base_branch ?? '').trim() || profile?.default_branch || 'main';
+  if (!profile) errors.push(CLIENTS.length ? `Client must be one of: ${{CLIENTS.join(', ')}}.` : 'No client is registered yet: an admin adds one with the Add a client form.');
   if (project.length < 3 || project.length > 200) errors.push('Project name must be 3 to 200 characters.');
   if (!['enhancement', 'report', 'auto'].includes(category)) errors.push('Category must be Enhancement, Report, or auto (the agent suggests one).');
   if (!['low', 'normal', 'high'].includes(priority)) errors.push('Priority must be Low, Normal or High.');
@@ -1236,15 +1270,17 @@ function checkIntake(intake) {{
   }}
   if (new Set(docs.map((d) => d.kind)).size !== docs.length) errors.push('Each kind of document may be sent once.');
   return {{ errors, client, category, priority, project: project.slice(0, 200), base_branch,
-    mode: MODES.includes(intake.mode) ? intake.mode : 'invalid', docs }};
+    mode: MODES.includes(intake.mode) ? intake.mode : 'invalid', docs,
+    profile: {{ code_repo: profile?.code_repo ?? '', memory_repo: profile?.memory_repo ?? '', system: profile?.system ?? '',
+      version: profile?.version ?? '', edition: profile?.edition ?? '' }} }};
 }}
 const newRunId = () => `R-${{$now.toFormat('yyyyMMdd')}}-${{$execution.id}}`;
 """
-    code(wf, "Read the API request", (-1460, 300), check_js + """
+    code(wf, "Read the API request", (-1220, 300), check_js + """
 // The API body as an intake request, checked here so 'Answer the API' can reply before the path joins the
 // form's. (n8n refuses a form whose later nodes include a Respond to Webhook node, so the reply must stay on
 // this path.) 'New run' runs the same checks again for both ways in.
-const b = $input.first().json.body ?? {};
+const b = $('Intake API').first().json.body ?? {};
 const documents = (Array.isArray(b.documents) ? b.documents : []).map((d) => {
   const content = String(d?.content_base64 ?? '');
   return { kind: String(d?.kind ?? '').toUpperCase(), name: String(d?.name ?? ''), media_type: String(d?.media_type ?? ''),
@@ -1252,17 +1288,18 @@ const documents = (Array.isArray(b.documents) ? b.documents : []).map((d) => {
 });
 const intake = { source: 'api', client: b.client, project: b.project, category: b.category, priority: b.priority ?? 'normal',
   base_branch: b.base_branch ?? '', mode: b.mode ?? 'live', requested_by: b.requested_by ?? '', documents };
-return [{ json: { ...intake, run_id: newRunId(), errors: checkIntake(intake).errors } }];
+return [{ json: { ...intake, run_id: newRunId(), errors: checkIntake(intake, $('Read clients for the API').all().map((i) => i.json)).errors } }];
 """)
-    respond(wf, "Answer the API", (-1220, 300), "={{ JSON.stringify($json.errors.length ? { accepted: false, errors: $json.errors } : { accepted: true, run_id: $json.run_id }) }}",
+    respond(wf, "Answer the API", (-980, 300), "={{ JSON.stringify($json.errors.length ? { accepted: false, errors: $json.errors } : { accepted: true, run_id: $json.run_id }) }}",
             "={{ $json.errors.length ? 400 : 202 }}", content_type="application/json", kind="text")
     read_settings(wf, "Read settings", (-1220, 0))
-    code(wf, "New run", (-980, 0), f"""{check_js}
+    read_clients(wf, "Read clients", (-980, 0))
+    code(wf, "New run", (-740, 0), f"""{check_js}
 // The run: one per intake. Every later node reads it with {RUN}. Checks are the same for form and API.
 const intake = $('Read the form').isExecuted ? $('Read the form').first().json : $('Read the API request').first().json;
-const s = $input.first().json;
+const s = $('Read settings').first().json;
 if (!s.approver_email) throw new Error('No settings: run n8n/deploy.py, then check the ca_settings table.');
-const c = checkIntake(intake);
+const c = checkIntake(intake, $('Read clients').all().map((i) => i.json));
 const {{ errors, client, category, priority, project, base_branch, docs }} = c;
 const base = String(s.n8n_url || '').replace(/\\/$/, '');
 const kb = (n) => `${{Math.max(1, Math.round(n / 1024))}} KB`;
@@ -1271,6 +1308,7 @@ return [{{ json: {{
   execution_id: String($execution.id),
   source: intake.source, errors,
   client, project, category, priority, base_branch,
+  ...c.profile,   // the client as registered now: code_repo, memory_repo, system, version, edition
   mode: c.mode,
   requested_by: String(intake.requested_by ?? '').trim(),
   documents: docs,
@@ -1288,9 +1326,10 @@ return [{{ json: {{
   started_at: $now.toISO(),
 }} }}];
 """)
-    if_true(wf, "Request complete?", (-740, 0), f"={{{{ {RUN}.errors.length === 0 }}}}")
+    if_true(wf, "Request complete?", (-500, 0), f"={{{{ {RUN}.errors.length === 0 }}}}")
     runs_cols = {k: f"={{{{ {RUN}.{k} }}}}" for k in ("run_id", "client", "project", "category", "priority", "mode",
-                                                      "base_branch", "requested_by", "approver", "curator", "fs_file",
+                                                      "base_branch", "code_repo", "memory_repo", "system", "version",
+                                                      "edition", "requested_by", "approver", "curator", "fs_file",
                                                       "ts_file", "execution_id", "started_at")}
     insert(wf, "Log new run", (-20, -100), "ca_runs", runs_cols | {
         "status": "analysing", "stage": "analyse", "documents": f"={{{{ {RUN}.doc_summary }}}}",
@@ -1303,8 +1342,8 @@ return [{{ json: {{
     code(wf, "Notice: started", (220, -100), "return [{ json: { notice: 'started' } }];")
     code(wf, "Notice: rejected", (220, 120), "return [{ json: { notice: 'rejected' } }];")
     wf.chain("Intake form", "Read the form", "Read settings")
-    wf.chain("Intake API", "Read the API request", "Answer the API", "Read settings")
-    wf.chain("Read settings", "New run", "Request complete?")
+    wf.chain("Intake API", "Read clients for the API", "Read the API request", "Answer the API", "Read settings")
+    wf.chain("Read settings", "Read clients", "New run", "Request complete?")
     wf.link("Request complete?", "Log new run", 0)
     wf.link("Request complete?", "Log rejected run", 1)
     wf.link("Log new run", "Notice: started")
@@ -1444,52 +1483,76 @@ return d.answer.lessons.map((l) => ({ json: { run_id: run.run_id, client: run.cl
 
 def build_github(target):
     wf = WF("ca-github-events", WF_GITHUB, "CA – GitHub events", target)
-    repos = client_repos()
-    owner, repo = (next(iter(repos.values())) if repos else "owner/repo").split("/")
-    wf.add("GitHub", "n8n-nodes-base.githubTrigger", 1, {
-        "authentication": "accessToken",
-        "owner": {"__rl": True, "mode": "name", "value": owner},
-        "repository": {"__rl": True, "mode": "name", "value": repo},
-        "events": ["pull_request", "pull_request_review"], "options": {}}, (0, 0),
-        credentials=GITHUB_API, webhookId=nid("ca-github-events", "github/webhook"), disabled=target != "server",
-        notes="Server only. Registers a signed webhook on the client repo (n8n generates the secret and checks "
-              "X-Hub-Signature-256 on every delivery). One trigger per client repo.")
-    webhook(wf, "Replay an event (tests)", (0, 240), REPLAY_PATH, "POST", "lastNode", auth=CA_API,
-            disabled=target == "server",
-            notes="Laptop only (disabled on the server): the automated tests send GitHub's exact payloads here, "
-                  "with the X-GitHub-Event header, to test Gate 3 without a public address.")
-    read_settings(wf, "Read settings", (240, 120))
-    code(wf, "Read the event", (480, 120), f"""
+    wf.note("Note: GitHub events", (0, -330), (
+        "## CA – GitHub events (Workflow B)\n"
+        "The GitHub App's webhook: GitHub reports pull request events of every client repo the app is installed "
+        "on to this one address.\n\n"
+        "1. The runner checks GitHub's signature (X-Hub-Signature-256, the app's webhook secret). Unsigned or "
+        "wrongly signed deliveries are refused with 401 before anything is read.\n"
+        "2. The repo must be a client's code repo in ca_clients and the branch a run branch (run/R-…).\n"
+        "3. Merged, changes requested or closed decides Gate 3 of a run waiting there; anything else is ignored "
+        "(and logged when it names a run).\n\n"
+        "Laptop: GitHub reaches this address only through a tunnel; the automated tests send signed deliveries."),
+        width=640, height=300)
+    webhook(wf, "GitHub", (0, 120), GITHUB_PATH, "POST", "responseNode", options={"rawBody": True},
+            notes="The GitHub App's webhook URL: <n8n address>/webhook/" + GITHUB_PATH + ". No n8n credential: "
+                  "GitHub proves each delivery with its signature, which the next nodes check.")
+    code(wf, "Read the delivery", (240, 120), """
+// The exact bytes GitHub signed (the raw body), its signature and the event name.
+const item = $input.first();
+const h = Object.fromEntries(Object.entries(item.json.headers ?? {}).map(([k, v]) => [k.toLowerCase(), v]));
+const key = Object.keys(item.binary ?? {})[0];
+const raw = key ? await this.helpers.getBinaryDataBuffer(0, key) : Buffer.alloc(0);
+let payload = {};
+try { payload = JSON.parse(raw.toString('utf8') || '{}'); } catch (e) { payload = {}; }
+return [{ json: { signature: String(h['x-hub-signature-256'] ?? ''), body_base64: raw.toString('base64'),
+  event: String(h['x-github-event'] ?? ''), delivery: String(h['x-github-delivery'] ?? ''), payload } }];
+""")
+    wf.add("Check the signature", "n8n-nodes-base.httpRequest", 4.2, {
+        "method": "POST", "url": f"{RUNNER}/github/verify", "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth", "sendBody": True, "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ signature: $json.signature, body_base64: $json.body_base64 }) }}",
+        "options": {"timeout": 20000}}, (480, 120), credentials=CODE_RUNNER, retryOnFail=True, maxTries=2,
+        waitBetweenTries=2000, onError="continueErrorOutput",
+        notes="The runner holds the app's webhook secret and compares GitHub's HMAC-SHA256 signature in constant "
+              "time. The secret never enters n8n.")
+    if_true(wf, "Signed by GitHub?", (720, 60), "={{ $json.valid === true }}")
+    respond(wf, "Refuse the delivery", (960, 260), "={{ JSON.stringify({ error: 'The delivery is not signed with the GitHub App webhook secret.', reason: $json.reason }) }}",
+            "={{ 401 }}", content_type="application/json")
+    respond(wf, "Cannot check now", (720, 380), "={{ JSON.stringify({ error: 'The signature could not be checked now: the runner is unreachable or has no GitHub App webhook secret. Redeliver it from the GitHub App settings (Advanced, Recent deliveries) once that is fixed.' }) }}",
+            "={{ 503 }}", content_type="application/json")
+    read_clients(wf, "Read clients", (960, 40))
+    code(wf, "Read the event", (1200, 40), r"""
 // Turns a GitHub event into a Gate 3 outcome for one run, or says why it is ignored.
-const t = $('GitHub').isExecuted ? $('GitHub').first().json : $('Replay an event (tests)').first().json;
-const s = $input.first().json;
-const h = Object.fromEntries(Object.entries(t.headers ?? {{}}).map(([k, v]) => [k.toLowerCase(), v]));
-const event = h['x-github-event'], p = t.body ?? {{}};
-const repos = Object.fromEntries(String(s.github_repos ?? '').split(/[;,\\s]+/).filter(Boolean).map((x) => x.split('=')));
+const d = $('Read the delivery').first().json;
+const event = d.event, p = d.payload ?? {};
+const repoOf = (url) => String(url ?? '').replace(/^https:\/\/github\.com\//, '').replace(/\.git$/, '').toLowerCase();
+const clients = $input.all().map((i) => i.json).filter((r) => r?.client);
 const fullName = p.repository?.full_name ?? '';
-const client = Object.keys(repos).find((k) => repos[k].toLowerCase() === fullName.toLowerCase());
-const pr = p.pull_request ?? {{}};
+const client = clients.find((r) => repoOf(r.code_repo) === fullName.toLowerCase())?.client;
+const pr = p.pull_request ?? {};
 const branch = pr.head?.ref ?? '';
-const m = branch.match(/^run\\/(R-[0-9]{{8}}-[0-9]+)$/);
-const out = {{ event, action: p.action, repo: fullName, client: client ?? '', branch, run_id: m?.[1] ?? '', pr_url: pr.html_url ?? '',
-  relevant: false, reason: '', outcome: '', comment: '', actor: '' }};
-if (!client) out.reason = `repository ${{fullName || '(none)'}} is not a client repo in ca_settings.github_repos`;
-else if (!out.run_id) out.reason = `branch ${{branch || '(none)'}} is not a run branch`;
-else if (event === 'pull_request' && p.action === 'closed') {{
+const m = branch.match(/^run\/(R-[0-9]{8}-[0-9]+)$/);
+const out = { event, action: p.action ?? '', delivery: d.delivery, repo: fullName, client: client ?? '', branch, run_id: m?.[1] ?? '',
+  pr_url: pr.html_url ?? '', relevant: false, reason: '', outcome: '', comment: '', actor: '' };
+if (event === 'ping') out.reason = 'ping: GitHub checked the webhook address';
+else if (!client) out.reason = `repository ${fullName || '(none)'} is not the code repo of a client in ca_clients`;
+else if (!out.run_id) out.reason = `branch ${branch || '(none)'} is not a run branch`;
+else if (event === 'pull_request' && p.action === 'closed') {
   out.relevant = true;
   out.outcome = pr.merged ? 'Merged' : 'Closed without merging';
   out.actor = (pr.merged ? pr.merged_by?.login : p.sender?.login) ?? '';
-}} else if (event === 'pull_request_review' && p.action === 'submitted' && String(p.review?.state).toLowerCase() === 'changes_requested') {{
+} else if (event === 'pull_request_review' && p.action === 'submitted' && String(p.review?.state).toLowerCase() === 'changes_requested') {
   out.relevant = true;
   out.outcome = 'Changes requested';
   out.actor = p.review?.user?.login ?? '';
   out.comment = String(p.review?.body ?? '').slice(0, 4000) || 'Changes requested in GitHub (no comment).';
-}} else out.reason = `${{event}} ${{p.action ?? ''}} does not decide Gate 3`;
-return [{{ json: out }}];
+} else out.reason = `${event} ${p.action ?? ''} does not decide Gate 3`;
+return [{ json: out }];
 """)
-    if_true(wf, "Decides Gate 3?", (720, 120), "={{ $json.relevant }}")
-    runs_get(wf, "Find the run", (960, 40), "run_id", "={{ $json.run_id }}")
-    code(wf, "Check the run", (1200, 40), """
+    if_true(wf, "Decides Gate 3?", (1440, 40), "={{ $json.relevant }}")
+    runs_get(wf, "Find the run", (1680, -40), "run_id", "={{ $json.run_id }}")
+    code(wf, "Check the run", (1920, -40), r"""
 const e = $('Read the event').first().json;
 const row = $input.first().json;
 const PAST = { Merged: 'merged', 'Changes requested': 'changes requested', 'Closed without merging': 'closed without merging' };
@@ -1499,33 +1562,36 @@ else if (row.client !== e.client) reason = `run ${e.run_id} belongs to client ${
 else if (row.pending_gate !== 'gate3') reason = `run ${e.run_id} is not waiting at Gate 3 (status: ${row.status})`;
 const label = PAST[e.outcome];
 return [{ json: { ok: !reason, reason, run_id: e.run_id,
-  resume: String(row?.resume_url ?? '').replace(/^https?:\\/\\/[^/]+/, 'http://127.0.0.1:5678'),
+  resume: String(row?.resume_url ?? '').replace(/^https?:\/\/[^/]+/, 'http://127.0.0.1:5678'),
   answer: { gate: 'gate3', outcome: e.outcome, comment: e.comment, actor: e.actor ? `${e.actor} (GitHub)` : 'GitHub',
     source: 'github', decided_at: $now.toISO(), label,
-    record: `${label} ${$now.toFormat('yyyy-MM-dd HH:mm')} by ${e.actor || 'unknown'} on GitHub${e.comment ? ': ' + e.comment.replace(/\\s+/g, ' ').slice(0, 300) : ''}` } } }];
+    record: `${label} ${$now.toFormat('yyyy-MM-dd HH:mm')} by ${e.actor || 'unknown'} on GitHub${e.comment ? ': ' + e.comment.replace(/\s+/g, ' ').slice(0, 300) : ''}` } } }];
 """)
-    if_true(wf, "Waiting at Gate 3?", (1440, 40), "={{ $json.ok }}")
+    if_true(wf, "Waiting at Gate 3?", (2160, -40), "={{ $json.ok }}")
     wf.add("Resume the run", "n8n-nodes-base.httpRequest", 4.2, {
         "method": "POST", "url": "={{ $json.resume }}", "authentication": "genericCredentialType",
         "genericAuthType": "httpHeaderAuth", "sendBody": True, "specifyBody": "json",
-        "jsonBody": "={{ JSON.stringify($json.answer) }}", "options": {"timeout": 20000}}, (1680, -40),
+        "jsonBody": "={{ JSON.stringify($json.answer) }}", "options": {"timeout": 20000}}, (2400, -120),
         credentials=GATE_DECISION, onError="continueErrorOutput")
-    code(wf, "Resumed", (1920, -100), "return [{ json: { result: 'resumed', run_id: $('Check the run').first().json.run_id, outcome: $('Check the run').first().json.answer.outcome } }];")
-    code(wf, "Not resumed", (1920, 40), "return [{ json: { result: 'ignored', run_id: $('Check the run').first().json.run_id, reason: 'the run did not accept the event (no longer waiting)' } }];")
-    code(wf, "Ignored", (1680, 160), """
+    code(wf, "Resumed", (2640, -180), "return [{ json: { result: 'resumed', run_id: $('Check the run').first().json.run_id, outcome: $('Check the run').first().json.answer.outcome } }];")
+    code(wf, "Not resumed", (2640, -40), "return [{ json: { result: 'ignored', run_id: $('Check the run').first().json.run_id, reason: 'the run did not accept the event (no longer waiting)' } }];")
+    code(wf, "Ignored", (2400, 80), """
 const e = $('Read the event').first().json;
 const c = $('Check the run').isExecuted ? $('Check the run').first().json : null;
 return [{ json: { result: 'ignored', run_id: e.run_id, reason: c?.reason || e.reason } }];
 """)
-    insert(wf, "Log the ignored event", (1920, 220), "ca_run_events", {
+    if_true(wf, "Names a run?", (2640, 80), "={{ !!$json.run_id }}")
+    insert(wf, "Log the ignored event", (2880, 160), "ca_run_events", {
         "run_id": "={{ $json.run_id }}", "at": "={{ $now.toISO() }}", "kind": "github event ignored", "gate": "gate3",
         "outcome": "={{ $('Read the event').first().json.event + ' ' + $('Read the event').first().json.action }}",
         "actor": "GitHub", "detail": "={{ $json.reason }}"})
-    code(wf, "Reply", (2160, 220), "return [{ json: $('Ignored').first().json }];")
-    if_true(wf, "Names a run?", (1920, 120), "={{ !!$json.run_id }}")
-    wf.link("GitHub", "Read settings")
-    wf.link("Replay an event (tests)", "Read settings")
-    wf.chain("Read settings", "Read the event", "Decides Gate 3?")
+    code(wf, "Reply", (3120, 160), "return [{ json: $('Ignored').first().json }];")
+    respond(wf, "Answer GitHub", (3360, -40), "={{ JSON.stringify($json) }}", "={{ 200 }}", content_type="application/json")
+    wf.chain("GitHub", "Read the delivery", "Check the signature", "Signed by GitHub?")
+    wf.link("Check the signature", "Cannot check now", 1)
+    wf.link("Signed by GitHub?", "Read clients", 0)
+    wf.link("Signed by GitHub?", "Refuse the delivery", 1)
+    wf.chain("Read clients", "Read the event", "Decides Gate 3?")
     wf.link("Decides Gate 3?", "Find the run", 0)
     wf.link("Decides Gate 3?", "Ignored", 1)
     wf.chain("Find the run", "Check the run", "Waiting at Gate 3?")
@@ -1537,7 +1603,285 @@ return [{ json: { result: 'ignored', run_id: e.run_id, reason: c?.reason || e.re
     wf.link("Names a run?", "Log the ignored event", 0)
     wf.link("Names a run?", "Reply", 1)
     wf.link("Log the ignored event", "Reply")
+    for end in ("Resumed", "Not resumed", "Reply"):
+        wf.link(end, "Answer GitHub")
     return wf.done({"errorWorkflow": WF_ERROR})
+
+
+# ================================================================ CA – clients (the client register)
+
+CLIENTS_CHECK_JS = r"""
+// The admin request as a client record, checked. Same rules for the form (which calls this API) and other callers.
+const b = $('Clients API').first().json.body ?? {};
+const s = $('Read settings').first().json;
+const rows = $('Read clients').all().map((i) => i.json).filter((r) => r?.client);
+const VERSIONS = %(versions)s;
+const clean = (v) => String(v ?? '').trim();
+const errors = [];
+let status = 400;
+function repo(v, label) {
+  const t = clean(v).replace(/^git@github\.com:/i, 'https://github.com/').replace(/\/+$/, '');
+  const m = t.match(/^(?:https?:\/\/(?:www\.)?github\.com\/)?([A-Za-z0-9][A-Za-z0-9-]{0,38})\/([A-Za-z0-9._-]{1,100}?)(?:\.git)?$/i);
+  if (!m) { errors.push(`${label}: give it as owner/repository or its GitHub address.`); return ''; }
+  return `https://github.com/${m[1]}/${m[2]}.git`;
+}
+const action = clean(b.action || 'add').toLowerCase();
+const actor = clean(b.actor) || 'CA admin API';
+let out = { action, actor, simulate: b.simulate ?? null };
+if (action === 'add') {
+  const client = clean(b.client).toLowerCase();
+  const display_name = clean(b.display_name) || client;
+  if (!/^[a-z0-9][a-z0-9-]{1,39}$/.test(client)) errors.push('Short name: 2 to 40 lowercase letters, digits or hyphens, starting with a letter or digit.');
+  if (display_name.length < 2 || display_name.length > 100) errors.push('Client name must be 2 to 100 characters.');
+  const code_repo = repo(b.code_repo, 'Code repository'), memory_repo = repo(b.memory_repo, 'Memory repository');
+  const default_branch = clean(b.default_branch) || 'main';
+  if (!/^[A-Za-z0-9][A-Za-z0-9._\/-]{0,99}$/.test(default_branch) || default_branch.includes('..')) errors.push('Default branch is not a valid branch name.');
+  const version = clean(b.version) || VERSIONS[0];
+  if (!VERSIONS.includes(version)) errors.push(`Odoo version must be one of: ${VERSIONS.join(', ')}.`);
+  const edition = clean(b.edition).toLowerCase() || 'community';
+  if (!['community', 'enterprise'].includes(edition)) errors.push('Edition must be Community or Enterprise.');
+  if (code_repo && code_repo.toLowerCase() === memory_repo.toLowerCase()) errors.push('The memory repository must be a different repository from the code repository.');
+  if (b.simulate !== undefined && b.simulate !== null && !['ok', 'not_installed'].includes(b.simulate)) errors.push('simulate must be ok or not_installed (automated tests only).');
+  if (!errors.length) {
+    const same = rows.find((r) => r.client === client);
+    if (same) errors.push(`A client with the short name ${client} already exists${same.active === false ? ' (inactive)' : ''}. Choose another short name.`);
+    const user = rows.find((r) => r.active !== false && String(r.code_repo).toLowerCase() === code_repo.toLowerCase());
+    if (user) errors.push(`${code_repo.replace(/^https:\/\/github\.com\/|\.git$/g, '')} is already the code repository of client ${user.client}.`);
+    if (errors.length) status = 409;
+  }
+  out = { ...out, client, display_name, code_repo, memory_repo, default_branch, system: 'odoo', version, edition };
+} else if (action === 'deactivate') {
+  const client = clean(b.client).toLowerCase();
+  const row = rows.find((r) => r.client === client);
+  if (!row) { status = 404; errors.push(`No client with the short name ${client || '(none)'}.`); }
+  else if (row.active === false) { status = 409; errors.push(`Client ${client} is already inactive.`); }
+  out = { ...out, client, display_name: row?.display_name ?? client, code_repo: row?.code_repo ?? '', memory_repo: row?.memory_repo ?? '',
+    default_branch: row?.default_branch ?? '', system: row?.system ?? '', version: row?.version ?? '', edition: row?.edition ?? '' };
+} else errors.push('action must be add or deactivate.');
+const admins = [...new Set(String(s.admin_emails || s.approver_email || '').split(/[;,\s]+/).filter(Boolean))];
+return [{ json: { ...out, ok: !errors.length, status: errors.length ? status : 0, errors, admins, sender: s.sender_email,
+  n8n_url: String(s.n8n_url ?? '').replace(/\/$/, '') } }];
+"""
+
+CLIENTS_EMAIL_JS = r"""
+// Confirmation to the admins: what was registered, what the GitHub check found, and what changed for requesters.
+const c = $('Check the request').first().json;
+const added = c.action === 'add';
+const check = added ? $('Read the check').first().json.check : null;
+const forms = $('Forms refreshed').first().json;
+const repoName = (u) => String(u ?? '').replace(/^https:\/\/github\.com\/|\.git$/g, '');
+const yes = (v, t, f) => v ? badge(t, C.ok, C.ok_soft) : badge(f, C.bad, C.bad_soft);
+const facts = factsTable([
+  ['Client', `<strong>${esc(c.display_name)}</strong> (${esc(c.client)})`],
+  ['Code repository', `<code>${esc(repoName(c.code_repo))}</code>`],
+  ['Memory repository', `<code>${esc(repoName(c.memory_repo))}</code>`],
+  ['Default branch', `<code>${esc(c.default_branch)}</code>`],
+  ['System', `Odoo ${esc(c.version)} ${esc(cap(c.edition))}`],
+  [added ? 'Added by' : 'Deactivated by', esc(c.actor)],
+]);
+const checks = added ? factsTable([
+  ['GitHub App on the code repo', yes(check?.code_repo?.installed, 'Installed', 'Not installed') + ` ${check?.code_repo?.branch_exists ? 'branch ' + esc(c.default_branch) + ' found' : ''}`],
+  ['GitHub App on the memory repo', yes(check?.memory_repo?.installed, 'Installed', 'Not installed')],
+  ['Checked', check?.simulated ? badge('Simulated (automated test)', C.warn, C.warn_soft) : 'Live, against GitHub'],
+]) : '';
+const formNote = forms.updated.length
+  ? `The Start a code run form now ${added ? 'lists' : 'no longer lists'} this client (${esc(forms.updated.join(', '))}).`
+  : 'The Start a code run form could not be updated: run n8n/deploy.py to refresh its client list.';
+const html = emailHtml({
+  preheader: added ? `${c.display_name} can now start code runs.` : `${c.display_name} can no longer start code runs.`,
+  kicker: 'Clients', title: added ? 'Client added' : 'Client deactivated',
+  intro: (added ? 'A client was registered. Runs can be started for it from now on.' : 'This client was deactivated. Runs already started go on; new runs cannot be started for it. Its history is kept.') + ' ' + formNote,
+  facts, body: checks,
+  cta: '', ctaNote: '',
+  footer: 'Sent by the code-automation framework (CA – clients). The client register is the ca_clients data table in n8n.',
+});
+return [{ json: { to: [...new Set([...c.admins, /@/.test(c.actor) ? c.actor : ''].filter(Boolean))].join(', '),
+  subject: `[Clients] ${added ? 'Client added' : 'Client deactivated'}: ${c.display_name} (${c.client})`, html } }];
+"""
+
+
+def build_clients(target):
+    wf = WF("ca-clients", WF_CLIENTS, "CA – clients", target)
+    wf.note("Note: clients", (-60, -640), (
+        "## CA – clients\n"
+        "The client register (data table ca_clients). An admin adds a client once its GitHub side is ready: the "
+        "Code automation GitHub App is installed on the client's code repo and on its memory repo.\n\n"
+        "1. **Form** (people, admins only: ca_settings.admin_emails) → calls the API below and shows its answer.\n"
+        "2. **API** (header X-CA-Admin-Token): checks the request, asks the runner whether the app can reach both "
+        "repos, saves the client, writes the new client list into the intake form(s), emails the admins.\n\n"
+        "No secret is entered or stored: GitHub access is the app's.\n\n"
+        "Generated by `n8n/build_workflows.py`: change the script, not this canvas."), width=620, height=300)
+    # ---- the form (people)
+    wf.add("Add a client form", "n8n-nodes-base.formTrigger", 2.6, {
+        "authentication": "n8nUserAuth",
+        "formTitle": "Add a client",
+        "formDescription": "Registers a client so code runs can be started for it. Before you start, install the "
+                           "Code automation GitHub App on the client's code repository and on its memory repository. "
+                           "Admins only.",
+        "formFields": {"values": [
+            {"fieldLabel": "Client name", "fieldName": "display_name", "fieldType": "text", "requiredField": True,
+             "placeholder": "e.g. Acme Sdn Bhd"},
+            {"fieldLabel": "Short name", "fieldName": "client", "fieldType": "text", "requiredField": True,
+             "placeholder": "e.g. acme (lowercase letters, digits and hyphens)"},
+            {"fieldLabel": "Code repository", "fieldName": "code_repo", "fieldType": "text", "requiredField": True,
+             "placeholder": "owner/repository, e.g. acme-co/acme-odoo-addons"},
+            {"fieldLabel": "Memory repository", "fieldName": "memory_repo", "fieldType": "text", "requiredField": True,
+             "placeholder": "owner/repository, e.g. our-company/memory-acme"},
+            {"fieldLabel": "Default branch, optional", "fieldName": "default_branch", "fieldType": "text",
+             "requiredField": False, "placeholder": "main (runs start from this branch)"},
+            {"fieldLabel": "Odoo version", "fieldName": "version", "fieldType": "dropdown", "requiredField": True,
+             "defaultValue": ODOO_VERSIONS[0], "fieldOptions": {"values": [{"option": v} for v in ODOO_VERSIONS]}},
+            {"fieldLabel": "Edition", "fieldName": "edition", "fieldType": "dropdown", "requiredField": True,
+             "defaultValue": "Community", "fieldOptions": {"values": [{"option": "Community"}, {"option": "Enterprise"}]}},
+        ]},
+        "responseMode": "onReceived",
+        "options": {"path": ADD_CLIENT_PATH, "buttonLabel": "Check and add the client", "appendAttribution": False,
+                    "includeUserInOutput": True, "customCss": FORM_CSS},
+    }, (0, -200), webhookId=nid("ca-clients", "form/webhook"),
+        notes="Only people logged in to n8n can open it; only the emails in ca_settings.admin_emails may add a client.")
+    code(wf, "Read the form", (240, -200), """
+const f = $input.first().json;
+return [{ json: { action: 'add', display_name: f.display_name, client: f.client, code_repo: f.code_repo, memory_repo: f.memory_repo,
+  default_branch: f.default_branch ?? '', version: f.version, edition: String(f.edition ?? '').toLowerCase(), actor: f.user?.email ?? '' } }];
+""")
+    read_settings(wf, "Read settings (form)", (480, -200))
+    if_true(wf, "Admin?", (720, -200), "={{ String($json.admin_emails || $json.approver_email || '').toLowerCase()"
+            ".split(/[;,\\s]+/).includes(String($('Read the form').first().json.actor).toLowerCase()) }}")
+    wf.add("Send to the clients API", "n8n-nodes-base.httpRequest", 4.2, {
+        "method": "POST", "url": f"{SELF}/webhook/{CLIENTS_API_PATH}", "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth", "sendBody": True, "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($('Read the form').first().json) }}",
+        "options": {"timeout": 120000, "response": {"response": {"fullResponse": True, "neverError": True}}}},
+        (960, -260), credentials=CA_ADMIN, onError="continueRegularOutput")
+    form_done = {"operation": "completion", "respondWith": "text",
+                 "options": {"customCss": FORM_CSS, "appendAttribution": False}}
+    wf.add("Show the result", "n8n-nodes-base.form", 2.5, {**form_done,
+        "completionTitle": "={{ $json.body?.ok ? ($json.body.action === 'add' ? 'Client added' : 'Done') : 'The client was not added' }}",
+        "completionMessage": "={{ $json.body?.ok ? $json.body.message : ($json.body?.errors ?? [$json.error?.message ?? 'No answer from the clients API.']).map((e) => '• ' + e).join('\\n') }}"},
+        (1200, -260), webhookId=nid("ca-clients", "result/webhook"))
+    wf.add("Not allowed", "n8n-nodes-base.form", 2.5, {**form_done,
+        "completionTitle": "Only admins can add clients",
+        "completionMessage": "={{ 'You are signed in as ' + ($('Read the form').first().json.actor || 'an unknown user') + ', which is not in ca_settings.admin_emails. Ask an admin to add the client, or to add you as an admin.' }}"},
+        (960, -100), webhookId=nid("ca-clients", "denied/webhook"))
+    wf.chain("Add a client form", "Read the form", "Read settings (form)", "Admin?")
+    wf.link("Admin?", "Send to the clients API", 0)
+    wf.link("Admin?", "Not allowed", 1)
+    wf.link("Send to the clients API", "Show the result")
+
+    # ---- the API (systems, tests, and the form above)
+    webhook(wf, "Clients API", (0, 300), CLIENTS_API_PATH, "POST", "responseNode", auth=CA_ADMIN,
+            notes="POST {action: add | deactivate, client, display_name, code_repo, memory_repo, default_branch, "
+                  "version, edition, actor}. Header X-CA-Admin-Token. Answers 201 added, 200 deactivated, 400/404/409 "
+                  "with the reasons, 422 when the GitHub App cannot reach a repo, 502/503 when that cannot be checked.")
+    read_clients(wf, "Read clients", (240, 300))
+    read_settings(wf, "Read settings", (480, 300))
+    code(wf, "Check the request", (720, 300), CLIENTS_CHECK_JS % {"versions": json.dumps(ODOO_VERSIONS)})
+    switch(wf, "What to do", (960, 300), "={{ $json.ok ? $json.action : 'refuse' }}", ["add", "deactivate", "refuse"])
+    respond(wf, "Refuse the request", (1680, 600), "={{ JSON.stringify({ ok: false, errors: $json.errors }) }}",
+            "={{ $json.status }}", content_type="application/json")
+    wf.add("Check GitHub access", "n8n-nodes-base.httpRequest", 4.2, {
+        "method": "POST", "url": f"{RUNNER}/clients/check", "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth", "sendBody": True, "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ code_repo: $json.code_repo, memory_repo: $json.memory_repo, "
+                    "default_branch: $json.default_branch, ...($json.simulate ? { simulate: $json.simulate } : {}) }) }}",
+        "options": {"timeout": 90000, "response": {"response": {"fullResponse": True, "neverError": True}}}},
+        (1200, 200), credentials=CODE_RUNNER, onError="continueRegularOutput",
+        notes="The runner asks GitHub, as the app: is it installed on both repos with the permissions runs need, is "
+              "the code repo's default branch there, is neither repo archived.")
+    code(wf, "Read the check", (1440, 200), """
+const r = $input.first().json;
+const status = Number(r.statusCode) || 0, body = r.body && typeof r.body === 'object' ? r.body : {};
+if (status === 200 && body.ok) return [{ json: { ok: true, check: body } }];
+const errors = status === 200 ? body.problems
+  : status === 503 ? [`The GitHub App is not ready on the runner: ${body.error ?? 'not set up'}.`]
+  : [`GitHub access could not be checked${status ? ` (HTTP ${status})` : ''}: ${body.error ?? r.error?.message ?? 'no answer from the runner'}.`];
+return [{ json: { ok: false, status: status === 200 ? 422 : status === 503 ? 503 : 502, errors, check: body } }];
+""")
+    if_true(wf, "Access confirmed?", (1680, 200), "={{ $json.ok }}")
+    c = "$('Check the request').first().json"
+    insert(wf, "Save the client", (1920, 120), "ca_clients", {
+        **{k: f"={{{{ {c}.{k} }}}}" for k in ("client", "display_name", "code_repo", "memory_repo", "default_branch",
+                                             "system", "version", "edition")},
+        "active": "={{ true }}", "added_by": f"={{{{ {c}.actor }}}}", "added_at": "={{ $now.toISO() }}",
+        "changed_by": f"={{{{ {c}.actor }}}}", "changed_at": "={{ $now.toISO() }}"})
+    wf.add("Deactivate the client", "n8n-nodes-base.dataTable", 1.1, {
+        "resource": "row", "operation": "update", "dataTableId": table("ca_clients"), "matchType": "allConditions",
+        "filters": row_filter("client", f"={{{{ {c}.client }}}}"),
+        "columns": mapping("ca_clients", {"active": "={{ false }}", "changed_by": f"={{{{ {c}.actor }}}}",
+                                          "changed_at": "={{ $now.toISO() }}"}), "options": {}}, (1200, 400))
+    read_clients(wf, "Read clients now", (2160, 260))
+    code(wf, "Intake workflows", (2400, 260), f"""
+// Both layouts' intake forms (whichever are deployed on this n8n) get the new client list.
+return {json.dumps([WF_CODE_RUN, WF_ALL_IN_ONE])}.map((id) => ({{ json: {{ id }} }}));
+""")
+    wf.add("Read the intake workflow", "n8n-nodes-base.httpRequest", 4.2, {
+        "method": "GET", "url": f"={SELF}/api/v1/workflows/{{{{ $json.id }}}}", "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {"timeout": 30000, "response": {"response": {"fullResponse": True, "neverError": True}}}},
+        (2640, 260), credentials=N8N_API, onError="continueRegularOutput")
+    code(wf, "Set the client list", (2880, 260), f"""
+// The intake form's Client field lists every active client as 'Name (key)'. A layout not deployed here is skipped.
+const rows = $('Read clients now').all().map((i) => i.json).filter((r) => r?.client && r.active !== false);
+const labels = rows.map((r) => `${{r.display_name || r.client}} (${{r.client}})`).sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()));
+const out = [];
+for (const item of $input.all()) {{
+  const w = item.json.body;
+  if (item.json.statusCode !== 200 || !Array.isArray(w?.nodes)) continue;
+  let n = 0;
+  for (const node of w.nodes) {{
+    if (node.type !== 'n8n-nodes-base.formTrigger' || !node.name.endsWith('Intake form')) continue;
+    for (const f of node.parameters?.formFields?.values ?? []) {{
+      if (f.fieldName !== 'client') continue;
+      f.fieldOptions = {{ values: (labels.length ? labels : [{json.dumps(CLIENT_PLACEHOLDER)}]).map((option) => ({{ option }})) }};
+      delete f.defaultValue;
+      n++;
+    }}
+  }}
+  if (n) out.push({{ json: {{ id: w.id, name: w.name, body: {{ name: w.name, nodes: w.nodes, connections: w.connections, settings: w.settings }} }} }});
+}}
+if (!out.length) throw new Error('No intake form could be read through the n8n API: check that the "n8n API" credential holds a valid API key, then run n8n/deploy.py to refresh the client list.');
+return out;
+""")
+    wf.add("Update the intake workflow", "n8n-nodes-base.httpRequest", 4.2, {
+        "method": "PUT", "url": f"={SELF}/api/v1/workflows/{{{{ $json.id }}}}", "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth", "sendBody": True, "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.body) }}",
+        "options": {"timeout": 60000, "response": {"response": {"fullResponse": True, "neverError": True}}}},
+        (3120, 260), credentials=N8N_API, onError="continueRegularOutput",
+        notes="A published workflow stays published; runs waiting in it keep their own copy and are not affected.")
+    code(wf, "Forms refreshed", (3360, 260), """
+const sent = $('Set the client list').all().map((i) => i.json);
+const res = $input.all().map((i) => i.json);
+const updated = [], failed = [];
+sent.forEach((w, k) => (res[k]?.statusCode === 200 ? updated : failed).push(w.name));
+return [{ json: { updated, failed } }];
+""")
+    code(wf, "Compose the email", (3600, 260), CLIENTS_EMAIL_JS, lib=True)
+    email(wf, "Email the admins", (3840, 260), "={{ $json.to }}", "={{ $json.subject }}", "={{ $json.html }}",
+          f"={{{{ {c}.sender }}}}")
+    code(wf, "Result", (4080, 260), f"""
+const c = {c};
+const forms = $('Forms refreshed').first().json;
+const added = c.action === 'add';
+const message = added
+  ? `${{c.display_name}} (${{c.client}}) is registered and can be chosen on the Start a code run form. A confirmation email was sent to the admins.`
+  : `${{c.display_name}} (${{c.client}}) is deactivated: new runs cannot be started for it. A confirmation email was sent to the admins.`;
+return [{{ json: {{ ok: true, action: c.action, client: c.client, message, forms_updated: forms.updated, forms_failed: forms.failed,
+  check: added ? $('Read the check').first().json.check : null, status: added ? 201 : 200 }} }}];
+""")
+    respond(wf, "Answer", (4320, 260), "={{ JSON.stringify($json) }}", "={{ $json.status }}", content_type="application/json")
+    wf.chain("Clients API", "Read clients", "Read settings", "Check the request", "What to do")
+    wf.link("What to do", "Check GitHub access", 0)
+    wf.link("What to do", "Deactivate the client", 1)
+    wf.link("What to do", "Refuse the request", 2)
+    wf.chain("Check GitHub access", "Read the check", "Access confirmed?")
+    wf.link("Access confirmed?", "Save the client", 0)
+    wf.link("Access confirmed?", "Refuse the request", 1)
+    wf.link("Save the client", "Read clients now")
+    wf.link("Deactivate the client", "Read clients now")
+    wf.chain("Read clients now", "Intake workflows", "Read the intake workflow", "Set the client list",
+             "Update the intake workflow", "Forms refreshed", "Compose the email", "Email the admins", "Result", "Answer")
+    return wf.done({"errorWorkflow": WF_ERROR, "saveDataSuccessExecution": "none", "saveDataErrorExecution": "all"})
 
 
 # ================================================================ CA – scheduler (reminders)
@@ -1601,38 +1945,56 @@ return out;
 
 # ================================================================ CA – all-in-one (single layout)
 
-SECTIONS = [  # (builder, name prefix, offset x, offset y, title, what it does)
-    (build_code_run, "", 0, 0, "1 · Code run (Workflow A)",
+SECTIONS = [  # (builder, name prefix, title, what it does), top to bottom
+    (build_code_run, "", "1 · Code run (Workflow A)",
      "Intake (form or API), the state machine, stages, gates, notices. One execution per run."),
-    (build_decision, "Decision · ", -1700, 1800, "2 · Decision pages",
+    (build_decision, "Decision · ", "2 · Decision pages",
      "Entry point: a person opens or submits a gate link. Checks the one-time token and wakes the waiting run."),
-    (build_github, "GitHub · ", -1700, 3050, "3 · GitHub events (Workflow B)",
-     "Entry point: GitHub reports a pull request event (server) or the tests replay one (laptop). Decides Gate 3."),
-    (build_scheduler, "Reminders · ", -1700, 3800, "4 · Reminders",
+    (build_github, "GitHub · ", "3 · GitHub events (Workflow B)",
+     "Entry point: the GitHub App reports a pull request event of any client repo (signed). Decides Gate 3."),
+    (build_clients, "Clients · ", "4 · Clients",
+     "Entry points: the Add a client form (admins) and the clients API. Registers a client and refreshes the intake form."),
+    (build_scheduler, "Reminders · ", "5 · Reminders",
      "Entry point: every 15 minutes (or on demand). Reminds people about gates waiting too long."),
-    (build_error, "Alert · ", -1700, 4450, "5 · Error alert",
+    (build_error, "Alert · ", "6 · Error alert",
      "Entry point: any execution of this workflow fails. Closes the affected run and emails the team."),
 ]
+SECTION_LEFT = -1700     # every section below the code run starts at this x
+SECTION_GAP = 260        # space between the bottom of one section and the title of the next
+
+
+def extent(wf):
+    """(left, top, bottom) of a workflow's canvas, sticky notes included."""
+    xs = [n["position"][0] for n in wf.nodes]
+    tops = [n["position"][1] for n in wf.nodes]
+    bottoms = [n["position"][1] + (n["parameters"].get("height", 100) if "stickyNote" in n["type"] else 100)
+               for n in wf.nodes]
+    return min(xs), min(tops), max(bottoms)
 
 
 def build_all_in_one(target):
-    """The same five parts on one canvas. Every entry point still starts its own execution."""
+    """The same six parts on one canvas, stacked top to bottom. Every entry point still starts its own execution."""
     use_layout("single")
     try:
         allwf = WF("ca-all-in-one", WF_ALL_IN_ONE, "CA – all-in-one", target)
-        for builder, prefix, dx, dy, title, text in SECTIONS:
+        y = 0
+        for builder, prefix, title, text in SECTIONS:
             part = builder(target)
+            left, top, bottom = extent(part)
             if builder is build_code_run:
                 settings = {k: v for k, v in part.settings.items() if k != "errorWorkflow"}
+                dx, dy = 0, 0
             else:
-                allwf.note(f"Section {title}", (dx - 60, dy - 330), f"## {title}\n{text}", width=900, height=150)
+                allwf.note(f"Section {title}", (SECTION_LEFT - 60, y), f"## {title}\n{text}", width=900, height=150)
+                dx, dy = SECTION_LEFT - left, y + 200 - top
             allwf.absorb(part, prefix, dx, dy)
+            y = bottom + dy + SECTION_GAP
         allwf.note("Note: all-in-one", (-2400, -520), (
             "## CA – all-in-one\n"
-            "The whole framework on one canvas, for comparison with the five CA workflows. Same design, same "
+            "The whole framework on one canvas, for comparison with the six CA workflows. Same design, same "
             "data tables, own web addresses (`ca-all/...`).\n\n"
-            "Five entry points, five sections below. Each entry point still starts its own execution: a run, a "
-            "click on a gate link, a GitHub event, the 15-minute check, a failure.\n\n"
+            "Six sections below, one per entry point. Each entry point still starts its own execution: a run, a "
+            "click on a gate link, a GitHub event, a client added, the 15-minute check, a failure.\n\n"
             "The error alert is inside this workflow (n8n runs its Error Trigger when this workflow fails).\n\n"
             "Generated by `n8n/build_workflows.py`: change the script, not this canvas."), width=620, height=330)
         return allwf.done(settings)
@@ -1642,5 +2004,6 @@ def build_all_in_one(target):
 
 if __name__ == "__main__":
     for t in ("laptop", "server"):
-        for builder in (build_error, build_decision, build_code_run, build_github, build_scheduler, build_all_in_one):
+        for builder in (build_error, build_decision, build_code_run, build_github, build_clients, build_scheduler,
+                        build_all_in_one):
             builder(t).dump()

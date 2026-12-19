@@ -1,0 +1,279 @@
+"""
+Unit tests for the runner's GitHub App code, against a pretend GitHub served on 127.0.0.1.
+
+    python runner/tests/test_github_app.py
+
+The pretend GitHub checks what the real one checks: the app's JSON Web Token must be RS256-signed with the
+app's key and carry the app id, an installation token must be asked for with the repositories and permissions it
+is limited to, and a token works only on the repositories it was granted for. A test key pair is made for each
+run; no real GitHub, key or secret is used. Needs the Python package "cryptography" (the runner image has it).
+"""
+import base64
+import hashlib
+import hmac
+import json
+import os
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+RUNNER = os.path.dirname(HERE)
+ROOT = os.path.dirname(RUNNER)
+APP_ID = 424242
+KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+
+
+class FakeGitHub:
+    """The parts of GitHub's REST API the runner uses, with GitHub's rules for tokens."""
+
+    def __init__(self):
+        self.installed = {"acme-co/acme-addons": 11, "our-co/memory-acme": 22}
+        self.granted = {11: {"contents": "write", "pull_requests": "write", "metadata": "read"},
+                        22: {"contents": "write", "metadata": "read"}}
+        self.branches = {"acme-co/acme-addons": {"main", "develop"}, "our-co/memory-acme": {"main"}}
+        self.archived = set()
+        self.tokens = {}                  # token -> (installation id, repo names)
+        self.token_requests = []
+        self.jwt_seen = []
+
+    def check_jwt(self, auth):
+        head, body, sig = auth.split(".")
+        pad = lambda s: base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
+        KEY.public_key().verify(pad(sig), f"{head}.{body}".encode(), padding.PKCS1v15(), hashes.SHA256())
+        h, claims = json.loads(pad(head)), json.loads(pad(body))
+        assert h == {"alg": "RS256", "typ": "JWT"}, h
+        assert claims["iss"] == str(APP_ID), claims
+        assert claims["exp"] - claims["iat"] <= 600 and claims["iat"] <= time.time() <= claims["exp"], claims
+        self.jwt_seen.append(claims)
+
+    def handle(self, method, path, auth, body):
+        parts = path.split("?")[0].strip("/").split("/")
+        if parts[0] == "app" or parts[-1] == "installation":
+            try:
+                self.check_jwt(auth)
+            except (InvalidSignature, AssertionError, ValueError) as e:
+                return 401, {"message": f"A JSON web token could not be decoded ({e})"}
+        if parts == ["app"]:
+            return 200, {"slug": "code-automation-test", "owner": {"login": "our-co"}}
+        if parts == ["app", "installations"]:
+            return 200, [{"id": 22, "account": {"login": "our-co"}}, {"id": 11, "account": {"login": "acme-co"}}]
+        if parts[0] == "repos" and parts[-1] == "installation":
+            repo = f"{parts[1]}/{parts[2]}"
+            return (200, {"id": self.installed[repo]}) if repo in self.installed else (404, {"message": "Not Found"})
+        if parts[:2] == ["app", "installations"] and parts[-1] == "access_tokens" and method == "POST":
+            inst = int(parts[2])
+            self.token_requests.append((inst, body))
+            owned = {r.split("/")[1] for r, i in self.installed.items() if i == inst}
+            if not set(body["repositories"]) <= owned:
+                return 422, {"message": "There is at least one repository that does not exist or is not accessible"}
+            rank = {"read": 1, "write": 2}
+            for k, v in body["permissions"].items():
+                if rank.get(self.granted[inst].get(k), 0) < rank[v]:
+                    return 422, {"message": f"The permissions requested are not granted to this installation: {k}"}
+            token = f"ghs_test{len(self.tokens)}"
+            self.tokens[token] = (inst, set(body["repositories"]))
+            return 201, {"token": token, "permissions": body["permissions"],
+                         "expires_at": (datetime.now(timezone.utc) + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")}
+        if parts[0] == "repos":
+            repo = f"{parts[1]}/{parts[2]}"
+            inst, names = self.tokens.get(auth, (None, set()))
+            if parts[2] not in names or self.installed.get(repo) != inst:
+                return 404, {"message": "Not Found"}
+            if len(parts) == 3:
+                return 200, {"full_name": repo, "private": True, "default_branch": "main", "archived": repo in self.archived}
+            if parts[3] == "branches":
+                return (200, {"name": parts[4]}) if parts[4] in self.branches[repo] else (404, {"message": "Branch not found"})
+        return 404, {"message": "Not Found"}
+
+
+FAKE = FakeGitHub()
+
+
+class Handler(BaseHTTPRequestHandler):
+    def _go(self, method):
+        auth = self.headers.get("Authorization", "").removeprefix("Bearer ")
+        length = int(self.headers.get("Content-Length") or 0)
+        body = json.loads(self.rfile.read(length)) if length else None
+        assert self.headers.get("X-GitHub-Api-Version") == "2022-11-28"
+        status, data = FAKE.handle(method, self.path, auth, body)
+        raw = json.dumps(data).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_GET(self):
+        self._go("GET")
+
+    def do_POST(self):
+        self._go("POST")
+
+    def log_message(self, *a):
+        pass
+
+
+SERVER = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+threading.Thread(target=SERVER.serve_forever, daemon=True).start()
+APP_DIR = tempfile.mkdtemp(prefix="ca-github-app-")
+for k in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"):
+    os.environ.pop(k, None)
+os.environ.update(GITHUB_APP_DIR=APP_DIR, GITHUB_API_URL=f"http://127.0.0.1:{SERVER.server_address[1]}",
+                  CONTRACT_DIR=os.path.join(ROOT, "contract"), SECRETS_DIR=APP_DIR)
+sys.path.insert(0, RUNNER)
+import app  # noqa: E402
+
+CODE, MEMORY = "https://github.com/acme-co/acme-addons.git", "https://github.com/our-co/memory-acme.git"
+
+
+def write(name, text):
+    with open(os.path.join(APP_DIR, name), "w", encoding="utf-8") as f:
+        f.write(text)
+
+
+def set_up_app():
+    write("app.json", json.dumps({"app_id": APP_ID, "slug": "code-automation-test", "owner": "our-co"}))
+    write("private-key.pem", KEY.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                               serialization.NoEncryption()).decode())
+    write("webhook-secret", "test-webhook-secret")
+
+
+def remove_app():
+    for name in ("app.json", "private-key.pem", "webhook-secret"):
+        try:
+            os.remove(os.path.join(APP_DIR, name))
+        except FileNotFoundError:
+            pass
+
+
+class NotSetUp(unittest.TestCase):
+    def setUp(self):
+        remove_app()
+
+    def test_check_says_not_set_up(self):
+        status, body = app.check_client({"code_repo": CODE, "memory_repo": MEMORY})
+        self.assertEqual(status, 503)
+        self.assertIn("not set up", body["error"])
+
+    def test_selftest_says_not_set_up(self):
+        result = app.check_github()
+        self.assertFalse(result["ok"])
+        self.assertIn("github_app_setup.py", result["error"])
+
+    def test_webhook_check_says_not_set_up(self):
+        status, _ = app.verify_webhook({"signature": "sha256=00", "body_base64": ""})
+        self.assertEqual(status, 503)
+
+    def test_simulation_still_works(self):
+        status, body = app.check_client({"code_repo": CODE, "memory_repo": MEMORY, "simulate": "ok"})
+        self.assertEqual((status, body["ok"], body["simulated"]), (200, True, True))
+
+
+class WithApp(unittest.TestCase):
+    def setUp(self):
+        set_up_app()
+        app.TOKENS.clear()
+        FAKE.token_requests.clear()
+        FAKE.archived.clear()
+
+    def test_selftest(self):
+        result = app.check_github()
+        self.assertTrue(result["ok"], result)
+        self.assertEqual((result["app"], result["installed_on"]), ("code-automation-test", ["acme-co", "our-co"]))
+
+    def test_client_ok_with_tokens_limited_to_each_repo(self):
+        status, body = app.check_client({"code_repo": CODE, "memory_repo": MEMORY, "default_branch": "develop"})
+        self.assertEqual(status, 200)
+        self.assertTrue(body["ok"], body["problems"])
+        self.assertEqual(body["code_repo"]["branch_exists"], True)
+        self.assertEqual(FAKE.token_requests, [
+            (11, {"repositories": ["acme-addons"], "permissions": {"contents": "write", "pull_requests": "write"}}),
+            (22, {"repositories": ["memory-acme"], "permissions": {"contents": "write"}})])
+
+    def test_tokens_are_reused_until_near_expiry(self):
+        app.check_client({"code_repo": CODE, "memory_repo": MEMORY})
+        app.check_client({"code_repo": CODE, "memory_repo": MEMORY})
+        self.assertEqual(len(FAKE.token_requests), 2)
+        for key in list(app.TOKENS):
+            app.TOKENS[key] = (app.TOKENS[key][0], datetime.now(timezone.utc) + timedelta(minutes=4))
+        app.check_client({"code_repo": CODE, "memory_repo": MEMORY})
+        self.assertEqual(len(FAKE.token_requests), 4)
+
+    def test_app_not_installed(self):
+        status, body = app.check_client({"code_repo": CODE, "memory_repo": "https://github.com/our-co/other.git"})
+        self.assertEqual((status, body["ok"]), (200, False))
+        self.assertIn("not installed on our-co/other", body["problems"][0])
+
+    def test_missing_branch(self):
+        _, body = app.check_client({"code_repo": CODE, "memory_repo": MEMORY, "default_branch": "release/1"})
+        self.assertFalse(body["ok"])
+        self.assertIn("Branch release/1 does not exist in acme-co/acme-addons", body["problems"][0])
+
+    def test_missing_permission(self):
+        FAKE.granted[11] = {"contents": "write", "metadata": "read"}
+        try:
+            _, body = app.check_client({"code_repo": CODE, "memory_repo": MEMORY})
+        finally:
+            FAKE.granted[11]["pull_requests"] = "write"
+        self.assertFalse(body["ok"])
+        self.assertIn("pull_requests: write", body["problems"][0])
+
+    def test_archived_repo(self):
+        FAKE.archived.add("our-co/memory-acme")
+        _, body = app.check_client({"code_repo": CODE, "memory_repo": MEMORY})
+        self.assertIn("archived", body["problems"][0])
+
+    def test_bad_input_is_refused_before_github(self):
+        status, body = app.check_client({"code_repo": "https://gitlab.com/a/b.git", "memory_repo": CODE,
+                                         "default_branch": "../x"})
+        self.assertEqual(status, 400)
+        self.assertEqual(len(body["details"]), 2)
+        self.assertEqual(FAKE.token_requests, [])
+        status, body = app.check_client({"code_repo": CODE, "memory_repo": CODE})
+        self.assertIn("different repository", body["details"][0])
+
+    def test_simulated_not_installed(self):
+        status, body = app.check_client({"code_repo": CODE, "memory_repo": MEMORY, "simulate": "not_installed"})
+        self.assertEqual((status, body["ok"]), (200, False))
+        self.assertIn("(simulated)", body["problems"][0])
+
+    def test_github_unreachable(self):
+        url = app.GITHUB_API_URL
+        app.GITHUB_API_URL = "http://127.0.0.1:9"
+        try:
+            status, body = app.check_client({"code_repo": CODE, "memory_repo": MEMORY})
+        finally:
+            app.GITHUB_API_URL = url
+        self.assertEqual(status, 502)
+        self.assertIn("could not be reached", body["error"])
+
+    def test_wrong_key_is_refused_by_github(self):
+        other = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        write("private-key.pem", other.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                                     serialization.NoEncryption()).decode())
+        result = app.check_github()
+        self.assertFalse(result["ok"])
+        self.assertIn("HTTP 401", result["error"])
+
+    def test_webhook_signature(self):
+        raw = json.dumps({"action": "closed"}).encode()
+        good = "sha256=" + hmac.new(b"test-webhook-secret", raw, hashlib.sha256).hexdigest()
+        b64 = base64.b64encode(raw).decode()
+        self.assertEqual(app.verify_webhook({"signature": good, "body_base64": b64}), (200, {"valid": True, "reason": ""}))
+        status, body = app.verify_webhook({"signature": good, "body_base64": base64.b64encode(raw + b" ").decode()})
+        self.assertEqual((status, body["valid"]), (200, False))
+        self.assertEqual(app.verify_webhook({"signature": "", "body_base64": b64})[1]["reason"], "no signature")
+        self.assertEqual(app.verify_webhook({"signature": good, "body_base64": "%%%"})[0], 400)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

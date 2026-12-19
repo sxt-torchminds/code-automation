@@ -4,66 +4,193 @@
   "nodes": [
     {
       "parameters": {
-        "authentication": "accessToken",
-        "owner": {
-          "__rl": true,
-          "mode": "name",
-          "value": "sxt-torchminds"
-        },
-        "repository": {
-          "__rl": true,
-          "mode": "name",
-          "value": "pilot-odoo20-addons"
-        },
-        "events": [
-          "pull_request",
-          "pull_request_review"
-        ],
-        "options": {}
+        "content": "## CA – GitHub events (Workflow B)\nThe GitHub App's webhook: GitHub reports pull request events of every client repo the app is installed on to this one address.\n\n1. The runner checks GitHub's signature (X-Hub-Signature-256, the app's webhook secret). Unsigned or wrongly signed deliveries are refused with 401 before anything is read.\n2. The repo must be a client's code repo in ca_clients and the branch a run branch (run/R-…).\n3. Merged, changes requested or closed decides Gate 3 of a run waiting there; anything else is ignored (and logged when it names a run).\n\nLaptop: GitHub reaches this address only through a tunnel; the automated tests send signed deliveries.",
+        "width": 640,
+        "height": 300
       },
-      "id": "1305bce4-b99e-50b8-b7ef-d0ee565f16b6",
-      "name": "GitHub",
-      "type": "n8n-nodes-base.githubTrigger",
+      "id": "c22e4b66-5ea0-5ef0-8206-f5b9b18d76ce",
+      "name": "Note: GitHub events",
+      "type": "n8n-nodes-base.stickyNote",
       "typeVersion": 1,
       "position": [
         0,
-        0
-      ],
-      "credentials": {
-        "githubApi": {
-          "id": "caGithubApi00001",
-          "name": "GitHub webhooks"
-        }
-      },
-      "webhookId": "d3e08a77-e19d-538d-8631-285a56153264",
-      "disabled": false,
-      "notes": "Server only. Registers a signed webhook on the client repo (n8n generates the secret and checks X-Hub-Signature-256 on every delivery). One trigger per client repo."
+        -330
+      ]
     },
     {
       "parameters": {
         "httpMethod": "POST",
-        "path": "ca/test/github",
-        "responseMode": "lastNode",
-        "options": {},
-        "authentication": "headerAuth"
+        "path": "ca/github",
+        "responseMode": "responseNode",
+        "options": {
+          "rawBody": true
+        }
       },
-      "id": "7b7a9f38-20cd-580e-bc06-ccb9d9428293",
-      "name": "Replay an event (tests)",
+      "id": "1305bce4-b99e-50b8-b7ef-d0ee565f16b6",
+      "name": "GitHub",
       "type": "n8n-nodes-base.webhook",
       "typeVersion": 2.1,
       "position": [
         0,
-        240
+        120
       ],
-      "webhookId": "dd15841f-b9db-5fe4-8d98-be997d277eb2",
-      "disabled": true,
-      "notes": "Laptop only (disabled on the server): the automated tests send GitHub's exact payloads here, with the X-GitHub-Event header, to test Gate 3 without a public address.",
+      "webhookId": "ae206240-04bd-5dc1-af24-e5851b660d4a",
+      "notes": "The GitHub App's webhook URL: <n8n address>/webhook/ca/github. No n8n credential: GitHub proves each delivery with its signature, which the next nodes check."
+    },
+    {
+      "parameters": {
+        "jsCode": "// The exact bytes GitHub signed (the raw body), its signature and the event name.\nconst item = $input.first();\nconst h = Object.fromEntries(Object.entries(item.json.headers ?? {}).map(([k, v]) => [k.toLowerCase(), v]));\nconst key = Object.keys(item.binary ?? {})[0];\nconst raw = key ? await this.helpers.getBinaryDataBuffer(0, key) : Buffer.alloc(0);\nlet payload = {};\ntry { payload = JSON.parse(raw.toString('utf8') || '{}'); } catch (e) { payload = {}; }\nreturn [{ json: { signature: String(h['x-hub-signature-256'] ?? ''), body_base64: raw.toString('base64'),\n  event: String(h['x-github-event'] ?? ''), delivery: String(h['x-github-delivery'] ?? ''), payload } }];\n"
+      },
+      "id": "b542ec89-1f6b-5e7f-9c38-a6a204943e97",
+      "name": "Read the delivery",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        240,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://runner:8000/github/verify",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ signature: $json.signature, body_base64: $json.body_base64 }) }}",
+        "options": {
+          "timeout": 20000
+        }
+      },
+      "id": "4c82a4ac-5e69-5fe0-8fee-33d4979146d0",
+      "name": "Check the signature",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        480,
+        120
+      ],
       "credentials": {
         "httpHeaderAuth": {
-          "id": "caApiToken000001",
-          "name": "CA API"
+          "id": "abZknKDWb14Aa1J5",
+          "name": "Code runner"
         }
-      }
+      },
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 2000,
+      "onError": "continueErrorOutput",
+      "notes": "The runner holds the app's webhook secret and compares GitHub's HMAC-SHA256 signature in constant time. The secret never enters n8n."
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "ce90041a-a547-53ff-b308-c10ab2ee1e69",
+              "leftValue": "={{ $json.valid === true }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      },
+      "id": "8968cdda-0d03-5624-b1ee-389de3abf6dc",
+      "name": "Signed by GitHub?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        720,
+        60
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "text",
+        "responseBody": "={{ JSON.stringify({ error: 'The delivery is not signed with the GitHub App webhook secret.', reason: $json.reason }) }}",
+        "options": {
+          "responseCode": "={{ 401 }}",
+          "responseHeaders": {
+            "entries": [
+              {
+                "name": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "name": "Cache-Control",
+                "value": "no-store"
+              },
+              {
+                "name": "X-Robots-Tag",
+                "value": "noindex"
+              },
+              {
+                "name": "Referrer-Policy",
+                "value": "no-referrer"
+              }
+            ]
+          }
+        }
+      },
+      "id": "2a5d7df0-3c9c-5e98-8641-67d4d7edc8a2",
+      "name": "Refuse the delivery",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        960,
+        260
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "text",
+        "responseBody": "={{ JSON.stringify({ error: 'The signature could not be checked now: the runner is unreachable or has no GitHub App webhook secret. Redeliver it from the GitHub App settings (Advanced, Recent deliveries) once that is fixed.' }) }}",
+        "options": {
+          "responseCode": "={{ 503 }}",
+          "responseHeaders": {
+            "entries": [
+              {
+                "name": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "name": "Cache-Control",
+                "value": "no-store"
+              },
+              {
+                "name": "X-Robots-Tag",
+                "value": "noindex"
+              },
+              {
+                "name": "Referrer-Policy",
+                "value": "no-referrer"
+              }
+            ]
+          }
+        }
+      },
+      "id": "11909f1a-9169-5d47-b689-5a796b728331",
+      "name": "Cannot check now",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        720,
+        380
+      ]
     },
     {
       "parameters": {
@@ -72,32 +199,31 @@
         "dataTableId": {
           "__rl": true,
           "mode": "name",
-          "value": "ca_settings"
+          "value": "ca_clients"
         },
-        "returnAll": false,
-        "limit": 1
+        "returnAll": true
       },
-      "id": "93d5d60d-358b-5d38-87c5-7193f3705fda",
-      "name": "Read settings",
+      "id": "a402f4f2-cbff-5444-8956-7ccb0742ba1c",
+      "name": "Read clients",
       "type": "n8n-nodes-base.dataTable",
       "typeVersion": 1.1,
       "position": [
-        240,
-        120
+        960,
+        40
       ],
       "alwaysOutputData": true
     },
     {
       "parameters": {
-        "jsCode": "// Turns a GitHub event into a Gate 3 outcome for one run, or says why it is ignored.\nconst t = $('GitHub').isExecuted ? $('GitHub').first().json : $('Replay an event (tests)').first().json;\nconst s = $input.first().json;\nconst h = Object.fromEntries(Object.entries(t.headers ?? {}).map(([k, v]) => [k.toLowerCase(), v]));\nconst event = h['x-github-event'], p = t.body ?? {};\nconst repos = Object.fromEntries(String(s.github_repos ?? '').split(/[;,\\s]+/).filter(Boolean).map((x) => x.split('=')));\nconst fullName = p.repository?.full_name ?? '';\nconst client = Object.keys(repos).find((k) => repos[k].toLowerCase() === fullName.toLowerCase());\nconst pr = p.pull_request ?? {};\nconst branch = pr.head?.ref ?? '';\nconst m = branch.match(/^run\\/(R-[0-9]{8}-[0-9]+)$/);\nconst out = { event, action: p.action, repo: fullName, client: client ?? '', branch, run_id: m?.[1] ?? '', pr_url: pr.html_url ?? '',\n  relevant: false, reason: '', outcome: '', comment: '', actor: '' };\nif (!client) out.reason = `repository ${fullName || '(none)'} is not a client repo in ca_settings.github_repos`;\nelse if (!out.run_id) out.reason = `branch ${branch || '(none)'} is not a run branch`;\nelse if (event === 'pull_request' && p.action === 'closed') {\n  out.relevant = true;\n  out.outcome = pr.merged ? 'Merged' : 'Closed without merging';\n  out.actor = (pr.merged ? pr.merged_by?.login : p.sender?.login) ?? '';\n} else if (event === 'pull_request_review' && p.action === 'submitted' && String(p.review?.state).toLowerCase() === 'changes_requested') {\n  out.relevant = true;\n  out.outcome = 'Changes requested';\n  out.actor = p.review?.user?.login ?? '';\n  out.comment = String(p.review?.body ?? '').slice(0, 4000) || 'Changes requested in GitHub (no comment).';\n} else out.reason = `${event} ${p.action ?? ''} does not decide Gate 3`;\nreturn [{ json: out }];\n"
+        "jsCode": "// Turns a GitHub event into a Gate 3 outcome for one run, or says why it is ignored.\nconst d = $('Read the delivery').first().json;\nconst event = d.event, p = d.payload ?? {};\nconst repoOf = (url) => String(url ?? '').replace(/^https:\\/\\/github\\.com\\//, '').replace(/\\.git$/, '').toLowerCase();\nconst clients = $input.all().map((i) => i.json).filter((r) => r?.client);\nconst fullName = p.repository?.full_name ?? '';\nconst client = clients.find((r) => repoOf(r.code_repo) === fullName.toLowerCase())?.client;\nconst pr = p.pull_request ?? {};\nconst branch = pr.head?.ref ?? '';\nconst m = branch.match(/^run\\/(R-[0-9]{8}-[0-9]+)$/);\nconst out = { event, action: p.action ?? '', delivery: d.delivery, repo: fullName, client: client ?? '', branch, run_id: m?.[1] ?? '',\n  pr_url: pr.html_url ?? '', relevant: false, reason: '', outcome: '', comment: '', actor: '' };\nif (event === 'ping') out.reason = 'ping: GitHub checked the webhook address';\nelse if (!client) out.reason = `repository ${fullName || '(none)'} is not the code repo of a client in ca_clients`;\nelse if (!out.run_id) out.reason = `branch ${branch || '(none)'} is not a run branch`;\nelse if (event === 'pull_request' && p.action === 'closed') {\n  out.relevant = true;\n  out.outcome = pr.merged ? 'Merged' : 'Closed without merging';\n  out.actor = (pr.merged ? pr.merged_by?.login : p.sender?.login) ?? '';\n} else if (event === 'pull_request_review' && p.action === 'submitted' && String(p.review?.state).toLowerCase() === 'changes_requested') {\n  out.relevant = true;\n  out.outcome = 'Changes requested';\n  out.actor = p.review?.user?.login ?? '';\n  out.comment = String(p.review?.body ?? '').slice(0, 4000) || 'Changes requested in GitHub (no comment).';\n} else out.reason = `${event} ${p.action ?? ''} does not decide Gate 3`;\nreturn [{ json: out }];\n"
       },
       "id": "f6d8a9a6-27af-5da6-88bb-7c1643958ecd",
       "name": "Read the event",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        480,
-        120
+        1200,
+        40
       ]
     },
     {
@@ -131,8 +257,8 @@
       "type": "n8n-nodes-base.if",
       "typeVersion": 2.2,
       "position": [
-        720,
-        120
+        1440,
+        40
       ]
     },
     {
@@ -162,8 +288,8 @@
       "type": "n8n-nodes-base.dataTable",
       "typeVersion": 1.1,
       "position": [
-        960,
-        40
+        1680,
+        -40
       ],
       "alwaysOutputData": true
     },
@@ -176,8 +302,8 @@
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        1200,
-        40
+        1920,
+        -40
       ]
     },
     {
@@ -211,8 +337,8 @@
       "type": "n8n-nodes-base.if",
       "typeVersion": 2.2,
       "position": [
-        1440,
-        40
+        2160,
+        -40
       ]
     },
     {
@@ -233,8 +359,8 @@
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [
-        1680,
-        -40
+        2400,
+        -120
       ],
       "credentials": {
         "httpHeaderAuth": {
@@ -253,8 +379,8 @@
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        1920,
-        -100
+        2640,
+        -180
       ]
     },
     {
@@ -266,8 +392,8 @@
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        1920,
-        40
+        2640,
+        -40
       ]
     },
     {
@@ -279,8 +405,43 @@
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        1680,
-        160
+        2400,
+        80
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "40e1fa17-f637-5705-8861-3f9932a2e69d",
+              "leftValue": "={{ !!$json.run_id }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      },
+      "id": "1ceabe76-2869-58cd-b043-65ca9d843455",
+      "name": "Names a run?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2640,
+        80
       ]
     },
     {
@@ -393,8 +554,8 @@
       "type": "n8n-nodes-base.dataTable",
       "typeVersion": 1.1,
       "position": [
-        1920,
-        220
+        2880,
+        160
       ]
     },
     {
@@ -406,43 +567,45 @@
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        2160,
-        220
+        3120,
+        160
       ]
     },
     {
       "parameters": {
-        "conditions": {
-          "options": {
-            "caseSensitive": true,
-            "leftValue": "",
-            "typeValidation": "loose",
-            "version": 2
-          },
-          "conditions": [
-            {
-              "id": "40e1fa17-f637-5705-8861-3f9932a2e69d",
-              "leftValue": "={{ !!$json.run_id }}",
-              "rightValue": "",
-              "operator": {
-                "type": "boolean",
-                "operation": "true",
-                "singleValue": true
+        "respondWith": "text",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {
+          "responseCode": "={{ 200 }}",
+          "responseHeaders": {
+            "entries": [
+              {
+                "name": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "name": "Cache-Control",
+                "value": "no-store"
+              },
+              {
+                "name": "X-Robots-Tag",
+                "value": "noindex"
+              },
+              {
+                "name": "Referrer-Policy",
+                "value": "no-referrer"
               }
-            }
-          ],
-          "combinator": "and"
-        },
-        "looseTypeValidation": true,
-        "options": {}
+            ]
+          }
+        }
       },
-      "id": "1ceabe76-2869-58cd-b043-65ca9d843455",
-      "name": "Names a run?",
-      "type": "n8n-nodes-base.if",
-      "typeVersion": 2.2,
+      "id": "a5c58ab7-0d9b-52fc-8cfb-2c7037e71271",
+      "name": "Answer GitHub",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
       "position": [
-        1920,
-        120
+        3360,
+        -40
       ]
     }
   ],
@@ -451,25 +614,61 @@
       "main": [
         [
           {
-            "node": "Read settings",
+            "node": "Read the delivery",
             "type": "main",
             "index": 0
           }
         ]
       ]
     },
-    "Replay an event (tests)": {
+    "Read the delivery": {
       "main": [
         [
           {
-            "node": "Read settings",
+            "node": "Check the signature",
             "type": "main",
             "index": 0
           }
         ]
       ]
     },
-    "Read settings": {
+    "Check the signature": {
+      "main": [
+        [
+          {
+            "node": "Signed by GitHub?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Cannot check now",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Signed by GitHub?": {
+      "main": [
+        [
+          {
+            "node": "Read clients",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Refuse the delivery",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read clients": {
       "main": [
         [
           {
@@ -601,6 +800,39 @@
         [
           {
             "node": "Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Resumed": {
+      "main": [
+        [
+          {
+            "node": "Answer GitHub",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Not resumed": {
+      "main": [
+        [
+          {
+            "node": "Answer GitHub",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Reply": {
+      "main": [
+        [
+          {
+            "node": "Answer GitHub",
             "type": "main",
             "index": 0
           }

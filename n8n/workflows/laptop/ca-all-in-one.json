@@ -29,11 +29,10 @@
               "fieldName": "client",
               "fieldType": "dropdown",
               "requiredField": true,
-              "defaultValue": "pilot",
               "fieldOptions": {
                 "values": [
                   {
-                    "option": "pilot"
+                    "option": "(no client yet: add one with the Add a client form)"
                   }
                 ]
               }
@@ -170,11 +169,11 @@
         0
       ],
       "webhookId": "767e00ef-6d00-5b16-9bf8-ce4b4c5c7e2c",
-      "notes": "Only people logged in to n8n can open this form. No Form node may follow it in this workflow: that would turn it into a multi-page form and keep the requester waiting for the gates."
+      "notes": "Only people logged in to n8n can open this form. No Form node may follow it in this workflow: that would turn it into a multi-page form and keep the requester waiting for the gates. The client list is written from ca_clients by deploy.py and by CA – clients (Add a client)."
     },
     {
       "parameters": {
-        "jsCode": "// The submitted form as an intake request: fields plus the uploaded files (base64, for the runner).\n// No base branch on the form: the run starts from the client's default branch. No run mode on the server form: live.\nconst item = $input.first();\nconst f = item.json;\nconst KINDS = { fs_file: 'FS', ts_file: 'TS', brs_file: 'BRS' };\nconst MODES = {\"Live: the real agent (costs money)\": \"live\", \"Test: every stage succeeds\": \"sim-pass\", \"Test: analyse asks questions first\": \"sim-questions\", \"Test: build asks a question\": \"sim-build-questions\", \"Test: build fails Gate 2\": \"sim-gate2-fail\", \"Test: review fails once, a retry works\": \"sim-review-retry\", \"Test: analyse gives no result in time\": \"sim-slow\", \"Test: Gate 3 through GitHub events\": \"sim-github\"};\nconst documents = [];\nfor (const [key, meta] of Object.entries(item.binary ?? {})) {\n  const field = Object.keys(KINDS).find((k) => key === k || key.startsWith(k + '_'));\n  if (!field) continue;\n  const buf = await this.helpers.getBinaryDataBuffer(0, key);\n  documents.push({ kind: KINDS[field], name: meta.fileName ?? key, media_type: meta.mimeType ?? '', bytes: buf.length,\n    content_base64: buf.toString('base64') });\n}\nreturn [{ json: { source: 'form', client: f.client, project: f.project,\n  category: f.category === \"Not sure, let the AI suggest\" ? 'auto' : f.category, priority: f.priority,\n  base_branch: '', mode: f.mode === undefined ? 'live' : (MODES[f.mode] ?? 'invalid'), requested_by: f.user?.email ?? '', documents } }];\n"
+        "jsCode": "// The submitted form as an intake request: fields plus the uploaded files (base64, for the runner).\n// No base branch on the form: the run starts from the client's default branch. No run mode on the server form: live.\nconst item = $input.first();\nconst f = item.json;\nconst KINDS = { fs_file: 'FS', ts_file: 'TS', brs_file: 'BRS' };\nconst MODES = {\"Live: the real agent (costs money)\": \"live\", \"Test: every stage succeeds\": \"sim-pass\", \"Test: analyse asks questions first\": \"sim-questions\", \"Test: build asks a question\": \"sim-build-questions\", \"Test: build fails Gate 2\": \"sim-gate2-fail\", \"Test: review fails once, a retry works\": \"sim-review-retry\", \"Test: analyse gives no result in time\": \"sim-slow\", \"Test: Gate 3 through GitHub events\": \"sim-github\"};\nconst documents = [];\nfor (const [key, meta] of Object.entries(item.binary ?? {})) {\n  const field = Object.keys(KINDS).find((k) => key === k || key.startsWith(k + '_'));\n  if (!field) continue;\n  const buf = await this.helpers.getBinaryDataBuffer(0, key);\n  documents.push({ kind: KINDS[field], name: meta.fileName ?? key, media_type: meta.mimeType ?? '', bytes: buf.length,\n    content_base64: buf.toString('base64') });\n}\nconst client = (String(f.client ?? '').match(/\\(([a-z0-9-]+)\\)$/) ?? [])[1] ?? f.client;   // 'Acme Sdn Bhd (acme)' -> acme\nreturn [{ json: { source: 'form', client, project: f.project,\n  category: f.category === \"Not sure, let the AI suggest\" ? 'auto' : f.category, priority: f.priority,\n  base_branch: '', mode: f.mode === undefined ? 'live' : (MODES[f.mode] ?? 'invalid'), requested_by: f.user?.email ?? '', documents } }];\n"
       },
       "id": "690d50cc-1469-5b44-bd88-60f2a26b8b57",
       "name": "Read the form",
@@ -212,14 +211,35 @@
     },
     {
       "parameters": {
-        "jsCode": "function checkIntake(intake) {\n  const CLIENTS = [\"pilot\"];\n  const BRANCHES = {\"pilot\": \"main\"};   // each client's default branch (clients.json)\n  const MODES = [\"live\", \"sim-pass\", \"sim-questions\", \"sim-build-questions\", \"sim-gate2-fail\", \"sim-review-retry\", \"sim-slow\", \"sim-github\"];\n  const MAX = 10 * 1000 * 1000;\n  const errors = [];\n  const lower = (v) => String(v ?? '').trim().toLowerCase();\n  const client = lower(intake.client), category = lower(intake.category), priority = lower(intake.priority) || 'normal';\n  const project = String(intake.project ?? '').trim(), base_branch = String(intake.base_branch ?? '').trim() || BRANCHES[client] || 'main';\n  if (!CLIENTS.includes(client)) errors.push(`Client must be one of: ${CLIENTS.join(', ')}.`);\n  if (project.length < 3 || project.length > 200) errors.push('Project name must be 3 to 200 characters.');\n  if (!['enhancement', 'report', 'auto'].includes(category)) errors.push('Category must be Enhancement, Report, or auto (the agent suggests one).');\n  if (!['low', 'normal', 'high'].includes(priority)) errors.push('Priority must be Low, Normal or High.');\n  if (!/^[A-Za-z0-9][A-Za-z0-9._\\/-]{0,99}$/.test(base_branch) || base_branch.includes('..')) errors.push('Base branch is not a valid branch name.');\n  if (!MODES.includes(intake.mode)) errors.push('Run mode is not one of the listed modes.');\n  const docs = intake.documents ?? [];\n  if (!docs.some((d) => d.kind === 'FS')) errors.push('The functional specification (FS) is required.');\n  if (docs.length > 4) errors.push('At most 4 documents.');\n  for (const d of docs) {\n    if (!['FS', 'TS', 'BRS', 'CFD'].includes(d.kind)) errors.push(`${d.name || 'A document'}: kind must be FS, TS, BRS or CFD.`);\n    if (!/^[^\\/\\\\:*?\"<>|]{1,200}$/.test(d.name)) errors.push(`${d.name || 'A document'}: the file name is not allowed.`);\n    if (!/\\.(pdf|docx|md|txt)$/i.test(d.name)) errors.push(`${d.name}: only .pdf, .docx, .md and .txt files are accepted.`);\n    if (!d.bytes) errors.push(`${d.name}: the file is empty.`);\n    if (d.bytes > MAX) errors.push(`${d.name}: larger than 10 MB.`);\n  }\n  if (new Set(docs.map((d) => d.kind)).size !== docs.length) errors.push('Each kind of document may be sent once.');\n  return { errors, client, category, priority, project: project.slice(0, 200), base_branch,\n    mode: MODES.includes(intake.mode) ? intake.mode : 'invalid', docs };\n}\nconst newRunId = () => `R-${$now.toFormat('yyyyMMdd')}-${$execution.id}`;\n\n// The API body as an intake request, checked here so 'Answer the API' can reply before the path joins the\n// form's. (n8n refuses a form whose later nodes include a Respond to Webhook node, so the reply must stay on\n// this path.) 'New run' runs the same checks again for both ways in.\nconst b = $input.first().json.body ?? {};\nconst documents = (Array.isArray(b.documents) ? b.documents : []).map((d) => {\n  const content = String(d?.content_base64 ?? '');\n  return { kind: String(d?.kind ?? '').toUpperCase(), name: String(d?.name ?? ''), media_type: String(d?.media_type ?? ''),\n    bytes: Math.floor(content.replace(/=+$/, '').length * 3 / 4), content_base64: content };\n});\nconst intake = { source: 'api', client: b.client, project: b.project, category: b.category, priority: b.priority ?? 'normal',\n  base_branch: b.base_branch ?? '', mode: b.mode ?? 'live', requested_by: b.requested_by ?? '', documents };\nreturn [{ json: { ...intake, run_id: newRunId(), errors: checkIntake(intake).errors } }];\n"
+        "resource": "row",
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "ca_clients"
+        },
+        "returnAll": true
+      },
+      "id": "8f1f8278-a6db-5c13-9a55-04cb4795b00a",
+      "name": "Read clients for the API",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        -1460,
+        300
+      ],
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "jsCode": "function checkIntake(intake, rows) {\n  // rows: ca_clients. Only active clients can start runs; each run starts from its client's default branch.\n  const known = Object.fromEntries((rows ?? []).filter((r) => r?.client && r.active !== false).map((r) => [r.client, r]));\n  const CLIENTS = Object.keys(known).sort();\n  const MODES = [\"live\", \"sim-pass\", \"sim-questions\", \"sim-build-questions\", \"sim-gate2-fail\", \"sim-review-retry\", \"sim-slow\", \"sim-github\"];\n  const MAX = 10 * 1000 * 1000;\n  const errors = [];\n  const lower = (v) => String(v ?? '').trim().toLowerCase();\n  const client = lower(intake.client), category = lower(intake.category), priority = lower(intake.priority) || 'normal';\n  const profile = known[client];\n  const project = String(intake.project ?? '').trim(), base_branch = String(intake.base_branch ?? '').trim() || profile?.default_branch || 'main';\n  if (!profile) errors.push(CLIENTS.length ? `Client must be one of: ${CLIENTS.join(', ')}.` : 'No client is registered yet: an admin adds one with the Add a client form.');\n  if (project.length < 3 || project.length > 200) errors.push('Project name must be 3 to 200 characters.');\n  if (!['enhancement', 'report', 'auto'].includes(category)) errors.push('Category must be Enhancement, Report, or auto (the agent suggests one).');\n  if (!['low', 'normal', 'high'].includes(priority)) errors.push('Priority must be Low, Normal or High.');\n  if (!/^[A-Za-z0-9][A-Za-z0-9._\\/-]{0,99}$/.test(base_branch) || base_branch.includes('..')) errors.push('Base branch is not a valid branch name.');\n  if (!MODES.includes(intake.mode)) errors.push('Run mode is not one of the listed modes.');\n  const docs = intake.documents ?? [];\n  if (!docs.some((d) => d.kind === 'FS')) errors.push('The functional specification (FS) is required.');\n  if (docs.length > 4) errors.push('At most 4 documents.');\n  for (const d of docs) {\n    if (!['FS', 'TS', 'BRS', 'CFD'].includes(d.kind)) errors.push(`${d.name || 'A document'}: kind must be FS, TS, BRS or CFD.`);\n    if (!/^[^\\/\\\\:*?\"<>|]{1,200}$/.test(d.name)) errors.push(`${d.name || 'A document'}: the file name is not allowed.`);\n    if (!/\\.(pdf|docx|md|txt)$/i.test(d.name)) errors.push(`${d.name}: only .pdf, .docx, .md and .txt files are accepted.`);\n    if (!d.bytes) errors.push(`${d.name}: the file is empty.`);\n    if (d.bytes > MAX) errors.push(`${d.name}: larger than 10 MB.`);\n  }\n  if (new Set(docs.map((d) => d.kind)).size !== docs.length) errors.push('Each kind of document may be sent once.');\n  return { errors, client, category, priority, project: project.slice(0, 200), base_branch,\n    mode: MODES.includes(intake.mode) ? intake.mode : 'invalid', docs,\n    profile: { code_repo: profile?.code_repo ?? '', memory_repo: profile?.memory_repo ?? '', system: profile?.system ?? '',\n      version: profile?.version ?? '', edition: profile?.edition ?? '' } };\n}\nconst newRunId = () => `R-${$now.toFormat('yyyyMMdd')}-${$execution.id}`;\n\n// The API body as an intake request, checked here so 'Answer the API' can reply before the path joins the\n// form's. (n8n refuses a form whose later nodes include a Respond to Webhook node, so the reply must stay on\n// this path.) 'New run' runs the same checks again for both ways in.\nconst b = $('Intake API').first().json.body ?? {};\nconst documents = (Array.isArray(b.documents) ? b.documents : []).map((d) => {\n  const content = String(d?.content_base64 ?? '');\n  return { kind: String(d?.kind ?? '').toUpperCase(), name: String(d?.name ?? ''), media_type: String(d?.media_type ?? ''),\n    bytes: Math.floor(content.replace(/=+$/, '').length * 3 / 4), content_base64: content };\n});\nconst intake = { source: 'api', client: b.client, project: b.project, category: b.category, priority: b.priority ?? 'normal',\n  base_branch: b.base_branch ?? '', mode: b.mode ?? 'live', requested_by: b.requested_by ?? '', documents };\nreturn [{ json: { ...intake, run_id: newRunId(), errors: checkIntake(intake, $('Read clients for the API').all().map((i) => i.json)).errors } }];\n"
       },
       "id": "52cec15f-48fd-5ff3-9148-c118bf30bdfe",
       "name": "Read the API request",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        -1460,
+        -1220,
         300
       ]
     },
@@ -256,7 +276,7 @@
       "type": "n8n-nodes-base.respondToWebhook",
       "typeVersion": 1.5,
       "position": [
-        -1220,
+        -980,
         300
       ]
     },
@@ -284,14 +304,35 @@
     },
     {
       "parameters": {
-        "jsCode": "function checkIntake(intake) {\n  const CLIENTS = [\"pilot\"];\n  const BRANCHES = {\"pilot\": \"main\"};   // each client's default branch (clients.json)\n  const MODES = [\"live\", \"sim-pass\", \"sim-questions\", \"sim-build-questions\", \"sim-gate2-fail\", \"sim-review-retry\", \"sim-slow\", \"sim-github\"];\n  const MAX = 10 * 1000 * 1000;\n  const errors = [];\n  const lower = (v) => String(v ?? '').trim().toLowerCase();\n  const client = lower(intake.client), category = lower(intake.category), priority = lower(intake.priority) || 'normal';\n  const project = String(intake.project ?? '').trim(), base_branch = String(intake.base_branch ?? '').trim() || BRANCHES[client] || 'main';\n  if (!CLIENTS.includes(client)) errors.push(`Client must be one of: ${CLIENTS.join(', ')}.`);\n  if (project.length < 3 || project.length > 200) errors.push('Project name must be 3 to 200 characters.');\n  if (!['enhancement', 'report', 'auto'].includes(category)) errors.push('Category must be Enhancement, Report, or auto (the agent suggests one).');\n  if (!['low', 'normal', 'high'].includes(priority)) errors.push('Priority must be Low, Normal or High.');\n  if (!/^[A-Za-z0-9][A-Za-z0-9._\\/-]{0,99}$/.test(base_branch) || base_branch.includes('..')) errors.push('Base branch is not a valid branch name.');\n  if (!MODES.includes(intake.mode)) errors.push('Run mode is not one of the listed modes.');\n  const docs = intake.documents ?? [];\n  if (!docs.some((d) => d.kind === 'FS')) errors.push('The functional specification (FS) is required.');\n  if (docs.length > 4) errors.push('At most 4 documents.');\n  for (const d of docs) {\n    if (!['FS', 'TS', 'BRS', 'CFD'].includes(d.kind)) errors.push(`${d.name || 'A document'}: kind must be FS, TS, BRS or CFD.`);\n    if (!/^[^\\/\\\\:*?\"<>|]{1,200}$/.test(d.name)) errors.push(`${d.name || 'A document'}: the file name is not allowed.`);\n    if (!/\\.(pdf|docx|md|txt)$/i.test(d.name)) errors.push(`${d.name}: only .pdf, .docx, .md and .txt files are accepted.`);\n    if (!d.bytes) errors.push(`${d.name}: the file is empty.`);\n    if (d.bytes > MAX) errors.push(`${d.name}: larger than 10 MB.`);\n  }\n  if (new Set(docs.map((d) => d.kind)).size !== docs.length) errors.push('Each kind of document may be sent once.');\n  return { errors, client, category, priority, project: project.slice(0, 200), base_branch,\n    mode: MODES.includes(intake.mode) ? intake.mode : 'invalid', docs };\n}\nconst newRunId = () => `R-${$now.toFormat('yyyyMMdd')}-${$execution.id}`;\n\n// The run: one per intake. Every later node reads it with $('New run').first().json. Checks are the same for form and API.\nconst intake = $('Read the form').isExecuted ? $('Read the form').first().json : $('Read the API request').first().json;\nconst s = $input.first().json;\nif (!s.approver_email) throw new Error('No settings: run n8n/deploy.py, then check the ca_settings table.');\nconst c = checkIntake(intake);\nconst { errors, client, category, priority, project, base_branch, docs } = c;\nconst base = String(s.n8n_url || '').replace(/\\/$/, '');\nconst kb = (n) => `${Math.max(1, Math.round(n / 1024))} KB`;\nreturn [{ json: {\n  run_id: intake.run_id ?? newRunId(),\n  execution_id: String($execution.id),\n  source: intake.source, errors,\n  client, project, category, priority, base_branch,\n  mode: c.mode,\n  requested_by: String(intake.requested_by ?? '').trim(),\n  documents: docs,\n  doc_summary: docs.map((d) => `${d.kind} ${d.name} (${kb(d.bytes)})`).join(', ') || 'none',\n  fs_file: docs.find((d) => d.kind === 'FS')?.name ?? '',\n  ts_file: docs.find((d) => d.kind === 'TS')?.name ?? '',\n  approver: s.approver_email,\n  curator: s.curator_email || s.approver_email,\n  sender: s.sender_email,\n  n8n_url: base,\n  max_rounds: Number(s.max_rounds) || 3,\n  expiry_hours: Number(s.gate_expiry_hours) || 336,\n  gate4_enabled: s.gate4_enabled !== false,\n  execution_url: `${base}/workflow/${$workflow.id}/executions/${$execution.id}`,\n  started_at: $now.toISO(),\n} }];\n"
+        "resource": "row",
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "ca_clients"
+        },
+        "returnAll": true
+      },
+      "id": "bcad00f6-fa30-5d3c-a885-79ce92aaff1d",
+      "name": "Read clients",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        -980,
+        0
+      ],
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "jsCode": "function checkIntake(intake, rows) {\n  // rows: ca_clients. Only active clients can start runs; each run starts from its client's default branch.\n  const known = Object.fromEntries((rows ?? []).filter((r) => r?.client && r.active !== false).map((r) => [r.client, r]));\n  const CLIENTS = Object.keys(known).sort();\n  const MODES = [\"live\", \"sim-pass\", \"sim-questions\", \"sim-build-questions\", \"sim-gate2-fail\", \"sim-review-retry\", \"sim-slow\", \"sim-github\"];\n  const MAX = 10 * 1000 * 1000;\n  const errors = [];\n  const lower = (v) => String(v ?? '').trim().toLowerCase();\n  const client = lower(intake.client), category = lower(intake.category), priority = lower(intake.priority) || 'normal';\n  const profile = known[client];\n  const project = String(intake.project ?? '').trim(), base_branch = String(intake.base_branch ?? '').trim() || profile?.default_branch || 'main';\n  if (!profile) errors.push(CLIENTS.length ? `Client must be one of: ${CLIENTS.join(', ')}.` : 'No client is registered yet: an admin adds one with the Add a client form.');\n  if (project.length < 3 || project.length > 200) errors.push('Project name must be 3 to 200 characters.');\n  if (!['enhancement', 'report', 'auto'].includes(category)) errors.push('Category must be Enhancement, Report, or auto (the agent suggests one).');\n  if (!['low', 'normal', 'high'].includes(priority)) errors.push('Priority must be Low, Normal or High.');\n  if (!/^[A-Za-z0-9][A-Za-z0-9._\\/-]{0,99}$/.test(base_branch) || base_branch.includes('..')) errors.push('Base branch is not a valid branch name.');\n  if (!MODES.includes(intake.mode)) errors.push('Run mode is not one of the listed modes.');\n  const docs = intake.documents ?? [];\n  if (!docs.some((d) => d.kind === 'FS')) errors.push('The functional specification (FS) is required.');\n  if (docs.length > 4) errors.push('At most 4 documents.');\n  for (const d of docs) {\n    if (!['FS', 'TS', 'BRS', 'CFD'].includes(d.kind)) errors.push(`${d.name || 'A document'}: kind must be FS, TS, BRS or CFD.`);\n    if (!/^[^\\/\\\\:*?\"<>|]{1,200}$/.test(d.name)) errors.push(`${d.name || 'A document'}: the file name is not allowed.`);\n    if (!/\\.(pdf|docx|md|txt)$/i.test(d.name)) errors.push(`${d.name}: only .pdf, .docx, .md and .txt files are accepted.`);\n    if (!d.bytes) errors.push(`${d.name}: the file is empty.`);\n    if (d.bytes > MAX) errors.push(`${d.name}: larger than 10 MB.`);\n  }\n  if (new Set(docs.map((d) => d.kind)).size !== docs.length) errors.push('Each kind of document may be sent once.');\n  return { errors, client, category, priority, project: project.slice(0, 200), base_branch,\n    mode: MODES.includes(intake.mode) ? intake.mode : 'invalid', docs,\n    profile: { code_repo: profile?.code_repo ?? '', memory_repo: profile?.memory_repo ?? '', system: profile?.system ?? '',\n      version: profile?.version ?? '', edition: profile?.edition ?? '' } };\n}\nconst newRunId = () => `R-${$now.toFormat('yyyyMMdd')}-${$execution.id}`;\n\n// The run: one per intake. Every later node reads it with $('New run').first().json. Checks are the same for form and API.\nconst intake = $('Read the form').isExecuted ? $('Read the form').first().json : $('Read the API request').first().json;\nconst s = $('Read settings').first().json;\nif (!s.approver_email) throw new Error('No settings: run n8n/deploy.py, then check the ca_settings table.');\nconst c = checkIntake(intake, $('Read clients').all().map((i) => i.json));\nconst { errors, client, category, priority, project, base_branch, docs } = c;\nconst base = String(s.n8n_url || '').replace(/\\/$/, '');\nconst kb = (n) => `${Math.max(1, Math.round(n / 1024))} KB`;\nreturn [{ json: {\n  run_id: intake.run_id ?? newRunId(),\n  execution_id: String($execution.id),\n  source: intake.source, errors,\n  client, project, category, priority, base_branch,\n  ...c.profile,   // the client as registered now: code_repo, memory_repo, system, version, edition\n  mode: c.mode,\n  requested_by: String(intake.requested_by ?? '').trim(),\n  documents: docs,\n  doc_summary: docs.map((d) => `${d.kind} ${d.name} (${kb(d.bytes)})`).join(', ') || 'none',\n  fs_file: docs.find((d) => d.kind === 'FS')?.name ?? '',\n  ts_file: docs.find((d) => d.kind === 'TS')?.name ?? '',\n  approver: s.approver_email,\n  curator: s.curator_email || s.approver_email,\n  sender: s.sender_email,\n  n8n_url: base,\n  max_rounds: Number(s.max_rounds) || 3,\n  expiry_hours: Number(s.gate_expiry_hours) || 336,\n  gate4_enabled: s.gate4_enabled !== false,\n  execution_url: `${base}/workflow/${$workflow.id}/executions/${$execution.id}`,\n  started_at: $now.toISO(),\n} }];\n"
       },
       "id": "d8396d35-04ea-5f88-9ba6-fc73d916900a",
       "name": "New run",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        -980,
+        -740,
         0
       ]
     },
@@ -326,7 +367,7 @@
       "type": "n8n-nodes-base.if",
       "typeVersion": 2.2,
       "position": [
-        -740,
+        -500,
         0
       ]
     },
@@ -349,6 +390,11 @@
             "priority": "={{ $('New run').first().json.priority }}",
             "mode": "={{ $('New run').first().json.mode }}",
             "base_branch": "={{ $('New run').first().json.base_branch }}",
+            "code_repo": "={{ $('New run').first().json.code_repo }}",
+            "memory_repo": "={{ $('New run').first().json.memory_repo }}",
+            "system": "={{ $('New run').first().json.system }}",
+            "version": "={{ $('New run').first().json.version }}",
+            "edition": "={{ $('New run').first().json.edition }}",
             "requested_by": "={{ $('New run').first().json.requested_by }}",
             "approver": "={{ $('New run').first().json.approver }}",
             "curator": "={{ $('New run').first().json.curator }}",
@@ -435,6 +481,61 @@
             {
               "id": "base_branch",
               "displayName": "base_branch",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "code_repo",
+              "displayName": "code_repo",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "memory_repo",
+              "displayName": "memory_repo",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "system",
+              "displayName": "system",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "version",
+              "displayName": "version",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "edition",
+              "displayName": "edition",
               "required": false,
               "defaultMatch": false,
               "display": true,
@@ -631,6 +732,11 @@
             "priority": "={{ $('New run').first().json.priority }}",
             "mode": "={{ $('New run').first().json.mode }}",
             "base_branch": "={{ $('New run').first().json.base_branch }}",
+            "code_repo": "={{ $('New run').first().json.code_repo }}",
+            "memory_repo": "={{ $('New run').first().json.memory_repo }}",
+            "system": "={{ $('New run').first().json.system }}",
+            "version": "={{ $('New run').first().json.version }}",
+            "edition": "={{ $('New run').first().json.edition }}",
             "requested_by": "={{ $('New run').first().json.requested_by }}",
             "approver": "={{ $('New run').first().json.approver }}",
             "curator": "={{ $('New run').first().json.curator }}",
@@ -715,6 +821,61 @@
             {
               "id": "base_branch",
               "displayName": "base_branch",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "code_repo",
+              "displayName": "code_repo",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "memory_repo",
+              "displayName": "memory_repo",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "system",
+              "displayName": "system",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "version",
+              "displayName": "version",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "edition",
+              "displayName": "edition",
               "required": false,
               "defaultMatch": false,
               "display": true,
@@ -898,7 +1059,7 @@
     },
     {
       "parameters": {
-        "jsCode": "// ---- shared rendering helpers (generated by n8n/build_workflows.py; same block in every CA node that renders HTML)\nconst C = {\"ink\": \"#111827\", \"muted\": \"#6b7280\", \"line\": \"#e5e7eb\", \"bg\": \"#f3f4f6\", \"card\": \"#ffffff\", \"brand\": \"#0f172a\", \"accent\": \"#1d4ed8\", \"accent_soft\": \"#eff6ff\", \"ok\": \"#047857\", \"ok_soft\": \"#ecfdf5\", \"bad\": \"#b91c1c\", \"bad_soft\": \"#fef2f2\", \"warn\": \"#92400e\", \"warn_soft\": \"#fffbeb\", \"font\": \"-apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif\"};\nconst esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')\n  .replace(/\"/g, '&quot;').replace(/'/g, '&#39;');\n// Markdown subset to HTML (headings, lists, `code`, **bold**, paragraphs). The text is escaped first.\nfunction md(text) {\n  const inline = (s) => s.replace(/`([^`]+)`/g, `<code style=\"background:${C.bg};padding:1px 5px;border-radius:4px;font-family:Consolas,monospace;font-size:13px\">$1</code>`)\n    .replace(/\\*\\*([^*]+)\\*\\*/g, '<strong>$1</strong>');\n  let html = '', list = null, para = [];\n  const endPara = () => { if (para.length) { html += `<p style=\"margin:0 0 12px\">${inline(para.join(' '))}</p>`; para = []; } };\n  const endList = () => { if (list) { html += `</${list}>`; list = null; } };\n  for (const raw of esc(text).split('\\n')) {\n    const line = raw.trimEnd();\n    let m;\n    if (!line.trim()) { endPara(); endList(); continue; }\n    if ((m = line.match(/^(#{1,4})\\s+(.*)$/))) {\n      endPara(); endList();\n      const size = [0, 18, 16, 15, 14][m[1].length];\n      html += `<div style=\"font-size:${size}px;font-weight:600;color:${C.ink};margin:18px 0 8px\">${inline(m[2])}</div>`;\n      continue;\n    }\n    if ((m = line.match(/^\\s*(?:[-*]|\\d+[.)])\\s+(.*)$/))) {\n      endPara();\n      const kind = /^\\s*\\d/.test(line) ? 'ol' : 'ul';\n      if (list !== kind) { endList(); html += `<${kind} style=\"margin:0 0 12px;padding-left:22px\">`; list = kind; }\n      html += `<li style=\"margin:0 0 6px\">${inline(m[1])}</li>`;\n      continue;\n    }\n    endList();\n    para.push(line.trim());\n  }\n  endPara(); endList();\n  return html;\n}\nconst badge = (text, fg, bg) => `<span style=\"display:inline-block;white-space:nowrap;padding:2px 10px;border-radius:999px;font-size:12px;font-weight:600;color:${fg};background:${bg}\">${esc(text)}</span>`;\nconst factsTable = (rows) => `<table role=\"presentation\" cellpadding=\"0\" cellspacing=\"0\" style=\"width:100%;border-collapse:collapse;font-size:14px\">${\n  rows.filter(([, v]) => v !== undefined && v !== null && v !== '').map(([k, v]) => `<tr><td style=\"padding:6px 0;color:${C.muted};width:150px;vertical-align:top\">${esc(k)}</td><td style=\"padding:6px 0;color:${C.ink}\">${v}</td></tr>`).join('')}</table>`;\nconst dataTable = (head, rows) => `<table role=\"presentation\" cellpadding=\"0\" cellspacing=\"0\" style=\"width:100%;border-collapse:collapse;font-size:14px;margin:0 0 12px\">`\n  + `<tr>${head.map((h) => `<th style=\"text-align:left;padding:8px 10px;background:${C.bg};color:${C.muted};font-weight:600;border-bottom:1px solid ${C.line}\">${esc(h)}</th>`).join('')}</tr>`\n  + rows.map((r) => `<tr>${r.map((c) => `<td style=\"padding:8px 10px;border-bottom:1px solid ${C.line};vertical-align:top;color:${C.ink}\">${c}</td>`).join('')}</tr>`).join('') + '</table>';\nconst callout = (html, fg, bg) => `<div style=\"padding:12px 14px;border-radius:8px;background:${bg};color:${fg};font-size:14px;margin:0 0 16px\">${html}</div>`;\nconst button = (href, label) => `<a href=\"${esc(href)}\" style=\"display:inline-block;background:${C.accent};color:#ffffff;text-decoration:none;font-weight:600;font-size:15px;padding:12px 22px;border-radius:8px\">${esc(label)}</a>`;\nconst link = (href, label) => `<a href=\"${esc(href)}\" style=\"color:${C.accent}\">${esc(label ?? href)}</a>`;\nconst cap = (t) => String(t ?? '').replace(/^./, (c) => c.toUpperCase());\n// Dates from data tables may arrive as Date objects, ISO text or SQL text: one reader for all of them.\nfunction toDT(v) {\n  if (v === null || v === undefined || v === '') return null;\n  if (v instanceof Date) return DateTime.fromJSDate(v);\n  if (DateTime.isDateTime(v)) return v;\n  const s = String(v);\n  for (const parse of [DateTime.fromISO, DateTime.fromSQL, DateTime.fromRFC2822, DateTime.fromHTTP]) {\n    const d = parse(s, { zone: 'utc' });\n    if (d.isValid) return d;\n  }\n  const d = DateTime.fromJSDate(new Date(s));\n  return d.isValid ? d : null;\n}\nconst catLabel = (c) => c === 'auto' ? 'Not sure yet (the agent suggests one)' : cap(c);\nconst when = (v) => { const d = toDT(v); return d ? d.setZone($now.zone).toFormat('d LLL yyyy, HH:mm') : ''; };\nconst runFacts = (r) => factsTable([\n  ['Run', `<strong>${esc(r.run_id)}</strong>`],\n  ['Project', esc(r.project)],\n  ['Client', esc(r.client)],\n  ['Category', esc(catLabel(r.category))],\n  ['Priority', esc(cap(r.priority))],\n  ['Requested by', esc(r.requested_by)],\n  ['Mode', r.mode === 'live' ? badge('Live', C.ok, C.ok_soft) : badge('Test: sample results, no AI, no cost', C.warn, C.warn_soft)],\n]);\n// A whole email: brand bar, title, intro, facts, body, optional button, footer.\nfunction emailHtml({ preheader, kicker, title, intro, facts, body, cta, ctaNote, footer }) {\n  return `<!DOCTYPE html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"></head>\n<body style=\"margin:0;padding:0;background:${C.bg};font-family:${C.font};color:${C.ink}\">\n<div style=\"display:none;max-height:0;overflow:hidden\">${esc(preheader)}</div>\n<table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" style=\"background:${C.bg};padding:24px 12px\"><tr><td align=\"center\">\n<table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" style=\"max-width:640px;background:${C.card};border:1px solid ${C.line};border-radius:12px;overflow:hidden\">\n<tr><td style=\"background:${C.brand};padding:16px 28px;color:#ffffff;font-size:15px;font-weight:600;letter-spacing:.2px\">Code automation</td></tr>\n<tr><td style=\"padding:28px 28px 8px\">\n<div style=\"font-size:12px;font-weight:600;letter-spacing:.6px;text-transform:uppercase;color:${C.accent};margin:0 0 6px\">${esc(kicker)}</div>\n<div style=\"font-size:22px;font-weight:600;line-height:1.3;margin:0 0 10px\">${esc(title)}</div>\n<div style=\"font-size:15px;line-height:1.55;color:#374151;margin:0 0 18px\">${intro}</div>\n</td></tr>\n${facts ? `<tr><td style=\"padding:0 28px\"><div style=\"border-top:1px solid ${C.line};border-bottom:1px solid ${C.line};padding:10px 0\">${facts}</div></td></tr>` : ''}\n<tr><td style=\"padding:20px 28px 8px;font-size:14px;line-height:1.6;color:${C.ink}\">${body}</td></tr>\n${cta ? `<tr><td style=\"padding:8px 28px 4px\">${cta}</td></tr><tr><td style=\"padding:8px 28px 0;font-size:13px;color:${C.muted}\">${ctaNote ?? ''}</td></tr>` : ''}\n<tr><td style=\"padding:24px 28px 26px;font-size:12px;line-height:1.5;color:${C.muted}\">${footer}</td></tr>\n</table></td></tr></table></body></html>`;\n}\nconst runFooter = (r, executionUrl) => `Run ${esc(r.run_id)} · sent by the code-automation framework`\n  + (executionUrl ? ` · <a href=\"${esc(executionUrl)}\" style=\"color:${C.muted}\">open in n8n</a>` : '');\nconst GATE_NAMES = { questions: 'Questions', gate1: 'Gate 1', gate2: 'Gate 2', gate3: 'Gate 3', gate4: 'Gate 4', gate5: 'Gate 5', retry: 'Retry' };\n\n// ---- run history (generated by n8n/build_workflows.py)\nfunction runsOf(name) {\n  const out = [];\n  if (!$(name).isExecuted) return out;\n  for (let r = 0; r < 500; r++) {\n    let items;\n    try { items = $(name).all(0, r); } catch (e) { break; }   // throws past the last run\n    if (items && items.length) out.push(items[0].json);\n  }\n  return out;\n}\nconst history = () => ({\n  steps: runsOf('Continue'),                                     // every transition the machine took\n  results: runsOf('Stage result').filter((r) => !r.stale),       // every stage result (or its absence)\n  decisions: runsOf('Decision received'),                         // every gate answer (or expiry)\n});\n\n// Information emails (no decision needed): run started, rejected at intake, and the end of a run.\nconst run = $('New run').first().json;\nconst j = $input.first().json;\nconst notice = j.notice ?? j.finish;\nconst { decisions, results } = history();\nconst ends = [...new Set([run.approver, run.requested_by, notice === 'done' ? run.curator : ''].filter(Boolean))];\n// Every decision in time order, the automatic Gate 2 included.\nconst entries = [\n  ...decisions.map((d) => ({ gate: d.gate, at: d.answer?.decided_at ?? d.at, label: d.answer?.label ?? 'expired', by: d.answer?.actor ?? '',\n    comment: [d.answer?.comment || d.answer?.answers || '', d.answer?.defects ? `UAT defects: ${d.answer.defects}` : ''].filter(Boolean).join(' · ') })),\n  ...results.filter((r) => r.stage === 'build' && r.body?.checks).map((r) => {\n    const failing = Object.entries(r.body.checks).filter(([, c]) => !c.ok).map(([n]) => n.replace(/_/g, ' '));\n    return { gate: 'gate2', at: r.at, label: r.body.status === 'done' && !failing.length ? 'passed' : 'failed', by: 'automatic checks',\n      comment: failing.length ? `Failing: ${failing.join(', ')}` : `${Object.keys(r.body.checks).length} checks passed` };\n  }),\n].sort((x, y) => String(x.at).localeCompare(String(y.at)));\nconst decisionsHtml = entries.length\n  ? `<div style=\"font-weight:600;margin:20px 0 8px\">Decisions</div>` + dataTable(['Gate', 'Decision', 'When', 'By', 'Comment'],\n      entries.map((e) => [esc(GATE_NAMES[e.gate] ?? e.gate).replace(/ /g, '&nbsp;'), esc(cap(e.label)),\n        esc(when(e.at)).replace(/ /g, '&nbsp;'), esc(e.by), esc(String(e.comment).slice(0, 500))]))\n  : '';\nconst cost = Math.round(results.reduce((s, r) => s + (Number(r.body?.cost_usd) || 0), 0) * 100) / 100;\nconst pr = results.filter((r) => r.stage === 'review' && r.body?.status === 'done').at(-1)?.body?.pull_request?.url;\nconst docsTable = dataTable(['Kind', 'File', 'Size'], run.documents.map((d) => [esc(d.kind), esc(d.name), `${Math.max(1, Math.round(d.bytes / 1024))} KB`]));\nlet n;\nif (notice === 'started') {\n  n = { to: [run.requested_by || run.approver], kicker: 'Run started', title: 'Your run has started',\n    intro: 'The agent is analysing the specification. The approver gets an email whenever a decision is needed; you get one when the run ends.',\n    body: factsTable([['Base branch', `<code>${esc(run.base_branch)}</code>`], ['Approver', esc(run.approver)]]) + '<div style=\"height:12px\"></div>' + docsTable\n      + `<div style=\"font-weight:600;margin:16px 0 8px\">What happens next</div><ol style=\"margin:0;padding-left:22px\"><li>Analyse: questions if needed, then a technical spec draft</li><li>Gate 1: the approver approves the spec</li><li>Build: tests first, then code; Gate 2 checks it automatically</li><li>Review, then Gate 3: a developer reviews and merges the pull request</li>${run.gate4_enabled ? '<li>Gate 4: UAT result and release sign-off</li>' : ''}<li>Retro, then Gate 5: lessons are kept, edited or rejected</li></ol>` };\n} else if (notice === 'rejected') {\n  n = { to: [run.requested_by || run.approver], kicker: 'Run not started', title: 'The run could not start',\n    intro: 'The request was incomplete, so nothing was sent to the agent. Fix the points below and submit the form again.',\n    body: callout(run.errors.map(esc).join('<br>'), C.bad, C.bad_soft) };\n} else if (notice === 'done') {\n  const remembered = results.filter((r) => r.stage === 'remember' && r.body?.status === 'done').at(-1)?.body;\n  const g5 = decisions.filter((d) => d.gate === 'gate5' && d.answer).at(-1)?.answer;\n  const kept = (g5?.lessons ?? []).filter((l) => l.decision === 'Keep');\n  n = { to: ends, kicker: 'Run done', title: 'The run is complete', intro: 'Every gate is passed. Summary below.',\n    body: callout(esc(j.reason || 'Done.'), C.ok, C.ok_soft) + factsTable([\n      ['Pull request', pr ? link(pr) : 'none'],\n      ['Lessons kept', esc(kept.map((l) => `${l.id} (${l.level}${l.edited ? ', edited' : ''})`).join(', ') || 'none')],\n      ['Memory commit', esc(remembered?.commit ?? 'none')],\n      ['Rounds', `analyse ${$('Next step').last().json.row.rounds_analyse}, build ${$('Next step').last().json.row.rounds_build}`],\n      ['Agent cost', `USD ${cost.toFixed(2)}`]]) + decisionsHtml };\n} else if (notice === 'closed') {\n  n = { to: ends, kicker: 'Run closed', title: 'The run was closed at Gate 3',\n    intro: 'The pull request was closed without merging, so the run ends here.',\n    body: callout(esc(j.reason), C.warn, C.warn_soft) + decisionsHtml };\n} else if (notice === 'expired') {\n  n = { to: ends, kicker: 'Run expired', title: `Nobody answered ${GATE_NAMES[j.gate] ?? 'the gate'} in time`,\n    intro: 'The decision link expired, so the run was closed. Start a new run if the change is still needed.',\n    body: callout(esc(j.reason), C.warn, C.warn_soft) + decisionsHtml };\n} else {\n  const failing = j.failing ?? [];\n  n = { to: ends, kicker: 'Run failed',\n    title: j.gate2_failed ? 'The change failed Gate 2 (automated checks)' : `The run stopped at the ${j.stage} stage`,\n    intro: 'Read the reason below before starting the run again.',\n    body: callout(esc(j.reason), C.bad, C.bad_soft)\n      + (failing.length ? `<div style=\"font-weight:600;margin:16px 0 8px\">Gate 2: failing checks</div>` + dataTable(['Check', 'Details'], failing.map(([c, s]) => [esc(c.replace(/_/g, ' ')), esc(s)])) : '') + decisionsHtml };\n}\nreturn [{ json: { notice, to: n.to.join(', '), subject: `[${run.run_id}] ${n.title} · ${run.project}`,\n  html: emailHtml({ preheader: n.title, kicker: n.kicker, title: n.title, intro: esc(n.intro),\n    facts: runFacts({ ...run, category: $('Next step').isExecuted ? $('Next step').last().json.row.category : run.category }),\n    body: n.body, footer: runFooter(run, run.execution_url) }) } }];\n"
+        "jsCode": "// ---- shared rendering helpers (generated by n8n/build_workflows.py; same block in every CA node that renders HTML)\nconst C = {\"ink\": \"#111827\", \"muted\": \"#6b7280\", \"line\": \"#e5e7eb\", \"bg\": \"#f3f4f6\", \"card\": \"#ffffff\", \"brand\": \"#0f172a\", \"accent\": \"#1d4ed8\", \"accent_soft\": \"#eff6ff\", \"ok\": \"#047857\", \"ok_soft\": \"#ecfdf5\", \"bad\": \"#b91c1c\", \"bad_soft\": \"#fef2f2\", \"warn\": \"#92400e\", \"warn_soft\": \"#fffbeb\", \"font\": \"-apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif\"};\nconst esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')\n  .replace(/\"/g, '&quot;').replace(/'/g, '&#39;');\n// Markdown subset to HTML (headings, lists, `code`, **bold**, paragraphs). The text is escaped first.\nfunction md(text) {\n  const inline = (s) => s.replace(/`([^`]+)`/g, `<code style=\"background:${C.bg};padding:1px 5px;border-radius:4px;font-family:Consolas,monospace;font-size:13px\">$1</code>`)\n    .replace(/\\*\\*([^*]+)\\*\\*/g, '<strong>$1</strong>');\n  let html = '', list = null, para = [];\n  const endPara = () => { if (para.length) { html += `<p style=\"margin:0 0 12px\">${inline(para.join(' '))}</p>`; para = []; } };\n  const endList = () => { if (list) { html += `</${list}>`; list = null; } };\n  for (const raw of esc(text).split('\\n')) {\n    const line = raw.trimEnd();\n    let m;\n    if (!line.trim()) { endPara(); endList(); continue; }\n    if ((m = line.match(/^(#{1,4})\\s+(.*)$/))) {\n      endPara(); endList();\n      const size = [0, 18, 16, 15, 14][m[1].length];\n      html += `<div style=\"font-size:${size}px;font-weight:600;color:${C.ink};margin:18px 0 8px\">${inline(m[2])}</div>`;\n      continue;\n    }\n    if ((m = line.match(/^\\s*(?:[-*]|\\d+[.)])\\s+(.*)$/))) {\n      endPara();\n      const kind = /^\\s*\\d/.test(line) ? 'ol' : 'ul';\n      if (list !== kind) { endList(); html += `<${kind} style=\"margin:0 0 12px;padding-left:22px\">`; list = kind; }\n      html += `<li style=\"margin:0 0 6px\">${inline(m[1])}</li>`;\n      continue;\n    }\n    endList();\n    para.push(line.trim());\n  }\n  endPara(); endList();\n  return html;\n}\nconst badge = (text, fg, bg) => `<span style=\"display:inline-block;white-space:nowrap;padding:2px 10px;border-radius:999px;font-size:12px;font-weight:600;color:${fg};background:${bg}\">${esc(text)}</span>`;\nconst factsTable = (rows) => `<table role=\"presentation\" cellpadding=\"0\" cellspacing=\"0\" style=\"width:100%;border-collapse:collapse;font-size:14px\">${\n  rows.filter(([, v]) => v !== undefined && v !== null && v !== '').map(([k, v]) => `<tr><td style=\"padding:6px 0;color:${C.muted};width:150px;vertical-align:top\">${esc(k)}</td><td style=\"padding:6px 0;color:${C.ink}\">${v}</td></tr>`).join('')}</table>`;\nconst dataTable = (head, rows) => `<table role=\"presentation\" cellpadding=\"0\" cellspacing=\"0\" style=\"width:100%;border-collapse:collapse;font-size:14px;margin:0 0 12px\">`\n  + `<tr>${head.map((h) => `<th style=\"text-align:left;padding:8px 10px;background:${C.bg};color:${C.muted};font-weight:600;border-bottom:1px solid ${C.line}\">${esc(h)}</th>`).join('')}</tr>`\n  + rows.map((r) => `<tr>${r.map((c) => `<td style=\"padding:8px 10px;border-bottom:1px solid ${C.line};vertical-align:top;color:${C.ink}\">${c}</td>`).join('')}</tr>`).join('') + '</table>';\nconst callout = (html, fg, bg) => `<div style=\"padding:12px 14px;border-radius:8px;background:${bg};color:${fg};font-size:14px;margin:0 0 16px\">${html}</div>`;\nconst button = (href, label) => `<a href=\"${esc(href)}\" style=\"display:inline-block;background:${C.accent};color:#ffffff;text-decoration:none;font-weight:600;font-size:15px;padding:12px 22px;border-radius:8px\">${esc(label)}</a>`;\nconst link = (href, label) => `<a href=\"${esc(href)}\" style=\"color:${C.accent}\">${esc(label ?? href)}</a>`;\nconst cap = (t) => String(t ?? '').replace(/^./, (c) => c.toUpperCase());\n// Dates from data tables may arrive as Date objects, ISO text or SQL text: one reader for all of them.\nfunction toDT(v) {\n  if (v === null || v === undefined || v === '') return null;\n  if (v instanceof Date) return DateTime.fromJSDate(v);\n  if (DateTime.isDateTime(v)) return v;\n  const s = String(v);\n  for (const parse of [DateTime.fromISO, DateTime.fromSQL, DateTime.fromRFC2822, DateTime.fromHTTP]) {\n    const d = parse(s, { zone: 'utc' });\n    if (d.isValid) return d;\n  }\n  const d = DateTime.fromJSDate(new Date(s));\n  return d.isValid ? d : null;\n}\nconst catLabel = (c) => c === 'auto' ? 'Not sure yet (the agent suggests one)' : cap(c);\nconst when = (v) => { const d = toDT(v); return d ? d.setZone($now.zone).toFormat('d LLL yyyy, HH:mm') : ''; };\nconst runFacts = (r) => factsTable([\n  ['Run', `<strong>${esc(r.run_id)}</strong>`],\n  ['Project', esc(r.project)],\n  ['Client', esc(r.client)],\n  ['Category', esc(catLabel(r.category))],\n  ['Priority', esc(cap(r.priority))],\n  ['Requested by', esc(r.requested_by)],\n  ['Mode', r.mode === 'live' ? badge('Live', C.ok, C.ok_soft) : badge('Test: sample results, no AI, no cost', C.warn, C.warn_soft)],\n]);\n// A whole email: brand bar, title, intro, facts, body, optional button, footer.\nfunction emailHtml({ preheader, kicker, title, intro, facts, body, cta, ctaNote, footer }) {\n  return `<!DOCTYPE html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"></head>\n<body style=\"margin:0;padding:0;background:${C.bg};font-family:${C.font};color:${C.ink}\">\n<div style=\"display:none;max-height:0;overflow:hidden\">${esc(preheader)}</div>\n<table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" style=\"background:${C.bg};padding:24px 12px\"><tr><td align=\"center\">\n<table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" style=\"max-width:640px;background:${C.card};border:1px solid ${C.line};border-radius:12px;overflow:hidden\">\n<tr><td style=\"background:${C.brand};padding:16px 28px;color:#ffffff;font-size:15px;font-weight:600;letter-spacing:.2px\">Code automation</td></tr>\n<tr><td style=\"padding:28px 28px 8px\">\n<div style=\"font-size:12px;font-weight:600;letter-spacing:.6px;text-transform:uppercase;color:${C.accent};margin:0 0 6px\">${esc(kicker)}</div>\n<div style=\"font-size:22px;font-weight:600;line-height:1.3;margin:0 0 10px\">${esc(title)}</div>\n<div style=\"font-size:15px;line-height:1.55;color:#374151;margin:0 0 18px\">${intro}</div>\n</td></tr>\n${facts ? `<tr><td style=\"padding:0 28px\"><div style=\"border-top:1px solid ${C.line};border-bottom:1px solid ${C.line};padding:10px 0\">${facts}</div></td></tr>` : ''}\n<tr><td style=\"padding:20px 28px 8px;font-size:14px;line-height:1.6;color:${C.ink}\">${body}</td></tr>\n${cta ? `<tr><td style=\"padding:8px 28px 4px\">${cta}</td></tr><tr><td style=\"padding:8px 28px 0;font-size:13px;color:${C.muted}\">${ctaNote ?? ''}</td></tr>` : ''}\n<tr><td style=\"padding:24px 28px 26px;font-size:12px;line-height:1.5;color:${C.muted}\">${footer}</td></tr>\n</table></td></tr></table></body></html>`;\n}\nconst runFooter = (r, executionUrl) => `Run ${esc(r.run_id)} · sent by the code-automation framework`\n  + (executionUrl ? ` · <a href=\"${esc(executionUrl)}\" style=\"color:${C.muted}\">open in n8n</a>` : '');\nconst GATE_NAMES = { questions: 'Questions', gate1: 'Gate 1', gate2: 'Gate 2', gate3: 'Gate 3', gate4: 'Gate 4', gate5: 'Gate 5', retry: 'Retry' };\n\n// ---- run history (generated by n8n/build_workflows.py)\nfunction runsOf(name) {\n  const out = [];\n  if (!$(name).isExecuted) return out;\n  for (let r = 0; r < 500; r++) {\n    let items;\n    try { items = $(name).all(0, r); } catch (e) { break; }   // throws past the last run\n    if (items && items.length) out.push(items[0].json);\n  }\n  return out;\n}\nconst history = () => ({\n  steps: runsOf('Continue'),                                     // every transition the machine took\n  results: runsOf('Stage result').filter((r) => !r.stale),       // every stage result (or its absence)\n  decisions: runsOf('Decision received'),                         // every gate answer (or expiry)\n});\n\n// Information emails (no decision needed): run started, rejected at intake, and the end of a run.\nconst run = $('New run').first().json;\nconst j = $input.first().json;\nconst notice = j.notice ?? j.finish;\nconst { decisions, results } = history();\nconst ends = [...new Set([run.approver, run.requested_by, notice === 'done' ? run.curator : ''].filter(Boolean))];\n// Every decision in time order, the automatic Gate 2 included.\nconst entries = [\n  ...decisions.map((d) => ({ gate: d.gate, at: d.answer?.decided_at ?? d.at, label: d.answer?.label ?? 'expired', by: d.answer?.actor ?? '',\n    comment: [d.answer?.comment || d.answer?.answers || '', d.answer?.defects ? `UAT defects: ${d.answer.defects}` : ''].filter(Boolean).join(' · ') })),\n  ...results.filter((r) => r.stage === 'build' && r.body?.checks).map((r) => {\n    const failing = Object.entries(r.body.checks).filter(([, c]) => !c.ok).map(([n]) => n.replace(/_/g, ' '));\n    return { gate: 'gate2', at: r.at, label: r.body.status === 'done' && !failing.length ? 'passed' : 'failed', by: 'automatic checks',\n      comment: failing.length ? `Failing: ${failing.join(', ')}` : `${Object.keys(r.body.checks).length} checks passed` };\n  }),\n].sort((x, y) => String(x.at).localeCompare(String(y.at)));\nconst decisionsHtml = entries.length\n  ? `<div style=\"font-weight:600;margin:20px 0 8px\">Decisions</div>` + dataTable(['Gate', 'Decision', 'When', 'By', 'Comment'],\n      entries.map((e) => [esc(GATE_NAMES[e.gate] ?? e.gate).replace(/ /g, '&nbsp;'), esc(cap(e.label)),\n        esc(when(e.at)).replace(/ /g, '&nbsp;'), esc(e.by), esc(String(e.comment).slice(0, 500))]))\n  : '';\nconst cost = Math.round(results.reduce((s, r) => s + (Number(r.body?.cost_usd) || 0), 0) * 100) / 100;\nconst pr = results.filter((r) => r.stage === 'review' && r.body?.status === 'done').at(-1)?.body?.pull_request?.url;\nconst docsTable = dataTable(['Kind', 'File', 'Size'], run.documents.map((d) => [esc(d.kind), esc(d.name), `${Math.max(1, Math.round(d.bytes / 1024))} KB`]));\nlet n;\nif (notice === 'started') {\n  n = { to: [run.requested_by || run.approver], kicker: 'Run started', title: 'Your run has started',\n    intro: 'The agent is analysing the specification. The approver gets an email whenever a decision is needed; you get one when the run ends.',\n    body: factsTable([['Repository', `<code>${esc(String(run.code_repo).replace(/^https:\\/\\/github\\.com\\/|\\.git$/g, ''))}</code>`], ['Base branch', `<code>${esc(run.base_branch)}</code>`], ['Approver', esc(run.approver)]]) + '<div style=\"height:12px\"></div>' + docsTable\n      + `<div style=\"font-weight:600;margin:16px 0 8px\">What happens next</div><ol style=\"margin:0;padding-left:22px\"><li>Analyse: questions if needed, then a technical spec draft</li><li>Gate 1: the approver approves the spec</li><li>Build: tests first, then code; Gate 2 checks it automatically</li><li>Review, then Gate 3: a developer reviews and merges the pull request</li>${run.gate4_enabled ? '<li>Gate 4: UAT result and release sign-off</li>' : ''}<li>Retro, then Gate 5: lessons are kept, edited or rejected</li></ol>` };\n} else if (notice === 'rejected') {\n  n = { to: [run.requested_by || run.approver], kicker: 'Run not started', title: 'The run could not start',\n    intro: 'The request was incomplete, so nothing was sent to the agent. Fix the points below and submit the form again.',\n    body: callout(run.errors.map(esc).join('<br>'), C.bad, C.bad_soft) };\n} else if (notice === 'done') {\n  const remembered = results.filter((r) => r.stage === 'remember' && r.body?.status === 'done').at(-1)?.body;\n  const g5 = decisions.filter((d) => d.gate === 'gate5' && d.answer).at(-1)?.answer;\n  const kept = (g5?.lessons ?? []).filter((l) => l.decision === 'Keep');\n  n = { to: ends, kicker: 'Run done', title: 'The run is complete', intro: 'Every gate is passed. Summary below.',\n    body: callout(esc(j.reason || 'Done.'), C.ok, C.ok_soft) + factsTable([\n      ['Pull request', pr ? link(pr) : 'none'],\n      ['Lessons kept', esc(kept.map((l) => `${l.id} (${l.level}${l.edited ? ', edited' : ''})`).join(', ') || 'none')],\n      ['Memory commit', esc(remembered?.commit ?? 'none')],\n      ['Rounds', `analyse ${$('Next step').last().json.row.rounds_analyse}, build ${$('Next step').last().json.row.rounds_build}`],\n      ['Agent cost', `USD ${cost.toFixed(2)}`]]) + decisionsHtml };\n} else if (notice === 'closed') {\n  n = { to: ends, kicker: 'Run closed', title: 'The run was closed at Gate 3',\n    intro: 'The pull request was closed without merging, so the run ends here.',\n    body: callout(esc(j.reason), C.warn, C.warn_soft) + decisionsHtml };\n} else if (notice === 'expired') {\n  n = { to: ends, kicker: 'Run expired', title: `Nobody answered ${GATE_NAMES[j.gate] ?? 'the gate'} in time`,\n    intro: 'The decision link expired, so the run was closed. Start a new run if the change is still needed.',\n    body: callout(esc(j.reason), C.warn, C.warn_soft) + decisionsHtml };\n} else {\n  const failing = j.failing ?? [];\n  n = { to: ends, kicker: 'Run failed',\n    title: j.gate2_failed ? 'The change failed Gate 2 (automated checks)' : `The run stopped at the ${j.stage} stage`,\n    intro: 'Read the reason below before starting the run again.',\n    body: callout(esc(j.reason), C.bad, C.bad_soft)\n      + (failing.length ? `<div style=\"font-weight:600;margin:16px 0 8px\">Gate 2: failing checks</div>` + dataTable(['Check', 'Details'], failing.map(([c, s]) => [esc(c.replace(/_/g, ' ')), esc(s)])) : '') + decisionsHtml };\n}\nreturn [{ json: { notice, to: n.to.join(', '), subject: `[${run.run_id}] ${n.title} · ${run.project}`,\n  html: emailHtml({ preheader: n.title, kicker: n.kicker, title: n.title, intro: esc(n.intro),\n    facts: runFacts({ ...run, category: $('Next step').isExecuted ? $('Next step').last().json.row.category : run.category }),\n    body: n.body, footer: runFooter(run, run.execution_url) }) } }];\n"
       },
       "id": "095a43cf-2ca8-558e-8c80-147b862fae6e",
       "name": "Compose notice",
@@ -990,7 +1151,7 @@
     },
     {
       "parameters": {
-        "jsCode": "// ---- shared rendering helpers (generated by n8n/build_workflows.py; same block in every CA node that renders HTML)\nconst C = {\"ink\": \"#111827\", \"muted\": \"#6b7280\", \"line\": \"#e5e7eb\", \"bg\": \"#f3f4f6\", \"card\": \"#ffffff\", \"brand\": \"#0f172a\", \"accent\": \"#1d4ed8\", \"accent_soft\": \"#eff6ff\", \"ok\": \"#047857\", \"ok_soft\": \"#ecfdf5\", \"bad\": \"#b91c1c\", \"bad_soft\": \"#fef2f2\", \"warn\": \"#92400e\", \"warn_soft\": \"#fffbeb\", \"font\": \"-apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif\"};\nconst esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')\n  .replace(/\"/g, '&quot;').replace(/'/g, '&#39;');\n// Markdown subset to HTML (headings, lists, `code`, **bold**, paragraphs). The text is escaped first.\nfunction md(text) {\n  const inline = (s) => s.replace(/`([^`]+)`/g, `<code style=\"background:${C.bg};padding:1px 5px;border-radius:4px;font-family:Consolas,monospace;font-size:13px\">$1</code>`)\n    .replace(/\\*\\*([^*]+)\\*\\*/g, '<strong>$1</strong>');\n  let html = '', list = null, para = [];\n  const endPara = () => { if (para.length) { html += `<p style=\"margin:0 0 12px\">${inline(para.join(' '))}</p>`; para = []; } };\n  const endList = () => { if (list) { html += `</${list}>`; list = null; } };\n  for (const raw of esc(text).split('\\n')) {\n    const line = raw.trimEnd();\n    let m;\n    if (!line.trim()) { endPara(); endList(); continue; }\n    if ((m = line.match(/^(#{1,4})\\s+(.*)$/))) {\n      endPara(); endList();\n      const size = [0, 18, 16, 15, 14][m[1].length];\n      html += `<div style=\"font-size:${size}px;font-weight:600;color:${C.ink};margin:18px 0 8px\">${inline(m[2])}</div>`;\n      continue;\n    }\n    if ((m = line.match(/^\\s*(?:[-*]|\\d+[.)])\\s+(.*)$/))) {\n      endPara();\n      const kind = /^\\s*\\d/.test(line) ? 'ol' : 'ul';\n      if (list !== kind) { endList(); html += `<${kind} style=\"margin:0 0 12px;padding-left:22px\">`; list = kind; }\n      html += `<li style=\"margin:0 0 6px\">${inline(m[1])}</li>`;\n      continue;\n    }\n    endList();\n    para.push(line.trim());\n  }\n  endPara(); endList();\n  return html;\n}\nconst badge = (text, fg, bg) => `<span style=\"display:inline-block;white-space:nowrap;padding:2px 10px;border-radius:999px;font-size:12px;font-weight:600;color:${fg};background:${bg}\">${esc(text)}</span>`;\nconst factsTable = (rows) => `<table role=\"presentation\" cellpadding=\"0\" cellspacing=\"0\" style=\"width:100%;border-collapse:collapse;font-size:14px\">${\n  rows.filter(([, v]) => v !== undefined && v !== null && v !== '').map(([k, v]) => `<tr><td style=\"padding:6px 0;color:${C.muted};width:150px;vertical-align:top\">${esc(k)}</td><td style=\"padding:6px 0;color:${C.ink}\">${v}</td></tr>`).join('')}</table>`;\nconst dataTable = (head, rows) => `<table role=\"presentation\" cellpadding=\"0\" cellspacing=\"0\" style=\"width:100%;border-collapse:collapse;font-size:14px;margin:0 0 12px\">`\n  + `<tr>${head.map((h) => `<th style=\"text-align:left;padding:8px 10px;background:${C.bg};color:${C.muted};font-weight:600;border-bottom:1px solid ${C.line}\">${esc(h)}</th>`).join('')}</tr>`\n  + rows.map((r) => `<tr>${r.map((c) => `<td style=\"padding:8px 10px;border-bottom:1px solid ${C.line};vertical-align:top;color:${C.ink}\">${c}</td>`).join('')}</tr>`).join('') + '</table>';\nconst callout = (html, fg, bg) => `<div style=\"padding:12px 14px;border-radius:8px;background:${bg};color:${fg};font-size:14px;margin:0 0 16px\">${html}</div>`;\nconst button = (href, label) => `<a href=\"${esc(href)}\" style=\"display:inline-block;background:${C.accent};color:#ffffff;text-decoration:none;font-weight:600;font-size:15px;padding:12px 22px;border-radius:8px\">${esc(label)}</a>`;\nconst link = (href, label) => `<a href=\"${esc(href)}\" style=\"color:${C.accent}\">${esc(label ?? href)}</a>`;\nconst cap = (t) => String(t ?? '').replace(/^./, (c) => c.toUpperCase());\n// Dates from data tables may arrive as Date objects, ISO text or SQL text: one reader for all of them.\nfunction toDT(v) {\n  if (v === null || v === undefined || v === '') return null;\n  if (v instanceof Date) return DateTime.fromJSDate(v);\n  if (DateTime.isDateTime(v)) return v;\n  const s = String(v);\n  for (const parse of [DateTime.fromISO, DateTime.fromSQL, DateTime.fromRFC2822, DateTime.fromHTTP]) {\n    const d = parse(s, { zone: 'utc' });\n    if (d.isValid) return d;\n  }\n  const d = DateTime.fromJSDate(new Date(s));\n  return d.isValid ? d : null;\n}\nconst catLabel = (c) => c === 'auto' ? 'Not sure yet (the agent suggests one)' : cap(c);\nconst when = (v) => { const d = toDT(v); return d ? d.setZone($now.zone).toFormat('d LLL yyyy, HH:mm') : ''; };\nconst runFacts = (r) => factsTable([\n  ['Run', `<strong>${esc(r.run_id)}</strong>`],\n  ['Project', esc(r.project)],\n  ['Client', esc(r.client)],\n  ['Category', esc(catLabel(r.category))],\n  ['Priority', esc(cap(r.priority))],\n  ['Requested by', esc(r.requested_by)],\n  ['Mode', r.mode === 'live' ? badge('Live', C.ok, C.ok_soft) : badge('Test: sample results, no AI, no cost', C.warn, C.warn_soft)],\n]);\n// A whole email: brand bar, title, intro, facts, body, optional button, footer.\nfunction emailHtml({ preheader, kicker, title, intro, facts, body, cta, ctaNote, footer }) {\n  return `<!DOCTYPE html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"></head>\n<body style=\"margin:0;padding:0;background:${C.bg};font-family:${C.font};color:${C.ink}\">\n<div style=\"display:none;max-height:0;overflow:hidden\">${esc(preheader)}</div>\n<table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" style=\"background:${C.bg};padding:24px 12px\"><tr><td align=\"center\">\n<table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" style=\"max-width:640px;background:${C.card};border:1px solid ${C.line};border-radius:12px;overflow:hidden\">\n<tr><td style=\"background:${C.brand};padding:16px 28px;color:#ffffff;font-size:15px;font-weight:600;letter-spacing:.2px\">Code automation</td></tr>\n<tr><td style=\"padding:28px 28px 8px\">\n<div style=\"font-size:12px;font-weight:600;letter-spacing:.6px;text-transform:uppercase;color:${C.accent};margin:0 0 6px\">${esc(kicker)}</div>\n<div style=\"font-size:22px;font-weight:600;line-height:1.3;margin:0 0 10px\">${esc(title)}</div>\n<div style=\"font-size:15px;line-height:1.55;color:#374151;margin:0 0 18px\">${intro}</div>\n</td></tr>\n${facts ? `<tr><td style=\"padding:0 28px\"><div style=\"border-top:1px solid ${C.line};border-bottom:1px solid ${C.line};padding:10px 0\">${facts}</div></td></tr>` : ''}\n<tr><td style=\"padding:20px 28px 8px;font-size:14px;line-height:1.6;color:${C.ink}\">${body}</td></tr>\n${cta ? `<tr><td style=\"padding:8px 28px 4px\">${cta}</td></tr><tr><td style=\"padding:8px 28px 0;font-size:13px;color:${C.muted}\">${ctaNote ?? ''}</td></tr>` : ''}\n<tr><td style=\"padding:24px 28px 26px;font-size:12px;line-height:1.5;color:${C.muted}\">${footer}</td></tr>\n</table></td></tr></table></body></html>`;\n}\nconst runFooter = (r, executionUrl) => `Run ${esc(r.run_id)} · sent by the code-automation framework`\n  + (executionUrl ? ` · <a href=\"${esc(executionUrl)}\" style=\"color:${C.muted}\">open in n8n</a>` : '');\nconst GATE_NAMES = { questions: 'Questions', gate1: 'Gate 1', gate2: 'Gate 2', gate3: 'Gate 3', gate4: 'Gate 4', gate5: 'Gate 5', retry: 'Retry' };\n\n// ---- run history (generated by n8n/build_workflows.py)\nfunction runsOf(name) {\n  const out = [];\n  if (!$(name).isExecuted) return out;\n  for (let r = 0; r < 500; r++) {\n    let items;\n    try { items = $(name).all(0, r); } catch (e) { break; }   // throws past the last run\n    if (items && items.length) out.push(items[0].json);\n  }\n  return out;\n}\nconst history = () => ({\n  steps: runsOf('Continue'),                                     // every transition the machine took\n  results: runsOf('Stage result').filter((r) => !r.stale),       // every stage result (or its absence)\n  decisions: runsOf('Decision received'),                         // every gate answer (or expiry)\n});\n\n// THE STATE MACHINE. Every step of a run passes through here: the start, every stage result and every gate\n// answer. It decides the next action (send a stage, open a gate, or finish the run), lists the events to\n// append to ca_run_events, and recomputes the run's ca_runs row from its whole history, so the row can\n// never drift from what happened.\nconst run = $('New run').first().json;\nconst inp = $input.first().json;\nconst { steps, results, decisions } = history();\nconst now = $now.toISO();\nconst stamp = $now.toFormat('yyyy-MM-dd HH:mm');\nconst STATUS = { analyse: 'analysing', build: 'building', review: 'reviewing', retro: 'retro', remember: 'remembering' };\nconst WAIT = {\"analyse\": 40, \"build\": 130, \"review\": 55, \"retro\": 30, \"remember\": 20};\nconst MAX_RETRIES = 2;            // per stage, through the retry gate\nconst events = [];\nconst ev = (kind, f = {}) => events.push({ run_id: run.run_id, at: now, kind, stage: '', gate: '', outcome: '', actor: '',\n  detail: '', request_id: '', session_id: '', cost_usd: 0, execution_id: run.execution_id, ...f,\n  detail: String(f.detail ?? '').slice(0, 4000) });\nconst sendsOf = (stage, all = steps) => all.filter((s) => s.action === 'stage' && s.stage === stage);\nconst doneOf = (stage) => results.filter((r) => r.stage === stage && r.body?.status === 'done').at(-1)?.body;\n// The category picks the playbook. The requester chooses it or leaves it to the agent ('auto'); analyse reports\n// what it thinks (details.category); the Gate 1 approver confirms or changes it. The latest of these counts.\nfunction categoryNow() {\n  const fromGate1 = decisions.filter((d) => d.gate === 'gate1' && d.answer?.category).at(-1)?.answer.category;\n  if (fromGate1) return { value: fromGate1.toLowerCase(), source: 'gate1' };\n  const suggested = doneOf('analyse')?.details?.category;\n  if (run.category === 'auto' && ['enhancement', 'report'].includes(suggested?.value)) return { value: suggested.value, source: 'agent', reason: suggested.reason ?? '' };\n  return { value: run.category, source: 'requester', agent: suggested };\n}\n\nfunction simulateFor(stage, attempt) {\n  if (run.mode === 'live') return undefined;\n  const sc = run.mode;\n  if (sc === 'sim-questions' && stage === 'analyse' && attempt === 1) return 'needs_input';\n  if (sc === 'sim-build-questions' && stage === 'build' && attempt === 1) return 'needs_input';\n  if (sc === 'sim-gate2-fail' && stage === 'build') return 'failed';\n  if (sc === 'sim-review-retry' && stage === 'review' && attempt === 1) return 'failed';\n  if (sc === 'sim-slow' && stage === 'analyse' && attempt === 1) return 'slow';\n  return 'done';\n}\n\n// What a stage needs to know: the answers to its own questions, the feedback of every rejection sent back\n// to it (oldest first), and for build the analyse session to continue.\nconst FEEDBACK_TO = { gate1: { Reject: 'analyse' }, gate3: { 'Changes requested': 'build' }, gate4: { 'UAT failed': 'build' } };\nfunction stageInput(stage, extra = {}) {\n  const input = {};\n  const answers = decisions.filter((d) => d.gate === 'questions' && d.ctx?.stage === stage && d.answer).map((d) => d.answer.answers);\n  if (answers.length) input.answers = answers.join('\\n\\n');\n  const feedback = decisions.filter((d) => d.answer && FEEDBACK_TO[d.gate]?.[d.answer.decision ?? d.answer.outcome] === stage)\n    .map((d) => ({ gate: d.gate, outcome: d.answer.decision ?? d.answer.outcome, decided_by: d.answer.actor ?? '',\n      comment: [d.answer.comment, d.answer.defects != null ? `UAT defects: ${d.answer.defects}` : ''].filter(Boolean).join(' · ') }));\n  if (feedback.length) input.feedback = feedback;\n  if (stage === 'build' && doneOf('analyse')?.session_id) input.resume_session = doneOf('analyse').session_id;\n  return { ...input, ...extra };\n}\n\nfunction toStage(stage, cause, extra) {\n  const earlier = sendsOf(stage);\n  const attempt = earlier.length + 1;\n  const counts = (c) => c !== 'retry' && c !== 'answers';   // a round = a new attempt at the work, not a retry or answered questions\n  const round = earlier.filter((s) => counts(s.cause)).length + (counts(cause) ? 1 : 0);\n  if (counts(cause) && round > run.max_rounds) {\n    return toFinish('failed', { stage, over_limit: true, reason: stage === 'analyse'\n      ? `The technical spec was not approved after ${run.max_rounds} rounds (max_rounds in ca_settings). Read the comments in the decisions below, clarify the specification, then start a new run.`\n      : `The ${stage} stage needed more than ${run.max_rounds} rounds (max_rounds in ca_settings). Read the comments in the decisions below, then start a new run.` });\n  }\n  const request = { contract_version: '1', request_id: `${run.run_id}-${stage}-${attempt}`, run_id: run.run_id,\n    client: run.client, project: run.project, category: categoryNow().value, priority: run.priority,\n    base_branch: run.base_branch, requested_by: run.requested_by, stage,\n    input: cause === 'retry' ? (sendsOf(stage).at(-1)?.request?.input ?? {}) : stageInput(stage, extra) };\n  const simulate = simulateFor(stage, attempt);\n  if (simulate) request.simulate = simulate;\n  ev('stage sent', { stage, request_id: request.request_id, detail: `attempt ${attempt}, round ${round}, after ${cause}` });\n  return { action: 'stage', stage, cause, attempt, round, request, with_documents: stage === 'analyse',\n    wait_minutes: simulate === 'slow' ? 1 : WAIT[stage] };\n}\nfunction toGate(gate, ctx) {\n  ev('gate opened', { gate, stage: ctx.stage ?? '', detail: ctx.summary ?? '' });\n  return { action: 'gate', gate, gate_ctx: ctx, expiry_hours: run.expiry_hours };\n}\nfunction toFinish(finish, info = {}) {\n  ev('run finished', { outcome: finish, stage: info.stage ?? '', gate: info.gate ?? '', detail: info.reason ?? '' });\n  return { action: 'finish', finish, ...info };\n}\nconst checksText = (checks) => Object.entries(checks ?? {}).map(([n, c]) => `${n} ${c.ok ? 'ok' : 'FAILED'} (${c.summary})`).join('; ');\n\nlet next;\nif (inp.kind === 'start') {\n  ev('run started', { actor: run.requested_by, detail: `${run.mode === 'live' ? 'Live' : 'Test mode ' + run.mode}. Documents: ${run.doc_summary}` });\n  next = toStage('analyse', 'intake');\n} else if (inp.kind === 'stage_result') {\n  const b = inp.body, st = inp.stage;\n  ev('stage result', { stage: st, request_id: inp.request_id, outcome: b?.status ?? (inp.send_error ? 'refused' : 'no result'),\n    cost_usd: Number(b?.cost_usd) || 0, session_id: b?.session_id ?? '',\n    detail: b ? (b.error?.message ?? b.summary) : (inp.send_error ?? `No result within the wait limit (${sendsOf(st).at(-1)?.wait_minutes} minutes).`) });\n  const retries = sendsOf(st).filter((s) => s.cause === 'retry').length;\n  const retryOrFail = (reason, retryable) => retryable && retries < MAX_RETRIES\n    ? toGate('retry', { stage: st, reason, summary: reason })\n    : toFinish('failed', { stage: st, reason: reason + (retryable ? ` It already failed after ${retries} retr${retries === 1 ? 'y' : 'ies'}.` : '') });\n  if (!b) {\n    next = retryOrFail(inp.send_error ?? `The ${st} stage gave no result within ${sendsOf(st).at(-1)?.wait_minutes} minutes.`, inp.send_error ? inp.retryable : true);\n  } else if (b.status === 'needs_input') {\n    next = toGate('questions', { stage: st, questions: b.questions ?? [], summary: b.summary });\n  } else if (st === 'build' && (b.status === 'failed' && b.checks || b.status === 'done')) {\n    const checks = b.checks ?? {};\n    const failing = Object.entries(checks).filter(([, c]) => !c.ok).map(([n, c]) => [n, c.summary]);\n    const passed = b.status === 'done' && Object.keys(checks).length > 0 && failing.length === 0;\n    ev('gate decided', { gate: 'gate2', stage: 'build', outcome: passed ? 'passed' : 'failed', actor: 'n8n (automatic)',\n      detail: Object.keys(checks).length ? checksText(checks) : 'The build reported no checks.' });\n    next = passed ? toStage('review', 'Gate 2 passed')\n      : toFinish('failed', { stage: 'build', gate2_failed: true, failing,\n          reason: Object.keys(checks).length ? (b.error?.message ?? b.summary) : 'The build reported no Gate 2 checks, so Gate 2 cannot pass.' });\n  } else if (b.status === 'failed') {\n    next = retryOrFail(b.error?.message ?? b.summary, b.error?.retryable === true);\n  } else if (st === 'analyse') {\n    const cat = categoryNow(), said = b.details?.category;\n    if (said?.value) ev('category suggested', { stage: st, outcome: said.value, actor: 'agent', detail: said.reason ?? '' });\n    next = toGate('gate1', { stage: st, summary: b.summary, ts_draft: b.details?.ts_draft ?? '', documents: b.details?.documents ?? [],\n      category: cat.value, category_source: cat.source, category_reason: said?.reason ?? '', category_agent: said?.value ?? '' });\n  } else if (st === 'review') {\n    const build = doneOf('build');\n    next = toGate('gate3', { stage: st, summary: b.summary, pr_url: b.pull_request?.url ?? '', branch: b.branch ?? build?.branch ?? '',\n      checks: build?.checks ?? {}, source: run.mode === 'live' || run.mode === 'sim-github' ? 'github' : 'page' });\n  } else if (st === 'retro') {\n    const candidates = b.memory_candidates ?? [];\n    next = candidates.length ? toGate('gate5', { stage: st, summary: b.summary, candidates }) : toFinish('done', { reason: 'No lessons were proposed.' });\n  } else {\n    next = toFinish('done', { reason: b.summary });\n  }\n} else if (inp.kind === 'decision') {\n  const g = inp.gate, a = inp.answer;\n  if (!a) {\n    ev('gate expired', { gate: g, stage: inp.ctx?.stage ?? '', detail: `No answer within ${run.expiry_hours} hours.` });\n    next = g === 'retry'\n      ? toFinish('failed', { stage: inp.ctx.stage, reason: `${inp.ctx.reason} Nobody asked for a retry before the link expired.` })\n      : toFinish('expired', { gate: g, reason: `${GATE_NAMES[g] ?? g} was not answered within ${run.expiry_hours} hours, so the run was closed.` });\n  } else {\n    ev('gate decided', { gate: g, stage: inp.ctx?.stage ?? '', outcome: a.label, actor: a.actor ?? '', detail: a.comment || a.answers || '' });\n    if (g === 'gate1' && a.category && a.category.toLowerCase() !== inp.ctx?.category)\n      ev('category changed', { gate: g, outcome: a.category.toLowerCase(), actor: a.actor ?? '', detail: `${inp.ctx?.category ?? ''} → ${a.category.toLowerCase()}` });\n    if (g === 'questions') next = toStage(inp.ctx.stage, 'answers');\n    else if (g === 'gate1') next = a.decision === 'Approve' ? toStage('build', 'Gate 1 approved') : toStage('analyse', 'Gate 1 rejected');\n    else if (g === 'gate3') {\n      if (a.outcome === 'Merged') next = run.gate4_enabled ? toGate('gate4', { stage: 'review', pr_url: inp.ctx.pr_url, summary: 'Merged; waiting for UAT and release sign-off.' }) : toStage('retro', 'Gate 3 merged');\n      else if (a.outcome === 'Changes requested') next = toStage('build', 'Gate 3 changes requested');\n      else next = toFinish('closed', { gate: 'gate3', reason: a.comment || 'The pull request was closed without merging.' });\n    } else if (g === 'gate4') next = a.outcome === 'Released' ? toStage('retro', 'Gate 4 released') : toStage('build', 'Gate 4 UAT failed');\n    else if (g === 'gate5') {\n      const kept = (a.lessons ?? []).filter((l) => l.decision === 'Keep');\n      next = kept.length\n        ? toStage('remember', 'Gate 5', { entries: kept.map((l) => ({ id: l.id, statement: l.statement, level: l.level,\n            evidence: l.evidence, sensitive: l.sensitive, edited: l.edited, curator: a.actor, source_run: run.run_id })) })\n        : toFinish('done', { reason: 'Every proposed lesson was rejected at Gate 5.' });\n    } else if (g === 'retry') next = a.decision === 'Retry' ? toStage(inp.ctx.stage, 'retry')\n      : toFinish('failed', { stage: inp.ctx.stage, reason: `${inp.ctx.reason} Stopped at the retry gate by ${a.actor}.` });\n    else throw new Error(`Unknown gate ${g}`);\n  }\n} else {\n  throw new Error(`Next step got an unknown input: ${JSON.stringify(inp).slice(0, 200)}`);\n}\n\n// ---- the ca_runs row, recomputed from the whole history (steps so far + this one)\nconst all = [...steps, next];\nconst rounds = (stage) => sendsOf(stage, all).filter((s) => s.cause !== 'retry' && s.cause !== 'answers').length;\nconst gateHist = (g) => decisions.filter((d) => d.gate === g)\n  .map((d) => d.answer ? d.answer.record : `expired ${DateTime.fromISO(d.at).toFormat('yyyy-MM-dd HH:mm')}`).join(' | ');\nconst builds = results.filter((r) => r.stage === 'build' && r.body?.checks);\nconst lastBuild = builds.at(-1)?.body;\nconst latest = (f) => results.map((r) => r.body?.[f]).filter(Boolean).at(-1) ?? '';\nconst reviewDone = doneOf('review');\nconst finishStatus = { done: 'done', closed: 'closed: not merged', expired: `expired: ${GATE_NAMES[next.gate] ?? ''}`,\n  failed: next.gate2_failed ? 'failed: Gate 2' : `failed: ${next.stage}` }[next.finish];\nconst row = {\n  status: next.action === 'stage' ? STATUS[next.stage] : next.action === 'gate' ? `waiting: ${GATE_NAMES[next.gate]}` : finishStatus,\n  stage: all.filter((s) => s.action === 'stage').at(-1)?.stage ?? 'analyse',\n  category: categoryNow().value,\n  rounds_analyse: rounds('analyse'), rounds_build: rounds('build'),\n  gate1: gateHist('gate1'), gate3: gateHist('gate3'), gate4: gateHist('gate4'), gate5: gateHist('gate5'),\n  gate2: lastBuild ? `${lastBuild.status === 'done' && Object.values(lastBuild.checks).every((c) => c.ok) ? 'passed' : 'failed'} ${DateTime.fromISO(builds.at(-1).at).toFormat('yyyy-MM-dd HH:mm')}: ${checksText(lastBuild.checks)}` : '',\n  branch: latest('branch'), pr_url: reviewDone?.pull_request?.url ?? '', commit: doneOf('build')?.commit ?? '',\n  session_id: latest('session_id'),\n  summary: String(next.reason ?? next.gate_ctx?.summary ?? results.at(-1)?.body?.summary ?? '').slice(0, 4000),\n  cost_usd: Math.round(results.reduce((sum, r) => sum + (Number(r.body?.cost_usd) || 0), 0) * 100) / 100,\n  pending_gate: '', gate_token: '', gate_page: '', resume_url: '', pending_since: null, gate_expires_at: null, reminded_at: null,\n  finished_at: next.action === 'finish' ? now : null,\n};\nreturn [{ json: { ...next, row, events } }];\n"
+        "jsCode": "// ---- shared rendering helpers (generated by n8n/build_workflows.py; same block in every CA node that renders HTML)\nconst C = {\"ink\": \"#111827\", \"muted\": \"#6b7280\", \"line\": \"#e5e7eb\", \"bg\": \"#f3f4f6\", \"card\": \"#ffffff\", \"brand\": \"#0f172a\", \"accent\": \"#1d4ed8\", \"accent_soft\": \"#eff6ff\", \"ok\": \"#047857\", \"ok_soft\": \"#ecfdf5\", \"bad\": \"#b91c1c\", \"bad_soft\": \"#fef2f2\", \"warn\": \"#92400e\", \"warn_soft\": \"#fffbeb\", \"font\": \"-apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif\"};\nconst esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')\n  .replace(/\"/g, '&quot;').replace(/'/g, '&#39;');\n// Markdown subset to HTML (headings, lists, `code`, **bold**, paragraphs). The text is escaped first.\nfunction md(text) {\n  const inline = (s) => s.replace(/`([^`]+)`/g, `<code style=\"background:${C.bg};padding:1px 5px;border-radius:4px;font-family:Consolas,monospace;font-size:13px\">$1</code>`)\n    .replace(/\\*\\*([^*]+)\\*\\*/g, '<strong>$1</strong>');\n  let html = '', list = null, para = [];\n  const endPara = () => { if (para.length) { html += `<p style=\"margin:0 0 12px\">${inline(para.join(' '))}</p>`; para = []; } };\n  const endList = () => { if (list) { html += `</${list}>`; list = null; } };\n  for (const raw of esc(text).split('\\n')) {\n    const line = raw.trimEnd();\n    let m;\n    if (!line.trim()) { endPara(); endList(); continue; }\n    if ((m = line.match(/^(#{1,4})\\s+(.*)$/))) {\n      endPara(); endList();\n      const size = [0, 18, 16, 15, 14][m[1].length];\n      html += `<div style=\"font-size:${size}px;font-weight:600;color:${C.ink};margin:18px 0 8px\">${inline(m[2])}</div>`;\n      continue;\n    }\n    if ((m = line.match(/^\\s*(?:[-*]|\\d+[.)])\\s+(.*)$/))) {\n      endPara();\n      const kind = /^\\s*\\d/.test(line) ? 'ol' : 'ul';\n      if (list !== kind) { endList(); html += `<${kind} style=\"margin:0 0 12px;padding-left:22px\">`; list = kind; }\n      html += `<li style=\"margin:0 0 6px\">${inline(m[1])}</li>`;\n      continue;\n    }\n    endList();\n    para.push(line.trim());\n  }\n  endPara(); endList();\n  return html;\n}\nconst badge = (text, fg, bg) => `<span style=\"display:inline-block;white-space:nowrap;padding:2px 10px;border-radius:999px;font-size:12px;font-weight:600;color:${fg};background:${bg}\">${esc(text)}</span>`;\nconst factsTable = (rows) => `<table role=\"presentation\" cellpadding=\"0\" cellspacing=\"0\" style=\"width:100%;border-collapse:collapse;font-size:14px\">${\n  rows.filter(([, v]) => v !== undefined && v !== null && v !== '').map(([k, v]) => `<tr><td style=\"padding:6px 0;color:${C.muted};width:150px;vertical-align:top\">${esc(k)}</td><td style=\"padding:6px 0;color:${C.ink}\">${v}</td></tr>`).join('')}</table>`;\nconst dataTable = (head, rows) => `<table role=\"presentation\" cellpadding=\"0\" cellspacing=\"0\" style=\"width:100%;border-collapse:collapse;font-size:14px;margin:0 0 12px\">`\n  + `<tr>${head.map((h) => `<th style=\"text-align:left;padding:8px 10px;background:${C.bg};color:${C.muted};font-weight:600;border-bottom:1px solid ${C.line}\">${esc(h)}</th>`).join('')}</tr>`\n  + rows.map((r) => `<tr>${r.map((c) => `<td style=\"padding:8px 10px;border-bottom:1px solid ${C.line};vertical-align:top;color:${C.ink}\">${c}</td>`).join('')}</tr>`).join('') + '</table>';\nconst callout = (html, fg, bg) => `<div style=\"padding:12px 14px;border-radius:8px;background:${bg};color:${fg};font-size:14px;margin:0 0 16px\">${html}</div>`;\nconst button = (href, label) => `<a href=\"${esc(href)}\" style=\"display:inline-block;background:${C.accent};color:#ffffff;text-decoration:none;font-weight:600;font-size:15px;padding:12px 22px;border-radius:8px\">${esc(label)}</a>`;\nconst link = (href, label) => `<a href=\"${esc(href)}\" style=\"color:${C.accent}\">${esc(label ?? href)}</a>`;\nconst cap = (t) => String(t ?? '').replace(/^./, (c) => c.toUpperCase());\n// Dates from data tables may arrive as Date objects, ISO text or SQL text: one reader for all of them.\nfunction toDT(v) {\n  if (v === null || v === undefined || v === '') return null;\n  if (v instanceof Date) return DateTime.fromJSDate(v);\n  if (DateTime.isDateTime(v)) return v;\n  const s = String(v);\n  for (const parse of [DateTime.fromISO, DateTime.fromSQL, DateTime.fromRFC2822, DateTime.fromHTTP]) {\n    const d = parse(s, { zone: 'utc' });\n    if (d.isValid) return d;\n  }\n  const d = DateTime.fromJSDate(new Date(s));\n  return d.isValid ? d : null;\n}\nconst catLabel = (c) => c === 'auto' ? 'Not sure yet (the agent suggests one)' : cap(c);\nconst when = (v) => { const d = toDT(v); return d ? d.setZone($now.zone).toFormat('d LLL yyyy, HH:mm') : ''; };\nconst runFacts = (r) => factsTable([\n  ['Run', `<strong>${esc(r.run_id)}</strong>`],\n  ['Project', esc(r.project)],\n  ['Client', esc(r.client)],\n  ['Category', esc(catLabel(r.category))],\n  ['Priority', esc(cap(r.priority))],\n  ['Requested by', esc(r.requested_by)],\n  ['Mode', r.mode === 'live' ? badge('Live', C.ok, C.ok_soft) : badge('Test: sample results, no AI, no cost', C.warn, C.warn_soft)],\n]);\n// A whole email: brand bar, title, intro, facts, body, optional button, footer.\nfunction emailHtml({ preheader, kicker, title, intro, facts, body, cta, ctaNote, footer }) {\n  return `<!DOCTYPE html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"></head>\n<body style=\"margin:0;padding:0;background:${C.bg};font-family:${C.font};color:${C.ink}\">\n<div style=\"display:none;max-height:0;overflow:hidden\">${esc(preheader)}</div>\n<table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" style=\"background:${C.bg};padding:24px 12px\"><tr><td align=\"center\">\n<table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" style=\"max-width:640px;background:${C.card};border:1px solid ${C.line};border-radius:12px;overflow:hidden\">\n<tr><td style=\"background:${C.brand};padding:16px 28px;color:#ffffff;font-size:15px;font-weight:600;letter-spacing:.2px\">Code automation</td></tr>\n<tr><td style=\"padding:28px 28px 8px\">\n<div style=\"font-size:12px;font-weight:600;letter-spacing:.6px;text-transform:uppercase;color:${C.accent};margin:0 0 6px\">${esc(kicker)}</div>\n<div style=\"font-size:22px;font-weight:600;line-height:1.3;margin:0 0 10px\">${esc(title)}</div>\n<div style=\"font-size:15px;line-height:1.55;color:#374151;margin:0 0 18px\">${intro}</div>\n</td></tr>\n${facts ? `<tr><td style=\"padding:0 28px\"><div style=\"border-top:1px solid ${C.line};border-bottom:1px solid ${C.line};padding:10px 0\">${facts}</div></td></tr>` : ''}\n<tr><td style=\"padding:20px 28px 8px;font-size:14px;line-height:1.6;color:${C.ink}\">${body}</td></tr>\n${cta ? `<tr><td style=\"padding:8px 28px 4px\">${cta}</td></tr><tr><td style=\"padding:8px 28px 0;font-size:13px;color:${C.muted}\">${ctaNote ?? ''}</td></tr>` : ''}\n<tr><td style=\"padding:24px 28px 26px;font-size:12px;line-height:1.5;color:${C.muted}\">${footer}</td></tr>\n</table></td></tr></table></body></html>`;\n}\nconst runFooter = (r, executionUrl) => `Run ${esc(r.run_id)} · sent by the code-automation framework`\n  + (executionUrl ? ` · <a href=\"${esc(executionUrl)}\" style=\"color:${C.muted}\">open in n8n</a>` : '');\nconst GATE_NAMES = { questions: 'Questions', gate1: 'Gate 1', gate2: 'Gate 2', gate3: 'Gate 3', gate4: 'Gate 4', gate5: 'Gate 5', retry: 'Retry' };\n\n// ---- run history (generated by n8n/build_workflows.py)\nfunction runsOf(name) {\n  const out = [];\n  if (!$(name).isExecuted) return out;\n  for (let r = 0; r < 500; r++) {\n    let items;\n    try { items = $(name).all(0, r); } catch (e) { break; }   // throws past the last run\n    if (items && items.length) out.push(items[0].json);\n  }\n  return out;\n}\nconst history = () => ({\n  steps: runsOf('Continue'),                                     // every transition the machine took\n  results: runsOf('Stage result').filter((r) => !r.stale),       // every stage result (or its absence)\n  decisions: runsOf('Decision received'),                         // every gate answer (or expiry)\n});\n\n// THE STATE MACHINE. Every step of a run passes through here: the start, every stage result and every gate\n// answer. It decides the next action (send a stage, open a gate, or finish the run), lists the events to\n// append to ca_run_events, and recomputes the run's ca_runs row from its whole history, so the row can\n// never drift from what happened.\nconst run = $('New run').first().json;\nconst inp = $input.first().json;\nconst { steps, results, decisions } = history();\nconst now = $now.toISO();\nconst stamp = $now.toFormat('yyyy-MM-dd HH:mm');\nconst STATUS = { analyse: 'analysing', build: 'building', review: 'reviewing', retro: 'retro', remember: 'remembering' };\nconst WAIT = {\"analyse\": 40, \"build\": 130, \"review\": 55, \"retro\": 30, \"remember\": 20};\nconst MAX_RETRIES = 2;            // per stage, through the retry gate\nconst events = [];\nconst ev = (kind, f = {}) => events.push({ run_id: run.run_id, at: now, kind, stage: '', gate: '', outcome: '', actor: '',\n  detail: '', request_id: '', session_id: '', cost_usd: 0, execution_id: run.execution_id, ...f,\n  detail: String(f.detail ?? '').slice(0, 4000) });\nconst sendsOf = (stage, all = steps) => all.filter((s) => s.action === 'stage' && s.stage === stage);\nconst doneOf = (stage) => results.filter((r) => r.stage === stage && r.body?.status === 'done').at(-1)?.body;\n// The category picks the playbook. The requester chooses it or leaves it to the agent ('auto'); analyse reports\n// what it thinks (details.category); the Gate 1 approver confirms or changes it. The latest of these counts.\nfunction categoryNow() {\n  const fromGate1 = decisions.filter((d) => d.gate === 'gate1' && d.answer?.category).at(-1)?.answer.category;\n  if (fromGate1) return { value: fromGate1.toLowerCase(), source: 'gate1' };\n  const suggested = doneOf('analyse')?.details?.category;\n  if (run.category === 'auto' && ['enhancement', 'report'].includes(suggested?.value)) return { value: suggested.value, source: 'agent', reason: suggested.reason ?? '' };\n  return { value: run.category, source: 'requester', agent: suggested };\n}\n\nfunction simulateFor(stage, attempt) {\n  if (run.mode === 'live') return undefined;\n  const sc = run.mode;\n  if (sc === 'sim-questions' && stage === 'analyse' && attempt === 1) return 'needs_input';\n  if (sc === 'sim-build-questions' && stage === 'build' && attempt === 1) return 'needs_input';\n  if (sc === 'sim-gate2-fail' && stage === 'build') return 'failed';\n  if (sc === 'sim-review-retry' && stage === 'review' && attempt === 1) return 'failed';\n  if (sc === 'sim-slow' && stage === 'analyse' && attempt === 1) return 'slow';\n  return 'done';\n}\n\n// What a stage needs to know: the answers to its own questions, the feedback of every rejection sent back\n// to it (oldest first), and for build the analyse session to continue.\nconst FEEDBACK_TO = { gate1: { Reject: 'analyse' }, gate3: { 'Changes requested': 'build' }, gate4: { 'UAT failed': 'build' } };\nfunction stageInput(stage, extra = {}) {\n  const input = {};\n  const answers = decisions.filter((d) => d.gate === 'questions' && d.ctx?.stage === stage && d.answer).map((d) => d.answer.answers);\n  if (answers.length) input.answers = answers.join('\\n\\n');\n  const feedback = decisions.filter((d) => d.answer && FEEDBACK_TO[d.gate]?.[d.answer.decision ?? d.answer.outcome] === stage)\n    .map((d) => ({ gate: d.gate, outcome: d.answer.decision ?? d.answer.outcome, decided_by: d.answer.actor ?? '',\n      comment: [d.answer.comment, d.answer.defects != null ? `UAT defects: ${d.answer.defects}` : ''].filter(Boolean).join(' · ') }));\n  if (feedback.length) input.feedback = feedback;\n  if (stage === 'build' && doneOf('analyse')?.session_id) input.resume_session = doneOf('analyse').session_id;\n  return { ...input, ...extra };\n}\n\nfunction toStage(stage, cause, extra) {\n  const earlier = sendsOf(stage);\n  const attempt = earlier.length + 1;\n  const counts = (c) => c !== 'retry' && c !== 'answers';   // a round = a new attempt at the work, not a retry or answered questions\n  const round = earlier.filter((s) => counts(s.cause)).length + (counts(cause) ? 1 : 0);\n  if (counts(cause) && round > run.max_rounds) {\n    return toFinish('failed', { stage, over_limit: true, reason: stage === 'analyse'\n      ? `The technical spec was not approved after ${run.max_rounds} rounds (max_rounds in ca_settings). Read the comments in the decisions below, clarify the specification, then start a new run.`\n      : `The ${stage} stage needed more than ${run.max_rounds} rounds (max_rounds in ca_settings). Read the comments in the decisions below, then start a new run.` });\n  }\n  const request = { contract_version: '1', request_id: `${run.run_id}-${stage}-${attempt}`, run_id: run.run_id,\n    client: run.client, project: run.project, category: categoryNow().value, priority: run.priority,\n    base_branch: run.base_branch, requested_by: run.requested_by, stage,\n    client_profile: { code_repo: run.code_repo, memory_repo: run.memory_repo, system: run.system, version: run.version, edition: run.edition },\n    input: cause === 'retry' ? (sendsOf(stage).at(-1)?.request?.input ?? {}) : stageInput(stage, extra) };\n  const simulate = simulateFor(stage, attempt);\n  if (simulate) request.simulate = simulate;\n  ev('stage sent', { stage, request_id: request.request_id, detail: `attempt ${attempt}, round ${round}, after ${cause}` });\n  return { action: 'stage', stage, cause, attempt, round, request, with_documents: stage === 'analyse',\n    wait_minutes: simulate === 'slow' ? 1 : WAIT[stage] };\n}\nfunction toGate(gate, ctx) {\n  ev('gate opened', { gate, stage: ctx.stage ?? '', detail: ctx.summary ?? '' });\n  return { action: 'gate', gate, gate_ctx: ctx, expiry_hours: run.expiry_hours };\n}\nfunction toFinish(finish, info = {}) {\n  ev('run finished', { outcome: finish, stage: info.stage ?? '', gate: info.gate ?? '', detail: info.reason ?? '' });\n  return { action: 'finish', finish, ...info };\n}\nconst checksText = (checks) => Object.entries(checks ?? {}).map(([n, c]) => `${n} ${c.ok ? 'ok' : 'FAILED'} (${c.summary})`).join('; ');\n\nlet next;\nif (inp.kind === 'start') {\n  ev('run started', { actor: run.requested_by, detail: `${run.mode === 'live' ? 'Live' : 'Test mode ' + run.mode}. Documents: ${run.doc_summary}` });\n  next = toStage('analyse', 'intake');\n} else if (inp.kind === 'stage_result') {\n  const b = inp.body, st = inp.stage;\n  ev('stage result', { stage: st, request_id: inp.request_id, outcome: b?.status ?? (inp.send_error ? 'refused' : 'no result'),\n    cost_usd: Number(b?.cost_usd) || 0, session_id: b?.session_id ?? '',\n    detail: b ? (b.error?.message ?? b.summary) : (inp.send_error ?? `No result within the wait limit (${sendsOf(st).at(-1)?.wait_minutes} minutes).`) });\n  const retries = sendsOf(st).filter((s) => s.cause === 'retry').length;\n  const retryOrFail = (reason, retryable) => retryable && retries < MAX_RETRIES\n    ? toGate('retry', { stage: st, reason, summary: reason })\n    : toFinish('failed', { stage: st, reason: reason + (retryable ? ` It already failed after ${retries} retr${retries === 1 ? 'y' : 'ies'}.` : '') });\n  if (!b) {\n    next = retryOrFail(inp.send_error ?? `The ${st} stage gave no result within ${sendsOf(st).at(-1)?.wait_minutes} minutes.`, inp.send_error ? inp.retryable : true);\n  } else if (b.status === 'needs_input') {\n    next = toGate('questions', { stage: st, questions: b.questions ?? [], summary: b.summary });\n  } else if (st === 'build' && (b.status === 'failed' && b.checks || b.status === 'done')) {\n    const checks = b.checks ?? {};\n    const failing = Object.entries(checks).filter(([, c]) => !c.ok).map(([n, c]) => [n, c.summary]);\n    const passed = b.status === 'done' && Object.keys(checks).length > 0 && failing.length === 0;\n    ev('gate decided', { gate: 'gate2', stage: 'build', outcome: passed ? 'passed' : 'failed', actor: 'n8n (automatic)',\n      detail: Object.keys(checks).length ? checksText(checks) : 'The build reported no checks.' });\n    next = passed ? toStage('review', 'Gate 2 passed')\n      : toFinish('failed', { stage: 'build', gate2_failed: true, failing,\n          reason: Object.keys(checks).length ? (b.error?.message ?? b.summary) : 'The build reported no Gate 2 checks, so Gate 2 cannot pass.' });\n  } else if (b.status === 'failed') {\n    next = retryOrFail(b.error?.message ?? b.summary, b.error?.retryable === true);\n  } else if (st === 'analyse') {\n    const cat = categoryNow(), said = b.details?.category;\n    if (said?.value) ev('category suggested', { stage: st, outcome: said.value, actor: 'agent', detail: said.reason ?? '' });\n    next = toGate('gate1', { stage: st, summary: b.summary, ts_draft: b.details?.ts_draft ?? '', documents: b.details?.documents ?? [],\n      category: cat.value, category_source: cat.source, category_reason: said?.reason ?? '', category_agent: said?.value ?? '' });\n  } else if (st === 'review') {\n    const build = doneOf('build');\n    next = toGate('gate3', { stage: st, summary: b.summary, pr_url: b.pull_request?.url ?? '', branch: b.branch ?? build?.branch ?? '',\n      checks: build?.checks ?? {}, source: run.mode === 'live' || run.mode === 'sim-github' ? 'github' : 'page' });\n  } else if (st === 'retro') {\n    const candidates = b.memory_candidates ?? [];\n    next = candidates.length ? toGate('gate5', { stage: st, summary: b.summary, candidates }) : toFinish('done', { reason: 'No lessons were proposed.' });\n  } else {\n    next = toFinish('done', { reason: b.summary });\n  }\n} else if (inp.kind === 'decision') {\n  const g = inp.gate, a = inp.answer;\n  if (!a) {\n    ev('gate expired', { gate: g, stage: inp.ctx?.stage ?? '', detail: `No answer within ${run.expiry_hours} hours.` });\n    next = g === 'retry'\n      ? toFinish('failed', { stage: inp.ctx.stage, reason: `${inp.ctx.reason} Nobody asked for a retry before the link expired.` })\n      : toFinish('expired', { gate: g, reason: `${GATE_NAMES[g] ?? g} was not answered within ${run.expiry_hours} hours, so the run was closed.` });\n  } else {\n    ev('gate decided', { gate: g, stage: inp.ctx?.stage ?? '', outcome: a.label, actor: a.actor ?? '', detail: a.comment || a.answers || '' });\n    if (g === 'gate1' && a.category && a.category.toLowerCase() !== inp.ctx?.category)\n      ev('category changed', { gate: g, outcome: a.category.toLowerCase(), actor: a.actor ?? '', detail: `${inp.ctx?.category ?? ''} → ${a.category.toLowerCase()}` });\n    if (g === 'questions') next = toStage(inp.ctx.stage, 'answers');\n    else if (g === 'gate1') next = a.decision === 'Approve' ? toStage('build', 'Gate 1 approved') : toStage('analyse', 'Gate 1 rejected');\n    else if (g === 'gate3') {\n      if (a.outcome === 'Merged') next = run.gate4_enabled ? toGate('gate4', { stage: 'review', pr_url: inp.ctx.pr_url, summary: 'Merged; waiting for UAT and release sign-off.' }) : toStage('retro', 'Gate 3 merged');\n      else if (a.outcome === 'Changes requested') next = toStage('build', 'Gate 3 changes requested');\n      else next = toFinish('closed', { gate: 'gate3', reason: a.comment || 'The pull request was closed without merging.' });\n    } else if (g === 'gate4') next = a.outcome === 'Released' ? toStage('retro', 'Gate 4 released') : toStage('build', 'Gate 4 UAT failed');\n    else if (g === 'gate5') {\n      const kept = (a.lessons ?? []).filter((l) => l.decision === 'Keep');\n      next = kept.length\n        ? toStage('remember', 'Gate 5', { entries: kept.map((l) => ({ id: l.id, statement: l.statement, level: l.level,\n            evidence: l.evidence, sensitive: l.sensitive, edited: l.edited, curator: a.actor, source_run: run.run_id })) })\n        : toFinish('done', { reason: 'Every proposed lesson was rejected at Gate 5.' });\n    } else if (g === 'retry') next = a.decision === 'Retry' ? toStage(inp.ctx.stage, 'retry')\n      : toFinish('failed', { stage: inp.ctx.stage, reason: `${inp.ctx.reason} Stopped at the retry gate by ${a.actor}.` });\n    else throw new Error(`Unknown gate ${g}`);\n  }\n} else {\n  throw new Error(`Next step got an unknown input: ${JSON.stringify(inp).slice(0, 200)}`);\n}\n\n// ---- the ca_runs row, recomputed from the whole history (steps so far + this one)\nconst all = [...steps, next];\nconst rounds = (stage) => sendsOf(stage, all).filter((s) => s.cause !== 'retry' && s.cause !== 'answers').length;\nconst gateHist = (g) => decisions.filter((d) => d.gate === g)\n  .map((d) => d.answer ? d.answer.record : `expired ${DateTime.fromISO(d.at).toFormat('yyyy-MM-dd HH:mm')}`).join(' | ');\nconst builds = results.filter((r) => r.stage === 'build' && r.body?.checks);\nconst lastBuild = builds.at(-1)?.body;\nconst latest = (f) => results.map((r) => r.body?.[f]).filter(Boolean).at(-1) ?? '';\nconst reviewDone = doneOf('review');\nconst finishStatus = { done: 'done', closed: 'closed: not merged', expired: `expired: ${GATE_NAMES[next.gate] ?? ''}`,\n  failed: next.gate2_failed ? 'failed: Gate 2' : `failed: ${next.stage}` }[next.finish];\nconst row = {\n  status: next.action === 'stage' ? STATUS[next.stage] : next.action === 'gate' ? `waiting: ${GATE_NAMES[next.gate]}` : finishStatus,\n  stage: all.filter((s) => s.action === 'stage').at(-1)?.stage ?? 'analyse',\n  category: categoryNow().value,\n  rounds_analyse: rounds('analyse'), rounds_build: rounds('build'),\n  gate1: gateHist('gate1'), gate3: gateHist('gate3'), gate4: gateHist('gate4'), gate5: gateHist('gate5'),\n  gate2: lastBuild ? `${lastBuild.status === 'done' && Object.values(lastBuild.checks).every((c) => c.ok) ? 'passed' : 'failed'} ${DateTime.fromISO(builds.at(-1).at).toFormat('yyyy-MM-dd HH:mm')}: ${checksText(lastBuild.checks)}` : '',\n  branch: latest('branch'), pr_url: reviewDone?.pull_request?.url ?? '', commit: doneOf('build')?.commit ?? '',\n  session_id: latest('session_id'),\n  summary: String(next.reason ?? next.gate_ctx?.summary ?? results.at(-1)?.body?.summary ?? '').slice(0, 4000),\n  cost_usd: Math.round(results.reduce((sum, r) => sum + (Number(r.body?.cost_usd) || 0), 0) * 100) / 100,\n  pending_gate: '', gate_token: '', gate_page: '', resume_url: '', pending_since: null, gate_expires_at: null, reminded_at: null,\n  finished_at: next.action === 'finish' ? now : null,\n};\nreturn [{ json: { ...next, row, events } }];\n"
       },
       "id": "ea1ba6a0-61ba-59b9-afb1-64b422a4ddbb",
       "name": "Next step",
@@ -2215,7 +2376,7 @@
       "typeVersion": 1,
       "position": [
         -1760,
-        1470
+        1460
       ]
     },
     {
@@ -2235,7 +2396,7 @@
       "typeVersion": 2.1,
       "position": [
         -1700,
-        2000
+        1760
       ],
       "webhookId": "58f4e2ac-62c4-5551-9486-8a27c7ce69a8",
       "notes": "GET: shows the decision page for the link in a gate email. POST: the answer. Each link carries a one-time token that the code run stored in ca_runs; it also expires with the gate."
@@ -2268,7 +2429,7 @@
       "typeVersion": 1.1,
       "position": [
         -1460,
-        1900
+        1660
       ],
       "alwaysOutputData": true
     },
@@ -2300,7 +2461,7 @@
       "typeVersion": 1.1,
       "position": [
         -1460,
-        2180
+        1940
       ],
       "alwaysOutputData": true
     },
@@ -2314,7 +2475,7 @@
       "typeVersion": 2,
       "position": [
         -1220,
-        1900
+        1660
       ],
       "onError": "continueErrorOutput"
     },
@@ -2328,7 +2489,7 @@
       "typeVersion": 2,
       "position": [
         -1220,
-        2180
+        1940
       ],
       "onError": "continueErrorOutput"
     },
@@ -2364,7 +2525,7 @@
       "typeVersion": 2.2,
       "position": [
         -980,
-        2180
+        1940
       ]
     },
     {
@@ -2386,7 +2547,7 @@
       "typeVersion": 4.2,
       "position": [
         -740,
-        2100
+        1860
       ],
       "credentials": {
         "httpHeaderAuth": {
@@ -2431,7 +2592,7 @@
       "typeVersion": 1.5,
       "position": [
         -980,
-        1900
+        1660
       ]
     },
     {
@@ -2468,7 +2629,7 @@
       "typeVersion": 1.5,
       "position": [
         -500,
-        2020
+        1780
       ]
     },
     {
@@ -2505,7 +2666,7 @@
       "typeVersion": 1.5,
       "position": [
         -740,
-        2280
+        2040
       ]
     },
     {
@@ -2518,7 +2679,7 @@
       "typeVersion": 2,
       "position": [
         -980,
-        2500
+        2260
       ]
     },
     {
@@ -2555,7 +2716,7 @@
       "typeVersion": 1.5,
       "position": [
         -740,
-        2500
+        2260
       ]
     },
     {
@@ -2569,7 +2730,7 @@
       "typeVersion": 1,
       "position": [
         -500,
-        2500
+        2260
       ],
       "notes": "After the friendly page is sent: fail the execution so CA – error alert emails the team."
     },
@@ -2585,7 +2746,7 @@
       "typeVersion": 1.1,
       "position": [
         -500,
-        2200
+        1960
       ],
       "webhookId": "dfdf35c5-1e9e-5612-a48d-5bd1bdfbe864"
     },
@@ -2617,7 +2778,7 @@
       "typeVersion": 1.1,
       "position": [
         -260,
-        2200
+        1960
       ],
       "alwaysOutputData": true
     },
@@ -2631,7 +2792,7 @@
       "typeVersion": 2,
       "position": [
         -20,
-        2200
+        1960
       ]
     },
     {
@@ -2668,7 +2829,7 @@
       "typeVersion": 1.5,
       "position": [
         220,
-        2200
+        1960
       ]
     },
     {
@@ -2703,7 +2864,7 @@
       "typeVersion": 2.2,
       "position": [
         460,
-        2200
+        1960
       ]
     },
     {
@@ -2815,7 +2976,7 @@
       "typeVersion": 1.1,
       "position": [
         700,
-        2120
+        1880
       ]
     },
     {
@@ -2929,12 +3090,12 @@
       "typeVersion": 1.1,
       "position": [
         940,
-        2120
+        1880
       ]
     },
     {
       "parameters": {
-        "content": "## 3 · GitHub events (Workflow B)\nEntry point: GitHub reports a pull request event (server) or the tests replay one (laptop). Decides Gate 3.",
+        "content": "## 3 · GitHub events (Workflow B)\nEntry point: the GitHub App reports a pull request event of any client repo (signed). Decides Gate 3.",
         "width": 900,
         "height": 150
       },
@@ -2944,71 +3105,198 @@
       "typeVersion": 1,
       "position": [
         -1760,
-        2720
+        2620
       ]
     },
     {
       "parameters": {
-        "authentication": "accessToken",
-        "owner": {
-          "__rl": true,
-          "mode": "name",
-          "value": "sxt-torchminds"
-        },
-        "repository": {
-          "__rl": true,
-          "mode": "name",
-          "value": "pilot-odoo20-addons"
-        },
-        "events": [
-          "pull_request",
-          "pull_request_review"
-        ],
-        "options": {}
+        "content": "## CA – GitHub events (Workflow B)\nThe GitHub App's webhook: GitHub reports pull request events of every client repo the app is installed on to this one address.\n\n1. The runner checks GitHub's signature (X-Hub-Signature-256, the app's webhook secret). Unsigned or wrongly signed deliveries are refused with 401 before anything is read.\n2. The repo must be a client's code repo in ca_clients and the branch a run branch (run/R-…).\n3. Merged, changes requested or closed decides Gate 3 of a run waiting there; anything else is ignored (and logged when it names a run).\n\nLaptop: GitHub reaches this address only through a tunnel; the automated tests send signed deliveries.",
+        "width": 640,
+        "height": 300
       },
-      "id": "22c694c0-5cf2-5a17-bb3c-4569ba3dc5e8",
-      "name": "GitHub · GitHub",
-      "type": "n8n-nodes-base.githubTrigger",
+      "id": "00382204-169d-5c40-ac27-d1b485db9c7c",
+      "name": "GitHub · Note: GitHub events",
+      "type": "n8n-nodes-base.stickyNote",
       "typeVersion": 1,
       "position": [
         -1700,
-        3050
-      ],
-      "credentials": {
-        "githubApi": {
-          "id": "caGithubApi00001",
-          "name": "GitHub webhooks"
-        }
-      },
-      "webhookId": "875b87a1-f165-5c90-ab13-1b67e0a98ec4",
-      "disabled": true,
-      "notes": "Server only. Registers a signed webhook on the client repo (n8n generates the secret and checks X-Hub-Signature-256 on every delivery). One trigger per client repo."
+        2820
+      ]
     },
     {
       "parameters": {
         "httpMethod": "POST",
-        "path": "ca-all/test/github",
-        "responseMode": "lastNode",
-        "options": {},
-        "authentication": "headerAuth"
+        "path": "ca-all/github",
+        "responseMode": "responseNode",
+        "options": {
+          "rawBody": true
+        }
       },
-      "id": "a79e0c2f-3fd4-59d7-85fe-983688bb6924",
-      "name": "GitHub · Replay an event (tests)",
+      "id": "22c694c0-5cf2-5a17-bb3c-4569ba3dc5e8",
+      "name": "GitHub · GitHub",
       "type": "n8n-nodes-base.webhook",
       "typeVersion": 2.1,
       "position": [
         -1700,
-        3290
+        3270
       ],
-      "webhookId": "a1d8c74e-96df-5c00-a3f8-0aa412e31c4a",
-      "disabled": false,
-      "notes": "Laptop only (disabled on the server): the automated tests send GitHub's exact payloads here, with the X-GitHub-Event header, to test Gate 3 without a public address.",
+      "webhookId": "875b87a1-f165-5c90-ab13-1b67e0a98ec4",
+      "notes": "The GitHub App's webhook URL: <n8n address>/webhook/ca-all/github. No n8n credential: GitHub proves each delivery with its signature, which the next nodes check."
+    },
+    {
+      "parameters": {
+        "jsCode": "// The exact bytes GitHub signed (the raw body), its signature and the event name.\nconst item = $input.first();\nconst h = Object.fromEntries(Object.entries(item.json.headers ?? {}).map(([k, v]) => [k.toLowerCase(), v]));\nconst key = Object.keys(item.binary ?? {})[0];\nconst raw = key ? await this.helpers.getBinaryDataBuffer(0, key) : Buffer.alloc(0);\nlet payload = {};\ntry { payload = JSON.parse(raw.toString('utf8') || '{}'); } catch (e) { payload = {}; }\nreturn [{ json: { signature: String(h['x-hub-signature-256'] ?? ''), body_base64: raw.toString('base64'),\n  event: String(h['x-github-event'] ?? ''), delivery: String(h['x-github-delivery'] ?? ''), payload } }];\n"
+      },
+      "id": "1ba5466c-f7e2-5877-8b02-75e640405220",
+      "name": "GitHub · Read the delivery",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -1460,
+        3270
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://runner:8000/github/verify",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ signature: $json.signature, body_base64: $json.body_base64 }) }}",
+        "options": {
+          "timeout": 20000
+        }
+      },
+      "id": "0c7ec5d9-0018-5e98-9e05-d8b80679cde6",
+      "name": "GitHub · Check the signature",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -1220,
+        3270
+      ],
       "credentials": {
         "httpHeaderAuth": {
-          "id": "caApiToken000001",
-          "name": "CA API"
+          "id": "abZknKDWb14Aa1J5",
+          "name": "Code runner"
         }
-      }
+      },
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 2000,
+      "onError": "continueErrorOutput",
+      "notes": "The runner holds the app's webhook secret and compares GitHub's HMAC-SHA256 signature in constant time. The secret never enters n8n."
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "ce90041a-a547-53ff-b308-c10ab2ee1e69",
+              "leftValue": "={{ $json.valid === true }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      },
+      "id": "e0ecac1c-7249-5249-9c50-e699341a289b",
+      "name": "GitHub · Signed by GitHub?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        -980,
+        3210
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "text",
+        "responseBody": "={{ JSON.stringify({ error: 'The delivery is not signed with the GitHub App webhook secret.', reason: $json.reason }) }}",
+        "options": {
+          "responseCode": "={{ 401 }}",
+          "responseHeaders": {
+            "entries": [
+              {
+                "name": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "name": "Cache-Control",
+                "value": "no-store"
+              },
+              {
+                "name": "X-Robots-Tag",
+                "value": "noindex"
+              },
+              {
+                "name": "Referrer-Policy",
+                "value": "no-referrer"
+              }
+            ]
+          }
+        }
+      },
+      "id": "53f3481b-d863-5e0b-8474-b93bc7bd762d",
+      "name": "GitHub · Refuse the delivery",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        -740,
+        3410
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "text",
+        "responseBody": "={{ JSON.stringify({ error: 'The signature could not be checked now: the runner is unreachable or has no GitHub App webhook secret. Redeliver it from the GitHub App settings (Advanced, Recent deliveries) once that is fixed.' }) }}",
+        "options": {
+          "responseCode": "={{ 503 }}",
+          "responseHeaders": {
+            "entries": [
+              {
+                "name": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "name": "Cache-Control",
+                "value": "no-store"
+              },
+              {
+                "name": "X-Robots-Tag",
+                "value": "noindex"
+              },
+              {
+                "name": "Referrer-Policy",
+                "value": "no-referrer"
+              }
+            ]
+          }
+        }
+      },
+      "id": "a5bf2db3-d2ba-56fb-91d1-819a281ec371",
+      "name": "GitHub · Cannot check now",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        -980,
+        3530
+      ]
     },
     {
       "parameters": {
@@ -3017,32 +3305,31 @@
         "dataTableId": {
           "__rl": true,
           "mode": "name",
-          "value": "ca_settings"
+          "value": "ca_clients"
         },
-        "returnAll": false,
-        "limit": 1
+        "returnAll": true
       },
-      "id": "da4b4f0b-4861-570b-abba-5e0a44bcf533",
-      "name": "GitHub · Read settings",
+      "id": "2b963a00-27d5-5ec7-92c3-8fdfb860eab5",
+      "name": "GitHub · Read clients",
       "type": "n8n-nodes-base.dataTable",
       "typeVersion": 1.1,
       "position": [
-        -1460,
-        3170
+        -740,
+        3190
       ],
       "alwaysOutputData": true
     },
     {
       "parameters": {
-        "jsCode": "// Turns a GitHub event into a Gate 3 outcome for one run, or says why it is ignored.\nconst t = $('GitHub · GitHub').isExecuted ? $('GitHub · GitHub').first().json : $('GitHub · Replay an event (tests)').first().json;\nconst s = $input.first().json;\nconst h = Object.fromEntries(Object.entries(t.headers ?? {}).map(([k, v]) => [k.toLowerCase(), v]));\nconst event = h['x-github-event'], p = t.body ?? {};\nconst repos = Object.fromEntries(String(s.github_repos ?? '').split(/[;,\\s]+/).filter(Boolean).map((x) => x.split('=')));\nconst fullName = p.repository?.full_name ?? '';\nconst client = Object.keys(repos).find((k) => repos[k].toLowerCase() === fullName.toLowerCase());\nconst pr = p.pull_request ?? {};\nconst branch = pr.head?.ref ?? '';\nconst m = branch.match(/^run\\/(R-[0-9]{8}-[0-9]+)$/);\nconst out = { event, action: p.action, repo: fullName, client: client ?? '', branch, run_id: m?.[1] ?? '', pr_url: pr.html_url ?? '',\n  relevant: false, reason: '', outcome: '', comment: '', actor: '' };\nif (!client) out.reason = `repository ${fullName || '(none)'} is not a client repo in ca_settings.github_repos`;\nelse if (!out.run_id) out.reason = `branch ${branch || '(none)'} is not a run branch`;\nelse if (event === 'pull_request' && p.action === 'closed') {\n  out.relevant = true;\n  out.outcome = pr.merged ? 'Merged' : 'Closed without merging';\n  out.actor = (pr.merged ? pr.merged_by?.login : p.sender?.login) ?? '';\n} else if (event === 'pull_request_review' && p.action === 'submitted' && String(p.review?.state).toLowerCase() === 'changes_requested') {\n  out.relevant = true;\n  out.outcome = 'Changes requested';\n  out.actor = p.review?.user?.login ?? '';\n  out.comment = String(p.review?.body ?? '').slice(0, 4000) || 'Changes requested in GitHub (no comment).';\n} else out.reason = `${event} ${p.action ?? ''} does not decide Gate 3`;\nreturn [{ json: out }];\n"
+        "jsCode": "// Turns a GitHub event into a Gate 3 outcome for one run, or says why it is ignored.\nconst d = $('GitHub · Read the delivery').first().json;\nconst event = d.event, p = d.payload ?? {};\nconst repoOf = (url) => String(url ?? '').replace(/^https:\\/\\/github\\.com\\//, '').replace(/\\.git$/, '').toLowerCase();\nconst clients = $input.all().map((i) => i.json).filter((r) => r?.client);\nconst fullName = p.repository?.full_name ?? '';\nconst client = clients.find((r) => repoOf(r.code_repo) === fullName.toLowerCase())?.client;\nconst pr = p.pull_request ?? {};\nconst branch = pr.head?.ref ?? '';\nconst m = branch.match(/^run\\/(R-[0-9]{8}-[0-9]+)$/);\nconst out = { event, action: p.action ?? '', delivery: d.delivery, repo: fullName, client: client ?? '', branch, run_id: m?.[1] ?? '',\n  pr_url: pr.html_url ?? '', relevant: false, reason: '', outcome: '', comment: '', actor: '' };\nif (event === 'ping') out.reason = 'ping: GitHub checked the webhook address';\nelse if (!client) out.reason = `repository ${fullName || '(none)'} is not the code repo of a client in ca_clients`;\nelse if (!out.run_id) out.reason = `branch ${branch || '(none)'} is not a run branch`;\nelse if (event === 'pull_request' && p.action === 'closed') {\n  out.relevant = true;\n  out.outcome = pr.merged ? 'Merged' : 'Closed without merging';\n  out.actor = (pr.merged ? pr.merged_by?.login : p.sender?.login) ?? '';\n} else if (event === 'pull_request_review' && p.action === 'submitted' && String(p.review?.state).toLowerCase() === 'changes_requested') {\n  out.relevant = true;\n  out.outcome = 'Changes requested';\n  out.actor = p.review?.user?.login ?? '';\n  out.comment = String(p.review?.body ?? '').slice(0, 4000) || 'Changes requested in GitHub (no comment).';\n} else out.reason = `${event} ${p.action ?? ''} does not decide Gate 3`;\nreturn [{ json: out }];\n"
       },
       "id": "9e82ad80-ec8b-59f6-9dbc-e49bd5676621",
       "name": "GitHub · Read the event",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        -1220,
-        3170
+        -500,
+        3190
       ]
     },
     {
@@ -3076,8 +3363,8 @@
       "type": "n8n-nodes-base.if",
       "typeVersion": 2.2,
       "position": [
-        -980,
-        3170
+        -260,
+        3190
       ]
     },
     {
@@ -3107,8 +3394,8 @@
       "type": "n8n-nodes-base.dataTable",
       "typeVersion": 1.1,
       "position": [
-        -740,
-        3090
+        -20,
+        3110
       ],
       "alwaysOutputData": true
     },
@@ -3121,8 +3408,8 @@
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        -500,
-        3090
+        220,
+        3110
       ]
     },
     {
@@ -3156,8 +3443,8 @@
       "type": "n8n-nodes-base.if",
       "typeVersion": 2.2,
       "position": [
-        -260,
-        3090
+        460,
+        3110
       ]
     },
     {
@@ -3178,8 +3465,8 @@
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [
-        -20,
-        3010
+        700,
+        3030
       ],
       "credentials": {
         "httpHeaderAuth": {
@@ -3198,8 +3485,8 @@
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        220,
-        2950
+        940,
+        2970
       ]
     },
     {
@@ -3211,8 +3498,8 @@
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        220,
-        3090
+        940,
+        3110
       ]
     },
     {
@@ -3224,8 +3511,43 @@
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        -20,
-        3210
+        700,
+        3230
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "40e1fa17-f637-5705-8861-3f9932a2e69d",
+              "leftValue": "={{ !!$json.run_id }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      },
+      "id": "325daa04-85b8-507b-98c6-cd9e88a1ba65",
+      "name": "GitHub · Names a run?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        940,
+        3230
       ]
     },
     {
@@ -3338,8 +3660,8 @@
       "type": "n8n-nodes-base.dataTable",
       "typeVersion": 1.1,
       "position": [
-        220,
-        3270
+        1180,
+        3310
       ]
     },
     {
@@ -3351,9 +3673,218 @@
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        460,
-        3270
+        1420,
+        3310
       ]
+    },
+    {
+      "parameters": {
+        "respondWith": "text",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {
+          "responseCode": "={{ 200 }}",
+          "responseHeaders": {
+            "entries": [
+              {
+                "name": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "name": "Cache-Control",
+                "value": "no-store"
+              },
+              {
+                "name": "X-Robots-Tag",
+                "value": "noindex"
+              },
+              {
+                "name": "Referrer-Policy",
+                "value": "no-referrer"
+              }
+            ]
+          }
+        }
+      },
+      "id": "97777ebe-8a93-5037-980e-6417c76aefb5",
+      "name": "GitHub · Answer GitHub",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        1660,
+        3110
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## 4 · Clients\nEntry points: the Add a client form (admins) and the clients API. Registers a client and refreshes the intake form.",
+        "width": 900,
+        "height": 150
+      },
+      "id": "01b4514c-a509-535d-8167-48c80094d05d",
+      "name": "Section 4 · Clients",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -1760,
+        3890
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## CA – clients\nThe client register (data table ca_clients). An admin adds a client once its GitHub side is ready: the Code automation GitHub App is installed on the client's code repo and on its memory repo.\n\n1. **Form** (people, admins only: ca_settings.admin_emails) → calls the API below and shows its answer.\n2. **API** (header X-CA-Admin-Token): checks the request, asks the runner whether the app can reach both repos, saves the client, writes the new client list into the intake form(s), emails the admins.\n\nNo secret is entered or stored: GitHub access is the app's.\n\nGenerated by `n8n/build_workflows.py`: change the script, not this canvas.",
+        "width": 620,
+        "height": 300
+      },
+      "id": "6d5cece8-b55d-5a29-986b-4d865633b0fc",
+      "name": "Clients · Note: clients",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -1700,
+        4090
+      ]
+    },
+    {
+      "parameters": {
+        "authentication": "n8nUserAuth",
+        "formTitle": "Add a client",
+        "formDescription": "Registers a client so code runs can be started for it. Before you start, install the Code automation GitHub App on the client's code repository and on its memory repository. Admins only.",
+        "formFields": {
+          "values": [
+            {
+              "fieldLabel": "Client name",
+              "fieldName": "display_name",
+              "fieldType": "text",
+              "requiredField": true,
+              "placeholder": "e.g. Acme Sdn Bhd"
+            },
+            {
+              "fieldLabel": "Short name",
+              "fieldName": "client",
+              "fieldType": "text",
+              "requiredField": true,
+              "placeholder": "e.g. acme (lowercase letters, digits and hyphens)"
+            },
+            {
+              "fieldLabel": "Code repository",
+              "fieldName": "code_repo",
+              "fieldType": "text",
+              "requiredField": true,
+              "placeholder": "owner/repository, e.g. acme-co/acme-odoo-addons"
+            },
+            {
+              "fieldLabel": "Memory repository",
+              "fieldName": "memory_repo",
+              "fieldType": "text",
+              "requiredField": true,
+              "placeholder": "owner/repository, e.g. our-company/memory-acme"
+            },
+            {
+              "fieldLabel": "Default branch, optional",
+              "fieldName": "default_branch",
+              "fieldType": "text",
+              "requiredField": false,
+              "placeholder": "main (runs start from this branch)"
+            },
+            {
+              "fieldLabel": "Odoo version",
+              "fieldName": "version",
+              "fieldType": "dropdown",
+              "requiredField": true,
+              "defaultValue": "20.0",
+              "fieldOptions": {
+                "values": [
+                  {
+                    "option": "20.0"
+                  },
+                  {
+                    "option": "19.0"
+                  },
+                  {
+                    "option": "18.0"
+                  },
+                  {
+                    "option": "17.0"
+                  },
+                  {
+                    "option": "16.0"
+                  }
+                ]
+              }
+            },
+            {
+              "fieldLabel": "Edition",
+              "fieldName": "edition",
+              "fieldType": "dropdown",
+              "requiredField": true,
+              "defaultValue": "Community",
+              "fieldOptions": {
+                "values": [
+                  {
+                    "option": "Community"
+                  },
+                  {
+                    "option": "Enterprise"
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        "responseMode": "onReceived",
+        "options": {
+          "path": "ca-all-add-client",
+          "buttonLabel": "Check and add the client",
+          "appendAttribution": false,
+          "includeUserInOutput": true,
+          "customCss": ":root {\n  --font-family: -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;\n  --font-size-body: 14px;\n  --font-size-label: 14px;\n  --font-size-input: 15px;\n  --font-size-header: 24px;\n  --font-size-paragraph: 15px;\n  --font-size-subheader: 15px;\n  --color-background: #f3f4f6;\n  --color-card-bg: #ffffff;\n  --color-card-border: #e5e7eb;\n  --color-card-shadow: rgba(15, 23, 42, 0.06);\n  --color-header: #111827;\n  --color-header-subtext: #6b7280;\n  --color-label: #374151;\n  --color-input-border: #d1d5db;\n  --color-input-text: #111827;\n  --color-focus-border: #1d4ed8;\n  --color-submit-btn-bg: #1d4ed8;\n  --color-submit-btn-text: #ffffff;\n  --color-required: #b91c1c;\n  --color-error: #b91c1c;\n  --color-link: #1d4ed8;\n  --color-html-text: #374151;\n  --color-html-link: #1d4ed8;\n  --border-radius-card: 12px;\n  --card-border-radius: 12px;\n  --border-radius-input: 8px;\n  --container-width: 560px;\n  --padding-card: 32px;\n  --card-padding: 32px;\n  --submit-btn-height: 46px;\n}\nbody::before {\n  content: \"Code automation\";\n  display: block;\n  background: #0f172a;\n  color: #ffffff;\n  font-weight: 600;\n  font-size: 15px;\n  padding: 14px 24px;\n  text-align: left;\n}\n.form-header { text-align: left; }\n.form-header h1 { font-weight: 600; margin-bottom: 6px; }\n.form-header p { color: #6b7280; line-height: 1.55; }\nbutton[type=\"submit\"] { font-weight: 600; }\n"
+        }
+      },
+      "id": "a9ffc06d-93a1-575d-9dde-fa22212bcbd4",
+      "name": "Clients · Add a client form",
+      "type": "n8n-nodes-base.formTrigger",
+      "typeVersion": 2.6,
+      "position": [
+        -1640,
+        4530
+      ],
+      "webhookId": "8cd32654-8e19-5d63-9579-e50d9f6def90",
+      "notes": "Only people logged in to n8n can open it; only the emails in ca_settings.admin_emails may add a client."
+    },
+    {
+      "parameters": {
+        "jsCode": "const f = $input.first().json;\nreturn [{ json: { action: 'add', display_name: f.display_name, client: f.client, code_repo: f.code_repo, memory_repo: f.memory_repo,\n  default_branch: f.default_branch ?? '', version: f.version, edition: String(f.edition ?? '').toLowerCase(), actor: f.user?.email ?? '' } }];\n"
+      },
+      "id": "58cc8697-c7bc-528a-b6f6-7d84b304ded2",
+      "name": "Clients · Read the form",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -1400,
+        4530
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "row",
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "ca_settings"
+        },
+        "returnAll": false,
+        "limit": 1
+      },
+      "id": "2cf3251b-5531-5e62-8858-76cb4d24ad0b",
+      "name": "Clients · Read settings (form)",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        -1160,
+        4530
+      ],
+      "alwaysOutputData": true
     },
     {
       "parameters": {
@@ -3366,8 +3897,8 @@
           },
           "conditions": [
             {
-              "id": "40e1fa17-f637-5705-8861-3f9932a2e69d",
-              "leftValue": "={{ !!$json.run_id }}",
+              "id": "7d09c174-f61c-52aa-a434-b4c1d07e1a9b",
+              "leftValue": "={{ String($json.admin_emails || $json.approver_email || '').toLowerCase().split(/[;,\\s]+/).includes(String($('Clients · Read the form').first().json.actor).toLowerCase()) }}",
               "rightValue": "",
               "operator": {
                 "type": "boolean",
@@ -3381,28 +3912,881 @@
         "looseTypeValidation": true,
         "options": {}
       },
-      "id": "325daa04-85b8-507b-98c6-cd9e88a1ba65",
-      "name": "GitHub · Names a run?",
+      "id": "a42e7ee2-e31e-5767-9096-c8f933db38f1",
+      "name": "Clients · Admin?",
       "type": "n8n-nodes-base.if",
       "typeVersion": 2.2,
       "position": [
-        220,
-        3170
+        -920,
+        4530
       ]
     },
     {
       "parameters": {
-        "content": "## 4 · Reminders\nEntry point: every 15 minutes (or on demand). Reminds people about gates waiting too long.",
+        "method": "POST",
+        "url": "http://127.0.0.1:5678/webhook/ca-all/clients",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($('Clients · Read the form').first().json) }}",
+        "options": {
+          "timeout": 120000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "d0beec2b-8a8b-5ca1-ab4d-ab0102490c27",
+      "name": "Clients · Send to the clients API",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -680,
+        4470
+      ],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "caAdminToken0001",
+          "name": "CA admin API"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "operation": "completion",
+        "respondWith": "text",
+        "options": {
+          "customCss": ":root {\n  --font-family: -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;\n  --font-size-body: 14px;\n  --font-size-label: 14px;\n  --font-size-input: 15px;\n  --font-size-header: 24px;\n  --font-size-paragraph: 15px;\n  --font-size-subheader: 15px;\n  --color-background: #f3f4f6;\n  --color-card-bg: #ffffff;\n  --color-card-border: #e5e7eb;\n  --color-card-shadow: rgba(15, 23, 42, 0.06);\n  --color-header: #111827;\n  --color-header-subtext: #6b7280;\n  --color-label: #374151;\n  --color-input-border: #d1d5db;\n  --color-input-text: #111827;\n  --color-focus-border: #1d4ed8;\n  --color-submit-btn-bg: #1d4ed8;\n  --color-submit-btn-text: #ffffff;\n  --color-required: #b91c1c;\n  --color-error: #b91c1c;\n  --color-link: #1d4ed8;\n  --color-html-text: #374151;\n  --color-html-link: #1d4ed8;\n  --border-radius-card: 12px;\n  --card-border-radius: 12px;\n  --border-radius-input: 8px;\n  --container-width: 560px;\n  --padding-card: 32px;\n  --card-padding: 32px;\n  --submit-btn-height: 46px;\n}\nbody::before {\n  content: \"Code automation\";\n  display: block;\n  background: #0f172a;\n  color: #ffffff;\n  font-weight: 600;\n  font-size: 15px;\n  padding: 14px 24px;\n  text-align: left;\n}\n.form-header { text-align: left; }\n.form-header h1 { font-weight: 600; margin-bottom: 6px; }\n.form-header p { color: #6b7280; line-height: 1.55; }\nbutton[type=\"submit\"] { font-weight: 600; }\n",
+          "appendAttribution": false
+        },
+        "completionTitle": "={{ $json.body?.ok ? ($json.body.action === 'add' ? 'Client added' : 'Done') : 'The client was not added' }}",
+        "completionMessage": "={{ $json.body?.ok ? $json.body.message : ($json.body?.errors ?? [$json.error?.message ?? 'No answer from the clients API.']).map((e) => '• ' + e).join('\\n') }}"
+      },
+      "id": "321fc1ba-9558-5ca4-824e-fa0bd0b6f8bb",
+      "name": "Clients · Show the result",
+      "type": "n8n-nodes-base.form",
+      "typeVersion": 2.5,
+      "position": [
+        -440,
+        4470
+      ],
+      "webhookId": "2b463ddd-2511-509d-b8ca-74b4a156e390"
+    },
+    {
+      "parameters": {
+        "operation": "completion",
+        "respondWith": "text",
+        "options": {
+          "customCss": ":root {\n  --font-family: -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;\n  --font-size-body: 14px;\n  --font-size-label: 14px;\n  --font-size-input: 15px;\n  --font-size-header: 24px;\n  --font-size-paragraph: 15px;\n  --font-size-subheader: 15px;\n  --color-background: #f3f4f6;\n  --color-card-bg: #ffffff;\n  --color-card-border: #e5e7eb;\n  --color-card-shadow: rgba(15, 23, 42, 0.06);\n  --color-header: #111827;\n  --color-header-subtext: #6b7280;\n  --color-label: #374151;\n  --color-input-border: #d1d5db;\n  --color-input-text: #111827;\n  --color-focus-border: #1d4ed8;\n  --color-submit-btn-bg: #1d4ed8;\n  --color-submit-btn-text: #ffffff;\n  --color-required: #b91c1c;\n  --color-error: #b91c1c;\n  --color-link: #1d4ed8;\n  --color-html-text: #374151;\n  --color-html-link: #1d4ed8;\n  --border-radius-card: 12px;\n  --card-border-radius: 12px;\n  --border-radius-input: 8px;\n  --container-width: 560px;\n  --padding-card: 32px;\n  --card-padding: 32px;\n  --submit-btn-height: 46px;\n}\nbody::before {\n  content: \"Code automation\";\n  display: block;\n  background: #0f172a;\n  color: #ffffff;\n  font-weight: 600;\n  font-size: 15px;\n  padding: 14px 24px;\n  text-align: left;\n}\n.form-header { text-align: left; }\n.form-header h1 { font-weight: 600; margin-bottom: 6px; }\n.form-header p { color: #6b7280; line-height: 1.55; }\nbutton[type=\"submit\"] { font-weight: 600; }\n",
+          "appendAttribution": false
+        },
+        "completionTitle": "Only admins can add clients",
+        "completionMessage": "={{ 'You are signed in as ' + ($('Clients · Read the form').first().json.actor || 'an unknown user') + ', which is not in ca_settings.admin_emails. Ask an admin to add the client, or to add you as an admin.' }}"
+      },
+      "id": "ec00f16a-d62e-577c-a746-f87586100188",
+      "name": "Clients · Not allowed",
+      "type": "n8n-nodes-base.form",
+      "typeVersion": 2.5,
+      "position": [
+        -680,
+        4630
+      ],
+      "webhookId": "d7581223-070c-5439-af2c-c7207bacc815"
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "ca-all/clients",
+        "responseMode": "responseNode",
+        "options": {},
+        "authentication": "headerAuth"
+      },
+      "id": "a26cfbb8-ebf2-5669-a9a3-22c75d551966",
+      "name": "Clients · Clients API",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [
+        -1640,
+        5030
+      ],
+      "webhookId": "2e30853a-d40b-5be6-8cfd-b6b99cacd77b",
+      "notes": "POST {action: add | deactivate, client, display_name, code_repo, memory_repo, default_branch, version, edition, actor}. Header X-CA-Admin-Token. Answers 201 added, 200 deactivated, 400/404/409 with the reasons, 422 when the GitHub App cannot reach a repo, 502/503 when that cannot be checked.",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "caAdminToken0001",
+          "name": "CA admin API"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "resource": "row",
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "ca_clients"
+        },
+        "returnAll": true
+      },
+      "id": "45ad0ba9-b773-55ca-9f8e-9976def46821",
+      "name": "Clients · Read clients",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        -1400,
+        5030
+      ],
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "resource": "row",
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "ca_settings"
+        },
+        "returnAll": false,
+        "limit": 1
+      },
+      "id": "38770edb-ff5b-5041-a16c-31b79858a694",
+      "name": "Clients · Read settings",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        -1160,
+        5030
+      ],
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "jsCode": "// The admin request as a client record, checked. Same rules for the form (which calls this API) and other callers.\nconst b = $('Clients · Clients API').first().json.body ?? {};\nconst s = $('Clients · Read settings').first().json;\nconst rows = $('Clients · Read clients').all().map((i) => i.json).filter((r) => r?.client);\nconst VERSIONS = [\"20.0\", \"19.0\", \"18.0\", \"17.0\", \"16.0\"];\nconst clean = (v) => String(v ?? '').trim();\nconst errors = [];\nlet status = 400;\nfunction repo(v, label) {\n  const t = clean(v).replace(/^git@github\\.com:/i, 'https://github.com/').replace(/\\/+$/, '');\n  const m = t.match(/^(?:https?:\\/\\/(?:www\\.)?github\\.com\\/)?([A-Za-z0-9][A-Za-z0-9-]{0,38})\\/([A-Za-z0-9._-]{1,100}?)(?:\\.git)?$/i);\n  if (!m) { errors.push(`${label}: give it as owner/repository or its GitHub address.`); return ''; }\n  return `https://github.com/${m[1]}/${m[2]}.git`;\n}\nconst action = clean(b.action || 'add').toLowerCase();\nconst actor = clean(b.actor) || 'CA admin API';\nlet out = { action, actor, simulate: b.simulate ?? null };\nif (action === 'add') {\n  const client = clean(b.client).toLowerCase();\n  const display_name = clean(b.display_name) || client;\n  if (!/^[a-z0-9][a-z0-9-]{1,39}$/.test(client)) errors.push('Short name: 2 to 40 lowercase letters, digits or hyphens, starting with a letter or digit.');\n  if (display_name.length < 2 || display_name.length > 100) errors.push('Client name must be 2 to 100 characters.');\n  const code_repo = repo(b.code_repo, 'Code repository'), memory_repo = repo(b.memory_repo, 'Memory repository');\n  const default_branch = clean(b.default_branch) || 'main';\n  if (!/^[A-Za-z0-9][A-Za-z0-9._\\/-]{0,99}$/.test(default_branch) || default_branch.includes('..')) errors.push('Default branch is not a valid branch name.');\n  const version = clean(b.version) || VERSIONS[0];\n  if (!VERSIONS.includes(version)) errors.push(`Odoo version must be one of: ${VERSIONS.join(', ')}.`);\n  const edition = clean(b.edition).toLowerCase() || 'community';\n  if (!['community', 'enterprise'].includes(edition)) errors.push('Edition must be Community or Enterprise.');\n  if (code_repo && code_repo.toLowerCase() === memory_repo.toLowerCase()) errors.push('The memory repository must be a different repository from the code repository.');\n  if (b.simulate !== undefined && b.simulate !== null && !['ok', 'not_installed'].includes(b.simulate)) errors.push('simulate must be ok or not_installed (automated tests only).');\n  if (!errors.length) {\n    const same = rows.find((r) => r.client === client);\n    if (same) errors.push(`A client with the short name ${client} already exists${same.active === false ? ' (inactive)' : ''}. Choose another short name.`);\n    const user = rows.find((r) => r.active !== false && String(r.code_repo).toLowerCase() === code_repo.toLowerCase());\n    if (user) errors.push(`${code_repo.replace(/^https:\\/\\/github\\.com\\/|\\.git$/g, '')} is already the code repository of client ${user.client}.`);\n    if (errors.length) status = 409;\n  }\n  out = { ...out, client, display_name, code_repo, memory_repo, default_branch, system: 'odoo', version, edition };\n} else if (action === 'deactivate') {\n  const client = clean(b.client).toLowerCase();\n  const row = rows.find((r) => r.client === client);\n  if (!row) { status = 404; errors.push(`No client with the short name ${client || '(none)'}.`); }\n  else if (row.active === false) { status = 409; errors.push(`Client ${client} is already inactive.`); }\n  out = { ...out, client, display_name: row?.display_name ?? client, code_repo: row?.code_repo ?? '', memory_repo: row?.memory_repo ?? '',\n    default_branch: row?.default_branch ?? '', system: row?.system ?? '', version: row?.version ?? '', edition: row?.edition ?? '' };\n} else errors.push('action must be add or deactivate.');\nconst admins = [...new Set(String(s.admin_emails || s.approver_email || '').split(/[;,\\s]+/).filter(Boolean))];\nreturn [{ json: { ...out, ok: !errors.length, status: errors.length ? status : 0, errors, admins, sender: s.sender_email,\n  n8n_url: String(s.n8n_url ?? '').replace(/\\/$/, '') } }];\n"
+      },
+      "id": "f65fc500-2a50-5e75-8191-e286616baf14",
+      "name": "Clients · Check the request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -920,
+        5030
+      ]
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "loose",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "afdc1ff2-aa70-54a5-ac75-3e241f0ba268",
+                    "leftValue": "={{ $json.ok ? $json.action : 'refuse' }}",
+                    "rightValue": "add",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "add"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "loose",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "8cc0e2dd-6b74-52c4-9b21-a8eeace62a6b",
+                    "leftValue": "={{ $json.ok ? $json.action : 'refuse' }}",
+                    "rightValue": "deactivate",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "deactivate"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "loose",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "32e53081-5871-5e10-b6aa-eb7eb64b5a73",
+                    "leftValue": "={{ $json.ok ? $json.action : 'refuse' }}",
+                    "rightValue": "refuse",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "refuse"
+            }
+          ]
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      },
+      "id": "13be6bb2-a1d5-5449-8b74-990dcfc52ed6",
+      "name": "Clients · What to do",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        -680,
+        5030
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "text",
+        "responseBody": "={{ JSON.stringify({ ok: false, errors: $json.errors }) }}",
+        "options": {
+          "responseCode": "={{ $json.status }}",
+          "responseHeaders": {
+            "entries": [
+              {
+                "name": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "name": "Cache-Control",
+                "value": "no-store"
+              },
+              {
+                "name": "X-Robots-Tag",
+                "value": "noindex"
+              },
+              {
+                "name": "Referrer-Policy",
+                "value": "no-referrer"
+              }
+            ]
+          }
+        }
+      },
+      "id": "f3ea0d63-59bc-5b3c-a26e-705f8ce0d4ce",
+      "name": "Clients · Refuse the request",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        40,
+        5330
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://runner:8000/clients/check",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ code_repo: $json.code_repo, memory_repo: $json.memory_repo, default_branch: $json.default_branch, ...($json.simulate ? { simulate: $json.simulate } : {}) }) }}",
+        "options": {
+          "timeout": 90000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "95e096f5-a495-5ee6-bfc1-8255391d12f5",
+      "name": "Clients · Check GitHub access",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -440,
+        4930
+      ],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "abZknKDWb14Aa1J5",
+          "name": "Code runner"
+        }
+      },
+      "onError": "continueRegularOutput",
+      "notes": "The runner asks GitHub, as the app: is it installed on both repos with the permissions runs need, is the code repo's default branch there, is neither repo archived."
+    },
+    {
+      "parameters": {
+        "jsCode": "const r = $input.first().json;\nconst status = Number(r.statusCode) || 0, body = r.body && typeof r.body === 'object' ? r.body : {};\nif (status === 200 && body.ok) return [{ json: { ok: true, check: body } }];\nconst errors = status === 200 ? body.problems\n  : status === 503 ? [`The GitHub App is not ready on the runner: ${body.error ?? 'not set up'}.`]\n  : [`GitHub access could not be checked${status ? ` (HTTP ${status})` : ''}: ${body.error ?? r.error?.message ?? 'no answer from the runner'}.`];\nreturn [{ json: { ok: false, status: status === 200 ? 422 : status === 503 ? 503 : 502, errors, check: body } }];\n"
+      },
+      "id": "3534dac3-be69-5bdf-9a1a-dbe16947fb0c",
+      "name": "Clients · Read the check",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -200,
+        4930
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "8071ff81-e555-53a7-bc1f-a189525b2bdd",
+              "leftValue": "={{ $json.ok }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      },
+      "id": "22c1dc25-75ee-5012-8da7-3f8de65f915c",
+      "name": "Clients · Access confirmed?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        40,
+        4930
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "row",
+        "operation": "insert",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "ca_clients"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "client": "={{ $('Clients · Check the request').first().json.client }}",
+            "display_name": "={{ $('Clients · Check the request').first().json.display_name }}",
+            "code_repo": "={{ $('Clients · Check the request').first().json.code_repo }}",
+            "memory_repo": "={{ $('Clients · Check the request').first().json.memory_repo }}",
+            "default_branch": "={{ $('Clients · Check the request').first().json.default_branch }}",
+            "system": "={{ $('Clients · Check the request').first().json.system }}",
+            "version": "={{ $('Clients · Check the request').first().json.version }}",
+            "edition": "={{ $('Clients · Check the request').first().json.edition }}",
+            "active": "={{ true }}",
+            "added_by": "={{ $('Clients · Check the request').first().json.actor }}",
+            "added_at": "={{ $now.toISO() }}",
+            "changed_by": "={{ $('Clients · Check the request').first().json.actor }}",
+            "changed_at": "={{ $now.toISO() }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "client",
+              "displayName": "client",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "display_name",
+              "displayName": "display_name",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "code_repo",
+              "displayName": "code_repo",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "memory_repo",
+              "displayName": "memory_repo",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "default_branch",
+              "displayName": "default_branch",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "system",
+              "displayName": "system",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "version",
+              "displayName": "version",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "edition",
+              "displayName": "edition",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "active",
+              "displayName": "active",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "boolean",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "added_by",
+              "displayName": "added_by",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "added_at",
+              "displayName": "added_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "dateTime",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "changed_by",
+              "displayName": "changed_by",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "changed_at",
+              "displayName": "changed_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "dateTime",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "id": "3a42c9aa-3777-565f-be56-194ef3f6c266",
+      "name": "Clients · Save the client",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        280,
+        4850
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "row",
+        "operation": "update",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "ca_clients"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "client",
+              "condition": "eq",
+              "keyValue": "={{ $('Clients · Check the request').first().json.client }}"
+            }
+          ]
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "active": "={{ false }}",
+            "changed_by": "={{ $('Clients · Check the request').first().json.actor }}",
+            "changed_at": "={{ $now.toISO() }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "active",
+              "displayName": "active",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "boolean",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "changed_by",
+              "displayName": "changed_by",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "changed_at",
+              "displayName": "changed_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "dateTime",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "id": "d2a1a9fd-974b-5062-bfd7-c2599d2df096",
+      "name": "Clients · Deactivate the client",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        -440,
+        5130
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "row",
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "ca_clients"
+        },
+        "returnAll": true
+      },
+      "id": "0da77a21-5faf-5b65-a488-5f45ff7d1097",
+      "name": "Clients · Read clients now",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        520,
+        4990
+      ],
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "jsCode": "// Both layouts' intake forms (whichever are deployed on this n8n) get the new client list.\nreturn [\"caCodeRun0000001\", \"caAllInOne000001\"].map((id) => ({ json: { id } }));\n"
+      },
+      "id": "c1c75dd0-1aac-5c38-a880-8faa9adda9e4",
+      "name": "Clients · Intake workflows",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        760,
+        4990
+      ]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "=http://127.0.0.1:5678/api/v1/workflows/{{ $json.id }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 30000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "71d5dfe2-1f7f-59f0-89e5-491316d18fd9",
+      "name": "Clients · Read the intake workflow",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1000,
+        4990
+      ],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "caN8nApiKey00001",
+          "name": "n8n API"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// The intake form's Client field lists every active client as 'Name (key)'. A layout not deployed here is skipped.\nconst rows = $('Clients · Read clients now').all().map((i) => i.json).filter((r) => r?.client && r.active !== false);\nconst labels = rows.map((r) => `${r.display_name || r.client} (${r.client})`).sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()));\nconst out = [];\nfor (const item of $input.all()) {\n  const w = item.json.body;\n  if (item.json.statusCode !== 200 || !Array.isArray(w?.nodes)) continue;\n  let n = 0;\n  for (const node of w.nodes) {\n    if (node.type !== 'n8n-nodes-base.formTrigger' || !node.name.endsWith('Intake form')) continue;\n    for (const f of node.parameters?.formFields?.values ?? []) {\n      if (f.fieldName !== 'client') continue;\n      f.fieldOptions = { values: (labels.length ? labels : [\"(no client yet: add one with the Add a client form)\"]).map((option) => ({ option })) };\n      delete f.defaultValue;\n      n++;\n    }\n  }\n  if (n) out.push({ json: { id: w.id, name: w.name, body: { name: w.name, nodes: w.nodes, connections: w.connections, settings: w.settings } } });\n}\nif (!out.length) throw new Error('No intake form could be read through the n8n API: check that the \"n8n API\" credential holds a valid API key, then run n8n/deploy.py to refresh the client list.');\nreturn out;\n"
+      },
+      "id": "e35b959b-2039-586a-bf87-5772e09c10ad",
+      "name": "Clients · Set the client list",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1240,
+        4990
+      ]
+    },
+    {
+      "parameters": {
+        "method": "PUT",
+        "url": "=http://127.0.0.1:5678/api/v1/workflows/{{ $json.id }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.body) }}",
+        "options": {
+          "timeout": 60000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "d1ffca66-9da5-533a-bdae-faf73e1dd97e",
+      "name": "Clients · Update the intake workflow",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1480,
+        4990
+      ],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "caN8nApiKey00001",
+          "name": "n8n API"
+        }
+      },
+      "onError": "continueRegularOutput",
+      "notes": "A published workflow stays published; runs waiting in it keep their own copy and are not affected."
+    },
+    {
+      "parameters": {
+        "jsCode": "const sent = $('Clients · Set the client list').all().map((i) => i.json);\nconst res = $input.all().map((i) => i.json);\nconst updated = [], failed = [];\nsent.forEach((w, k) => (res[k]?.statusCode === 200 ? updated : failed).push(w.name));\nreturn [{ json: { updated, failed } }];\n"
+      },
+      "id": "0fdfbb33-1de7-5fa0-bb37-fd1093c6a28d",
+      "name": "Clients · Forms refreshed",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1720,
+        4990
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// ---- shared rendering helpers (generated by n8n/build_workflows.py; same block in every CA node that renders HTML)\nconst C = {\"ink\": \"#111827\", \"muted\": \"#6b7280\", \"line\": \"#e5e7eb\", \"bg\": \"#f3f4f6\", \"card\": \"#ffffff\", \"brand\": \"#0f172a\", \"accent\": \"#1d4ed8\", \"accent_soft\": \"#eff6ff\", \"ok\": \"#047857\", \"ok_soft\": \"#ecfdf5\", \"bad\": \"#b91c1c\", \"bad_soft\": \"#fef2f2\", \"warn\": \"#92400e\", \"warn_soft\": \"#fffbeb\", \"font\": \"-apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif\"};\nconst esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')\n  .replace(/\"/g, '&quot;').replace(/'/g, '&#39;');\n// Markdown subset to HTML (headings, lists, `code`, **bold**, paragraphs). The text is escaped first.\nfunction md(text) {\n  const inline = (s) => s.replace(/`([^`]+)`/g, `<code style=\"background:${C.bg};padding:1px 5px;border-radius:4px;font-family:Consolas,monospace;font-size:13px\">$1</code>`)\n    .replace(/\\*\\*([^*]+)\\*\\*/g, '<strong>$1</strong>');\n  let html = '', list = null, para = [];\n  const endPara = () => { if (para.length) { html += `<p style=\"margin:0 0 12px\">${inline(para.join(' '))}</p>`; para = []; } };\n  const endList = () => { if (list) { html += `</${list}>`; list = null; } };\n  for (const raw of esc(text).split('\\n')) {\n    const line = raw.trimEnd();\n    let m;\n    if (!line.trim()) { endPara(); endList(); continue; }\n    if ((m = line.match(/^(#{1,4})\\s+(.*)$/))) {\n      endPara(); endList();\n      const size = [0, 18, 16, 15, 14][m[1].length];\n      html += `<div style=\"font-size:${size}px;font-weight:600;color:${C.ink};margin:18px 0 8px\">${inline(m[2])}</div>`;\n      continue;\n    }\n    if ((m = line.match(/^\\s*(?:[-*]|\\d+[.)])\\s+(.*)$/))) {\n      endPara();\n      const kind = /^\\s*\\d/.test(line) ? 'ol' : 'ul';\n      if (list !== kind) { endList(); html += `<${kind} style=\"margin:0 0 12px;padding-left:22px\">`; list = kind; }\n      html += `<li style=\"margin:0 0 6px\">${inline(m[1])}</li>`;\n      continue;\n    }\n    endList();\n    para.push(line.trim());\n  }\n  endPara(); endList();\n  return html;\n}\nconst badge = (text, fg, bg) => `<span style=\"display:inline-block;white-space:nowrap;padding:2px 10px;border-radius:999px;font-size:12px;font-weight:600;color:${fg};background:${bg}\">${esc(text)}</span>`;\nconst factsTable = (rows) => `<table role=\"presentation\" cellpadding=\"0\" cellspacing=\"0\" style=\"width:100%;border-collapse:collapse;font-size:14px\">${\n  rows.filter(([, v]) => v !== undefined && v !== null && v !== '').map(([k, v]) => `<tr><td style=\"padding:6px 0;color:${C.muted};width:150px;vertical-align:top\">${esc(k)}</td><td style=\"padding:6px 0;color:${C.ink}\">${v}</td></tr>`).join('')}</table>`;\nconst dataTable = (head, rows) => `<table role=\"presentation\" cellpadding=\"0\" cellspacing=\"0\" style=\"width:100%;border-collapse:collapse;font-size:14px;margin:0 0 12px\">`\n  + `<tr>${head.map((h) => `<th style=\"text-align:left;padding:8px 10px;background:${C.bg};color:${C.muted};font-weight:600;border-bottom:1px solid ${C.line}\">${esc(h)}</th>`).join('')}</tr>`\n  + rows.map((r) => `<tr>${r.map((c) => `<td style=\"padding:8px 10px;border-bottom:1px solid ${C.line};vertical-align:top;color:${C.ink}\">${c}</td>`).join('')}</tr>`).join('') + '</table>';\nconst callout = (html, fg, bg) => `<div style=\"padding:12px 14px;border-radius:8px;background:${bg};color:${fg};font-size:14px;margin:0 0 16px\">${html}</div>`;\nconst button = (href, label) => `<a href=\"${esc(href)}\" style=\"display:inline-block;background:${C.accent};color:#ffffff;text-decoration:none;font-weight:600;font-size:15px;padding:12px 22px;border-radius:8px\">${esc(label)}</a>`;\nconst link = (href, label) => `<a href=\"${esc(href)}\" style=\"color:${C.accent}\">${esc(label ?? href)}</a>`;\nconst cap = (t) => String(t ?? '').replace(/^./, (c) => c.toUpperCase());\n// Dates from data tables may arrive as Date objects, ISO text or SQL text: one reader for all of them.\nfunction toDT(v) {\n  if (v === null || v === undefined || v === '') return null;\n  if (v instanceof Date) return DateTime.fromJSDate(v);\n  if (DateTime.isDateTime(v)) return v;\n  const s = String(v);\n  for (const parse of [DateTime.fromISO, DateTime.fromSQL, DateTime.fromRFC2822, DateTime.fromHTTP]) {\n    const d = parse(s, { zone: 'utc' });\n    if (d.isValid) return d;\n  }\n  const d = DateTime.fromJSDate(new Date(s));\n  return d.isValid ? d : null;\n}\nconst catLabel = (c) => c === 'auto' ? 'Not sure yet (the agent suggests one)' : cap(c);\nconst when = (v) => { const d = toDT(v); return d ? d.setZone($now.zone).toFormat('d LLL yyyy, HH:mm') : ''; };\nconst runFacts = (r) => factsTable([\n  ['Run', `<strong>${esc(r.run_id)}</strong>`],\n  ['Project', esc(r.project)],\n  ['Client', esc(r.client)],\n  ['Category', esc(catLabel(r.category))],\n  ['Priority', esc(cap(r.priority))],\n  ['Requested by', esc(r.requested_by)],\n  ['Mode', r.mode === 'live' ? badge('Live', C.ok, C.ok_soft) : badge('Test: sample results, no AI, no cost', C.warn, C.warn_soft)],\n]);\n// A whole email: brand bar, title, intro, facts, body, optional button, footer.\nfunction emailHtml({ preheader, kicker, title, intro, facts, body, cta, ctaNote, footer }) {\n  return `<!DOCTYPE html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"></head>\n<body style=\"margin:0;padding:0;background:${C.bg};font-family:${C.font};color:${C.ink}\">\n<div style=\"display:none;max-height:0;overflow:hidden\">${esc(preheader)}</div>\n<table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" style=\"background:${C.bg};padding:24px 12px\"><tr><td align=\"center\">\n<table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" style=\"max-width:640px;background:${C.card};border:1px solid ${C.line};border-radius:12px;overflow:hidden\">\n<tr><td style=\"background:${C.brand};padding:16px 28px;color:#ffffff;font-size:15px;font-weight:600;letter-spacing:.2px\">Code automation</td></tr>\n<tr><td style=\"padding:28px 28px 8px\">\n<div style=\"font-size:12px;font-weight:600;letter-spacing:.6px;text-transform:uppercase;color:${C.accent};margin:0 0 6px\">${esc(kicker)}</div>\n<div style=\"font-size:22px;font-weight:600;line-height:1.3;margin:0 0 10px\">${esc(title)}</div>\n<div style=\"font-size:15px;line-height:1.55;color:#374151;margin:0 0 18px\">${intro}</div>\n</td></tr>\n${facts ? `<tr><td style=\"padding:0 28px\"><div style=\"border-top:1px solid ${C.line};border-bottom:1px solid ${C.line};padding:10px 0\">${facts}</div></td></tr>` : ''}\n<tr><td style=\"padding:20px 28px 8px;font-size:14px;line-height:1.6;color:${C.ink}\">${body}</td></tr>\n${cta ? `<tr><td style=\"padding:8px 28px 4px\">${cta}</td></tr><tr><td style=\"padding:8px 28px 0;font-size:13px;color:${C.muted}\">${ctaNote ?? ''}</td></tr>` : ''}\n<tr><td style=\"padding:24px 28px 26px;font-size:12px;line-height:1.5;color:${C.muted}\">${footer}</td></tr>\n</table></td></tr></table></body></html>`;\n}\nconst runFooter = (r, executionUrl) => `Run ${esc(r.run_id)} · sent by the code-automation framework`\n  + (executionUrl ? ` · <a href=\"${esc(executionUrl)}\" style=\"color:${C.muted}\">open in n8n</a>` : '');\nconst GATE_NAMES = { questions: 'Questions', gate1: 'Gate 1', gate2: 'Gate 2', gate3: 'Gate 3', gate4: 'Gate 4', gate5: 'Gate 5', retry: 'Retry' };\n\n// Confirmation to the admins: what was registered, what the GitHub check found, and what changed for requesters.\nconst c = $('Clients · Check the request').first().json;\nconst added = c.action === 'add';\nconst check = added ? $('Clients · Read the check').first().json.check : null;\nconst forms = $('Clients · Forms refreshed').first().json;\nconst repoName = (u) => String(u ?? '').replace(/^https:\\/\\/github\\.com\\/|\\.git$/g, '');\nconst yes = (v, t, f) => v ? badge(t, C.ok, C.ok_soft) : badge(f, C.bad, C.bad_soft);\nconst facts = factsTable([\n  ['Client', `<strong>${esc(c.display_name)}</strong> (${esc(c.client)})`],\n  ['Code repository', `<code>${esc(repoName(c.code_repo))}</code>`],\n  ['Memory repository', `<code>${esc(repoName(c.memory_repo))}</code>`],\n  ['Default branch', `<code>${esc(c.default_branch)}</code>`],\n  ['System', `Odoo ${esc(c.version)} ${esc(cap(c.edition))}`],\n  [added ? 'Added by' : 'Deactivated by', esc(c.actor)],\n]);\nconst checks = added ? factsTable([\n  ['GitHub App on the code repo', yes(check?.code_repo?.installed, 'Installed', 'Not installed') + ` ${check?.code_repo?.branch_exists ? 'branch ' + esc(c.default_branch) + ' found' : ''}`],\n  ['GitHub App on the memory repo', yes(check?.memory_repo?.installed, 'Installed', 'Not installed')],\n  ['Checked', check?.simulated ? badge('Simulated (automated test)', C.warn, C.warn_soft) : 'Live, against GitHub'],\n]) : '';\nconst formNote = forms.updated.length\n  ? `The Start a code run form now ${added ? 'lists' : 'no longer lists'} this client (${esc(forms.updated.join(', '))}).`\n  : 'The Start a code run form could not be updated: run n8n/deploy.py to refresh its client list.';\nconst html = emailHtml({\n  preheader: added ? `${c.display_name} can now start code runs.` : `${c.display_name} can no longer start code runs.`,\n  kicker: 'Clients', title: added ? 'Client added' : 'Client deactivated',\n  intro: (added ? 'A client was registered. Runs can be started for it from now on.' : 'This client was deactivated. Runs already started go on; new runs cannot be started for it. Its history is kept.') + ' ' + formNote,\n  facts, body: checks,\n  cta: '', ctaNote: '',\n  footer: 'Sent by the code-automation framework (CA – clients). The client register is the ca_clients data table in n8n.',\n});\nreturn [{ json: { to: [...new Set([...c.admins, /@/.test(c.actor) ? c.actor : ''].filter(Boolean))].join(', '),\n  subject: `[Clients] ${added ? 'Client added' : 'Client deactivated'}: ${c.display_name} (${c.client})`, html } }];\n"
+      },
+      "id": "8db39200-e6c7-5b7f-836d-0d54d5325627",
+      "name": "Clients · Compose the email",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1960,
+        4990
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "send",
+        "fromEmail": "={{ $('Clients · Check the request').first().json.sender }}",
+        "toEmail": "={{ $json.to }}",
+        "subject": "={{ $json.subject }}",
+        "emailFormat": "html",
+        "html": "={{ $json.html }}",
+        "options": {
+          "appendAttribution": false
+        }
+      },
+      "id": "7b636d4c-ec11-510f-b905-1fab19a1f8cf",
+      "name": "Clients · Email the admins",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [
+        2200,
+        4990
+      ],
+      "credentials": {
+        "smtp": {
+          "id": "caGateMail000001",
+          "name": "Gate mail"
+        }
+      },
+      "webhookId": "3491b7ac-4cfc-5de9-91a8-eb9c5adf36e9",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "parameters": {
+        "jsCode": "const c = $('Clients · Check the request').first().json;\nconst forms = $('Clients · Forms refreshed').first().json;\nconst added = c.action === 'add';\nconst message = added\n  ? `${c.display_name} (${c.client}) is registered and can be chosen on the Start a code run form. A confirmation email was sent to the admins.`\n  : `${c.display_name} (${c.client}) is deactivated: new runs cannot be started for it. A confirmation email was sent to the admins.`;\nreturn [{ json: { ok: true, action: c.action, client: c.client, message, forms_updated: forms.updated, forms_failed: forms.failed,\n  check: added ? $('Clients · Read the check').first().json.check : null, status: added ? 201 : 200 } }];\n"
+      },
+      "id": "af4843f8-a2d6-51ae-88aa-9f1065522d14",
+      "name": "Clients · Result",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2440,
+        4990
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "text",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {
+          "responseCode": "={{ $json.status }}",
+          "responseHeaders": {
+            "entries": [
+              {
+                "name": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "name": "Cache-Control",
+                "value": "no-store"
+              },
+              {
+                "name": "X-Robots-Tag",
+                "value": "noindex"
+              },
+              {
+                "name": "Referrer-Policy",
+                "value": "no-referrer"
+              }
+            ]
+          }
+        }
+      },
+      "id": "9d7cbc52-cb74-5890-ac2d-067daf97093d",
+      "name": "Clients · Answer",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        2680,
+        4990
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## 5 · Reminders\nEntry point: every 15 minutes (or on demand). Reminds people about gates waiting too long.",
         "width": 900,
         "height": 150
       },
-      "id": "4e50f33f-0746-53d0-b25e-00b92e6f9584",
-      "name": "Section 4 · Reminders",
+      "id": "5ee9c88f-732c-577a-a74a-7555b0416c60",
+      "name": "Section 5 · Reminders",
       "type": "n8n-nodes-base.stickyNote",
       "typeVersion": 1,
       "position": [
         -1760,
-        3470
+        5690
       ]
     },
     {
@@ -3422,7 +4806,7 @@
       "typeVersion": 1.2,
       "position": [
         -1700,
-        3800
+        5890
       ]
     },
     {
@@ -3439,7 +4823,7 @@
       "typeVersion": 2.1,
       "position": [
         -1700,
-        4020
+        6110
       ],
       "webhookId": "f39c56cf-d7a4-5722-8832-c8edfa395888",
       "notes": "Runs the same check at once. Body {\"as_of\": \"<ISO time>\"} checks as if it were that time (used by the automated tests).",
@@ -3468,7 +4852,7 @@
       "typeVersion": 1.1,
       "position": [
         -1460,
-        3900
+        5990
       ],
       "alwaysOutputData": true
     },
@@ -3498,7 +4882,7 @@
       "typeVersion": 1.1,
       "position": [
         -1220,
-        3900
+        5990
       ],
       "alwaysOutputData": true,
       "notes": "Runs not finished yet. The next node keeps those waiting at a gate."
@@ -3513,7 +4897,7 @@
       "typeVersion": 2,
       "position": [
         -980,
-        3900
+        5990
       ]
     },
     {
@@ -3534,7 +4918,7 @@
       "typeVersion": 2.1,
       "position": [
         -740,
-        3900
+        5990
       ],
       "credentials": {
         "smtp": {
@@ -3596,7 +4980,7 @@
       "typeVersion": 1.1,
       "position": [
         -500,
-        3900
+        5990
       ]
     },
     {
@@ -3698,22 +5082,22 @@
       "typeVersion": 1.1,
       "position": [
         -260,
-        3900
+        5990
       ]
     },
     {
       "parameters": {
-        "content": "## 5 · Error alert\nEntry point: any execution of this workflow fails. Closes the affected run and emails the team.",
+        "content": "## 6 · Error alert\nEntry point: any execution of this workflow fails. Closes the affected run and emails the team.",
         "width": 900,
         "height": 150
       },
-      "id": "1130a657-f48f-5fc8-81f5-dc8a23708f25",
-      "name": "Section 5 · Error alert",
+      "id": "bbf4c3d0-362c-5885-bc65-0f7da005ee42",
+      "name": "Section 6 · Error alert",
       "type": "n8n-nodes-base.stickyNote",
       "typeVersion": 1,
       "position": [
         -1760,
-        4120
+        6470
       ]
     },
     {
@@ -3724,7 +5108,7 @@
       "typeVersion": 1,
       "position": [
         -1700,
-        4450
+        6750
       ],
       "notes": "The error workflow of every CA workflow (Workflow settings > Error workflow). Must be published."
     },
@@ -3746,7 +5130,7 @@
       "typeVersion": 1.1,
       "position": [
         -1460,
-        4450
+        6750
       ],
       "alwaysOutputData": true
     },
@@ -3778,7 +5162,7 @@
       "typeVersion": 1.1,
       "position": [
         -1220,
-        4450
+        6750
       ],
       "alwaysOutputData": true
     },
@@ -3792,7 +5176,7 @@
       "typeVersion": 2,
       "position": [
         -980,
-        4450
+        6750
       ]
     },
     {
@@ -3813,7 +5197,7 @@
       "typeVersion": 2.1,
       "position": [
         -740,
-        4450
+        6750
       ],
       "credentials": {
         "smtp": {
@@ -3858,7 +5242,7 @@
       "typeVersion": 2.2,
       "position": [
         -500,
-        4450
+        6750
       ]
     },
     {
@@ -3970,7 +5354,7 @@
       "typeVersion": 1.1,
       "position": [
         -260,
-        4370
+        6670
       ]
     },
     {
@@ -4084,12 +5468,12 @@
       "typeVersion": 1.1,
       "position": [
         -20,
-        4370
+        6670
       ]
     },
     {
       "parameters": {
-        "content": "## CA – all-in-one\nThe whole framework on one canvas, for comparison with the five CA workflows. Same design, same data tables, own web addresses (`ca-all/...`).\n\nFive entry points, five sections below. Each entry point still starts its own execution: a run, a click on a gate link, a GitHub event, the 15-minute check, a failure.\n\nThe error alert is inside this workflow (n8n runs its Error Trigger when this workflow fails).\n\nGenerated by `n8n/build_workflows.py`: change the script, not this canvas.",
+        "content": "## CA – all-in-one\nThe whole framework on one canvas, for comparison with the six CA workflows. Same design, same data tables, own web addresses (`ca-all/...`).\n\nSix sections below, one per entry point. Each entry point still starts its own execution: a run, a click on a gate link, a GitHub event, a client added, the 15-minute check, a failure.\n\nThe error alert is inside this workflow (n8n runs its Error Trigger when this workflow fails).\n\nGenerated by `n8n/build_workflows.py`: change the script, not this canvas.",
         "width": 620,
         "height": 330
       },
@@ -4130,6 +5514,17 @@
       "main": [
         [
           {
+            "node": "Read clients for the API",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read clients for the API": {
+      "main": [
+        [
+          {
             "node": "Read the API request",
             "type": "main",
             "index": 0
@@ -4160,6 +5555,17 @@
       ]
     },
     "Read settings": {
+      "main": [
+        [
+          {
+            "node": "Read clients",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read clients": {
       "main": [
         [
           {
@@ -4746,25 +6152,61 @@
       "main": [
         [
           {
-            "node": "GitHub · Read settings",
+            "node": "GitHub · Read the delivery",
             "type": "main",
             "index": 0
           }
         ]
       ]
     },
-    "GitHub · Replay an event (tests)": {
+    "GitHub · Read the delivery": {
       "main": [
         [
           {
-            "node": "GitHub · Read settings",
+            "node": "GitHub · Check the signature",
             "type": "main",
             "index": 0
           }
         ]
       ]
     },
-    "GitHub · Read settings": {
+    "GitHub · Check the signature": {
+      "main": [
+        [
+          {
+            "node": "GitHub · Signed by GitHub?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "GitHub · Cannot check now",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "GitHub · Signed by GitHub?": {
+      "main": [
+        [
+          {
+            "node": "GitHub · Read clients",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "GitHub · Refuse the delivery",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "GitHub · Read clients": {
       "main": [
         [
           {
@@ -4896,6 +6338,331 @@
         [
           {
             "node": "GitHub · Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "GitHub · Resumed": {
+      "main": [
+        [
+          {
+            "node": "GitHub · Answer GitHub",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "GitHub · Not resumed": {
+      "main": [
+        [
+          {
+            "node": "GitHub · Answer GitHub",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "GitHub · Reply": {
+      "main": [
+        [
+          {
+            "node": "GitHub · Answer GitHub",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Clients · Add a client form": {
+      "main": [
+        [
+          {
+            "node": "Clients · Read the form",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Clients · Read the form": {
+      "main": [
+        [
+          {
+            "node": "Clients · Read settings (form)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Clients · Read settings (form)": {
+      "main": [
+        [
+          {
+            "node": "Clients · Admin?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Clients · Admin?": {
+      "main": [
+        [
+          {
+            "node": "Clients · Send to the clients API",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Clients · Not allowed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Clients · Send to the clients API": {
+      "main": [
+        [
+          {
+            "node": "Clients · Show the result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Clients · Clients API": {
+      "main": [
+        [
+          {
+            "node": "Clients · Read clients",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Clients · Read clients": {
+      "main": [
+        [
+          {
+            "node": "Clients · Read settings",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Clients · Read settings": {
+      "main": [
+        [
+          {
+            "node": "Clients · Check the request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Clients · Check the request": {
+      "main": [
+        [
+          {
+            "node": "Clients · What to do",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Clients · What to do": {
+      "main": [
+        [
+          {
+            "node": "Clients · Check GitHub access",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Clients · Deactivate the client",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Clients · Refuse the request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Clients · Check GitHub access": {
+      "main": [
+        [
+          {
+            "node": "Clients · Read the check",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Clients · Read the check": {
+      "main": [
+        [
+          {
+            "node": "Clients · Access confirmed?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Clients · Access confirmed?": {
+      "main": [
+        [
+          {
+            "node": "Clients · Save the client",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Clients · Refuse the request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Clients · Save the client": {
+      "main": [
+        [
+          {
+            "node": "Clients · Read clients now",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Clients · Deactivate the client": {
+      "main": [
+        [
+          {
+            "node": "Clients · Read clients now",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Clients · Read clients now": {
+      "main": [
+        [
+          {
+            "node": "Clients · Intake workflows",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Clients · Intake workflows": {
+      "main": [
+        [
+          {
+            "node": "Clients · Read the intake workflow",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Clients · Read the intake workflow": {
+      "main": [
+        [
+          {
+            "node": "Clients · Set the client list",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Clients · Set the client list": {
+      "main": [
+        [
+          {
+            "node": "Clients · Update the intake workflow",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Clients · Update the intake workflow": {
+      "main": [
+        [
+          {
+            "node": "Clients · Forms refreshed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Clients · Forms refreshed": {
+      "main": [
+        [
+          {
+            "node": "Clients · Compose the email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Clients · Compose the email": {
+      "main": [
+        [
+          {
+            "node": "Clients · Email the admins",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Clients · Email the admins": {
+      "main": [
+        [
+          {
+            "node": "Clients · Result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Clients · Result": {
+      "main": [
+        [
+          {
+            "node": "Clients · Answer",
             "type": "main",
             "index": 0
           }

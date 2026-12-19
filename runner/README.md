@@ -14,9 +14,11 @@ n8n calls it over HTTP inside Docker (`http://runner:8000`); no port is publishe
 | Call | Token | What it does |
 |---|---|---|
 | `GET /health` | no | `{"ok": true, "jobs": {"running": n, "queued": n}}`; used by the Docker healthcheck |
-| `POST /selftest` | yes | Checks Claude, GitHub access per client and the egress allowlist |
+| `POST /selftest` | yes | Checks Claude, the GitHub App (accepted by GitHub, where it is installed) and the egress allowlist |
 | `POST /stage` | yes | Starts a stage job (`contract/request.schema.json`). Answers `202` at once |
 | `GET /jobs/<request_id>` | yes | State and result of one job, for troubleshooting |
+| `POST /clients/check` | yes | `{code_repo, memory_repo, default_branch}`: can the app reach both repos with the permissions runs need, is the branch there? `200 {ok, problems, …}`; `503` when the app is not set up. Used by CA – clients |
+| `POST /github/verify` | yes | `{signature, body_base64}`: was this webhook delivery signed with the app's webhook secret? `200 {valid}`. Used by CA – GitHub events |
 
 Token = header `X-Runner-Token` with the value of `secrets/runner_token`.
 
@@ -41,6 +43,17 @@ The resume URL starts with n8n's public address (`N8N_PUBLIC_URL`). The runner s
 `N8N_INTERNAL_URL` (`http://n8n:5678`) and refuses any resume URL that does not start with `N8N_PUBLIC_URL`,
 so a request can never make the runner call another host. (n8n signs only the path of a resume URL,
 not the host, so the swap keeps the signature valid.)
+
+## GitHub App
+
+The runner is the only part that holds the GitHub App's key and webhook secret (`secrets/github-app/`, mounted
+read-only at `/run/github-app`; written by `scripts/github_app_setup.py`). For GitHub it signs a short-lived JSON
+Web Token with the key (RS256, 9 minutes), finds the app installation that covers a repository, and asks for an
+installation token limited to that repository and to the permissions needed (code repo: contents and pull requests
+write; memory repo: contents write). Tokens last an hour, are kept in memory only and reused until 5 minutes before
+they expire. The app reaches only repositories it is installed on. Without the app files the runner still serves
+simulations; the GitHub checks answer "not set up". Unit tests against a pretend GitHub:
+`python runner/tests/test_github_app.py`.
 
 ## Safety nets
 
@@ -81,4 +94,4 @@ Each run will get its own workspace `/work/<run-id>/` with only that client's co
 
 One JSON line per event: `docker compose logs runner`. Events: `started`, `job_accepted`, `job_started`,
 `job_finished`, `callback_sent`, `callback_retry`, `callback_gave_up`, `job_interrupted`, `job_requeued`,
-`stopping`, `stopped`, `selftest`. Secret values are never logged.
+`stopping`, `stopped`, `selftest`, `client_checked`. Secret values are never logged.

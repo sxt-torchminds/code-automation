@@ -7,6 +7,7 @@
 # Once per host, before the first start:
 #   1. docker network create --internal code-runner      (shared with n8n; no internet access)
 #   2. .env from .env.example; secret files as listed in secrets.example/README.md
+#   3. the GitHub App: python scripts/github_app_setup.py   (writes secrets/github-app/; README, "GitHub App")
 name: code-automation
 
 x-logging: &logging
@@ -37,10 +38,13 @@ services:
       http_proxy: http://egress:3128
       NO_PROXY: localhost,127.0.0.1,n8n,odoo-test-db
       no_proxy: localhost,127.0.0.1,n8n,odoo-test-db
-    secrets: [claude_credential, runner_token, clients]
+    secrets: [claude_credential, runner_token]
     volumes:
       - work_data:/work                        # jobs/ (job state, kept 30 days) + one workspace per run
       - claude_data:/home/runner/.claude       # Claude sessions, so --resume works between stages
+      # The GitHub App (app.json, private-key.pem, webhook-secret), read-only. A folder rather than three
+      # secrets, so the runner starts (simulations only) before the app is set up.
+      - ./secrets/github-app:/run/github-app:ro
     networks: [code-runner]                    # internal only: no direct internet
     depends_on:
       egress: { condition: service_started }
@@ -65,7 +69,6 @@ services:
 secrets:
   claude_credential: { file: ./secrets/claude_credential }
   runner_token:      { file: ./secrets/runner_token }
-  clients:           { file: ./config/clients.json }
 
 volumes:
   work_data:

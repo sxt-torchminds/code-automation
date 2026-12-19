@@ -8,9 +8,11 @@ Spec documents arrive base64-encoded in analyse requests; they are saved to /wor
 the job file keeps only their metadata.
 
   GET  /health          {"ok": true, ...}                    no token; used by the Docker healthcheck
-  POST /selftest        checks Claude, GitHub access per client and the egress allowlist
+  POST /selftest        checks Claude, the GitHub App and the egress allowlist
   POST /stage           starts a stage job (contract/request.schema.json); answers 202 at once
   GET  /jobs/<id>       state and result of one job (for troubleshooting)
+  POST /clients/check   can the GitHub App reach a new client's code and memory repos? (CA – clients)
+  POST /github/verify   is a GitHub webhook delivery signed with the app's webhook secret? (CA – GitHub events)
   Every path but /health needs the header  X-Runner-Token: <secrets/runner_token>
 
 How a stage job runs:
@@ -31,18 +33,25 @@ Safety nets:
 Self-test from the command line (inside the container, so no token is needed):
   docker compose exec runner python3 /runner/app.py selftest
 
-Secrets are files in /run/secrets (Docker Compose secrets). They are never taken from a request or
-from the container environment, and never written to a log:
-  claude_credential   an Anthropic API key (sk-ant-api...) or a Claude subscription token (sk-ant-oat...)
-  runner_token        shared with the n8n credential "Code runner"
-  clients             JSON: per client, its code repo, memory repo and GitHub token
+Secrets are files. They are never taken from a request or from the container environment, and never
+written to a log:
+  /run/secrets/claude_credential   an Anthropic API key (sk-ant-api...) or a Claude subscription token (sk-ant-oat...)
+  /run/secrets/runner_token        shared with the n8n credential "Code runner"
+  /run/github-app/                 the GitHub App (written by scripts/github_app_setup.py):
+      app.json          app id, slug and owner (not secret)
+      private-key.pem   signs the app's short-lived JSON Web Tokens
+      webhook-secret    GitHub signs every webhook delivery with it
+
+GitHub access (a GitHub App, not one token per client): for each piece of work the runner asks GitHub for an
+installation token that is limited to the repositories it needs and expires after an hour. The app reaches only
+the repositories someone installed it on. Without the app files the runner still serves simulations; the
+GitHub checks then answer "not set up".
 """
 import base64
 import hashlib
 import hmac
 import json
 import os
-import queue
 import re
 import signal
 import subprocess
@@ -50,6 +59,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -59,6 +69,8 @@ import simulate
 SECRETS_DIR = os.environ.get("SECRETS_DIR", "/run/secrets")
 CONTRACT_DIR = os.environ.get("CONTRACT_DIR", "/runner/contract")
 JOBS_DIR = os.environ.get("JOBS_DIR", "/work/jobs")
+GITHUB_APP_DIR = os.environ.get("GITHUB_APP_DIR", "/run/github-app")
+GITHUB_API_URL = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
 PORT = int(os.environ.get("PORT", "8000"))
 VERSION = os.environ.get("FRAMEWORK_VERSION", "dev")
 N8N_PUBLIC_URL = os.environ.get("N8N_PUBLIC_URL", "").rstrip("/")
@@ -72,6 +84,7 @@ JOB_RETENTION_DAYS = int(os.environ.get("JOB_RETENTION_DAYS", "30"))
 CONTRACT_VERSION = "1"
 MAX_BODY_BYTES = 40_000_000                    # spec documents travel base64-encoded in analyse requests
 MAX_DOCUMENT_BYTES = 10_000_000                 # one document, decoded
+MAX_WEBHOOK_BYTES = 40_000_000                  # GitHub caps a webhook payload at 25 MB (base64 adds a third)
 WORK_DIR = os.environ.get("WORK_DIR", "/work")
 STAGE_TIMEOUT_MINUTES = {"ping": 5, "analyse": 30, "build": 120, "review": 45, "retro": 20, "remember": 10}
 CALLBACK_RETRY_DELAYS = (0, 5, 15, 60, 300)     # seconds before each try: about 6 minutes in total
@@ -84,6 +97,11 @@ PASS_THROUGH = ("PATH", "LANG", "TZ", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY"
                 "NO_PROXY", "no_proxy")
 # Git reads the token from the environment, so it is never written into a URL or .git/config.
 GIT_CREDENTIAL_HELPER = '!f() { echo username=x-access-token; echo "password=$GH_TOKEN"; }; f'
+# What the app needs on each kind of repository (the app's own permissions must include these).
+CODE_REPO_PERMISSIONS = {"contents": "write", "pull_requests": "write"}
+MEMORY_REPO_PERMISSIONS = {"contents": "write"}
+REPO_URL = re.compile(r"^https://github\.com/([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))/([A-Za-z0-9._-]{1,100})\.git$")
+BRANCH_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$")
 NOT_ALLOWED_URL = "https://example.com"
 
 
@@ -99,15 +117,6 @@ def now_iso():
 def read_secret(name):
     with open(os.path.join(SECRETS_DIR, name), encoding="utf-8-sig") as f:
         return f.read().strip()
-
-
-def load_clients():
-    clients = json.loads(read_secret("clients"))
-    for name, client in clients.items():
-        missing = [k for k in ("code_repo", "memory_repo", "github_token") if not client.get(k)]
-        if missing:
-            raise ValueError(f"client '{name}' in clients.json is missing: {', '.join(missing)}")
-    return clients
 
 
 def claude_auth():
@@ -188,6 +197,212 @@ def schema_errors(value, schema, path="$"):
     return errors
 
 
+# ---------------------------------------------------------------- GitHub App
+#
+# JSON Web Token (signed with the app's private key, valid 9 minutes) -> which installation covers a repo ->
+# an installation token limited to the repos and permissions asked for (valid 1 hour, cached until 5 minutes
+# before it expires). Tokens are kept in memory only.
+
+class GitHubError(Exception):
+    """GitHub is not set up, unreachable, or refused; the message is safe to show (no secret in it)."""
+
+
+class GitHubNotSetUp(GitHubError):
+    pass
+
+
+TOKENS = {}                     # (installation id, repos, permissions) -> (token, expires datetime)
+TOKENS_LOCK = threading.Lock()
+
+
+def app_file(name):
+    try:
+        with open(os.path.join(GITHUB_APP_DIR, name), encoding="utf-8-sig") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def app_config():
+    raw = app_file("app.json")
+    try:
+        cfg = json.loads(raw) if raw else {}
+    except json.JSONDecodeError:
+        raise GitHubNotSetUp("the GitHub App file app.json is not valid JSON")
+    if not cfg.get("app_id") or not app_file("private-key.pem"):
+        raise GitHubNotSetUp("the GitHub App is not set up on this runner yet: run scripts/github_app_setup.py "
+                             "(README, 'GitHub App')")
+    return cfg
+
+
+def b64url(data):
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+
+def app_jwt():
+    """A JSON Web Token for the app itself (RS256), as GitHub specifies: issued a minute in the past to allow
+    for clock drift, valid for 9 minutes (GitHub's limit is 10)."""
+    from cryptography.hazmat.primitives import hashes, serialization      # in the image (python3-cryptography)
+    from cryptography.hazmat.primitives.asymmetric import padding
+    cfg = app_config()
+    try:
+        key = serialization.load_pem_private_key(app_file("private-key.pem").encode(), password=None)
+    except ValueError:
+        raise GitHubNotSetUp("the GitHub App private key cannot be read: download a new one from the app's settings")
+    now = int(time.time())
+    head = b64url(json.dumps({"alg": "RS256", "typ": "JWT"}, separators=(",", ":")).encode())
+    body = b64url(json.dumps({"iat": now - 60, "exp": now + 540, "iss": str(cfg["app_id"])},
+                             separators=(",", ":")).encode())
+    signature = key.sign(f"{head}.{body}".encode(), padding.PKCS1v15(), hashes.SHA256())
+    return f"{head}.{body}.{b64url(signature)}"
+
+
+def github(method, path, auth, body=None, timeout=30):
+    """One GitHub REST call. Returns (status, parsed JSON). Network trouble raises GitHubError."""
+    req = urllib.request.Request(GITHUB_API_URL + path, method=method,
+                                 data=json.dumps(body).encode() if body is not None else None, headers={
+        "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": f"code-automation-runner/{VERSION}", "Authorization": f"Bearer {auth}",
+        **({"Content-Type": "application/json"} if body is not None else {})})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            status, raw = resp.status, resp.read()
+    except urllib.error.HTTPError as e:
+        with e:
+            status, raw = e.code, e.read()
+    except Exception as e:
+        raise GitHubError(f"GitHub could not be reached: {str(e)[:200]}")
+    try:
+        data = json.loads(raw) if raw else {}
+    except json.JSONDecodeError:
+        data = {"message": raw[:200].decode(errors="replace")}
+    return status, data
+
+
+def repo_name(url):
+    """'https://github.com/owner/repo.git' -> 'owner/repo'; anything else is refused."""
+    m = REPO_URL.match(url or "")
+    if not m:
+        raise ValueError(f"not a GitHub repository address (https://github.com/<owner>/<repo>.git): {url!r}")
+    return f"{m.group(1)}/{m.group(2)}"
+
+
+def installation_for(repo):
+    """The id of the app installation that covers this repo, or None when the app is not installed on it."""
+    status, data = github("GET", f"/repos/{repo}/installation", auth=app_jwt())
+    if status == 404:
+        return None
+    if status != 200:
+        raise GitHubError(f"GitHub answered HTTP {status} for the installation of {repo}: {data.get('message', '')}")
+    return data["id"]
+
+
+def installation_token(installation_id, repos, permissions):
+    """A token limited to these repos (names without owner) and permissions. Raises GitHubError with GitHub's
+    reason when the installation cannot grant them (a permission the app lacks, a repo it is not installed on)."""
+    key = (installation_id, tuple(sorted(repos)), tuple(sorted(permissions.items())))
+    with TOKENS_LOCK:
+        cached = TOKENS.get(key)
+        if cached and cached[1] - datetime.now(timezone.utc) > timedelta(minutes=5):
+            return cached[0]
+    status, data = github("POST", f"/app/installations/{installation_id}/access_tokens", auth=app_jwt(),
+                          body={"repositories": sorted(repos), "permissions": permissions})
+    if status != 201:
+        raise GitHubError(f"GitHub did not grant a token (HTTP {status}): {data.get('message', '')}")
+    expires = datetime.fromisoformat(data["expires_at"].replace("Z", "+00:00"))
+    with TOKENS_LOCK:
+        TOKENS[key] = (data["token"], expires)
+    return data["token"]
+
+
+def check_repo_access(url, permissions, branch=None):
+    """What a run needs from one repository: the app is installed on it with these permissions, the repo is
+    not archived, and (for the code repo) the branch runs start from exists. Returns (facts, problems)."""
+    repo = repo_name(url)
+    installation = installation_for(repo)
+    if installation is None:
+        return {"repo": repo, "installed": False}, [
+            f"The GitHub App is not installed on {repo} (or the repository does not exist). Install the app on it: "
+            "GitHub, the app's page, Install, choose the repository."]
+    try:
+        token = installation_token(installation, [repo.split("/")[1]], permissions)
+    except GitHubError as e:
+        wanted = ", ".join(f"{k}: {v}" for k, v in permissions.items())
+        return {"repo": repo, "installed": True}, [f"The app cannot get {wanted} on {repo}: {e}"]
+    status, info = github("GET", f"/repos/{repo}", auth=token)
+    if status != 200:
+        return {"repo": repo, "installed": True}, [f"{repo} could not be read (HTTP {status})."]
+    facts = {"repo": repo, "installed": True, "private": info.get("private"),
+             "default_branch": info.get("default_branch"), "permissions": permissions}
+    problems = []
+    if info.get("archived"):
+        problems.append(f"{repo} is archived (read-only): unarchive it or choose another repository.")
+    if branch:
+        status, _ = github("GET", f"/repos/{repo}/branches/{urllib.parse.quote(branch, safe='')}", auth=token)
+        facts["branch_exists"] = status == 200
+        if status != 200:
+            problems.append(f"Branch {branch} does not exist in {repo} (its default branch is "
+                            f"{info.get('default_branch')}).")
+    return facts, problems
+
+
+def check_client(body):
+    """POST /clients/check: can the app reach a new client's two repositories? 'simulate' (tests) answers
+    without GitHub: ok, or not_installed (the memory repo lacks the app)."""
+    errors = []
+    for k in ("code_repo", "memory_repo"):
+        try:
+            repo_name(body.get(k))
+        except ValueError as e:
+            errors.append(f"$.{k}: {e}")
+    branch = body.get("default_branch") or "main"
+    if not (isinstance(branch, str) and BRANCH_NAME.match(branch)) or ".." in branch:
+        errors.append("$.default_branch: not a valid branch name")
+    if body.get("code_repo") and body.get("code_repo") == body.get("memory_repo"):
+        errors.append("$.memory_repo: must be a different repository from the code repo")
+    if body.get("simulate") not in (None, "ok", "not_installed"):
+        errors.append("$.simulate: must be ok or not_installed")
+    if errors:
+        return 400, {"error": "request breaks the contract", "details": errors}
+    if body.get("simulate"):
+        code, memory = repo_name(body["code_repo"]), repo_name(body["memory_repo"])
+        facts = {"code_repo": {"repo": code, "installed": True, "private": True, "default_branch": branch,
+                               "branch_exists": True, "permissions": CODE_REPO_PERMISSIONS},
+                 "memory_repo": {"repo": memory, "installed": body["simulate"] == "ok", "private": True,
+                                 "default_branch": "main", "permissions": MEMORY_REPO_PERMISSIONS}}
+        problems = [] if body["simulate"] == "ok" else [
+            f"The GitHub App is not installed on {memory} (or the repository does not exist). Install the app on "
+            "it: GitHub, the app's page, Install, choose the repository. (simulated)"]
+        return 200, {"ok": not problems, "simulated": True, "problems": problems, **facts}
+    try:
+        code_facts, code_problems = check_repo_access(body["code_repo"], CODE_REPO_PERMISSIONS, branch)
+        memory_facts, memory_problems = check_repo_access(body["memory_repo"], MEMORY_REPO_PERMISSIONS)
+    except GitHubNotSetUp as e:
+        return 503, {"error": str(e)}
+    except GitHubError as e:
+        return 502, {"error": str(e)}
+    problems = code_problems + memory_problems
+    log("client_checked", code_repo=code_facts["repo"], memory_repo=memory_facts["repo"], ok=not problems)
+    return 200, {"ok": not problems, "simulated": False, "problems": problems,
+                 "code_repo": code_facts, "memory_repo": memory_facts}
+
+
+def verify_webhook(body):
+    """POST /github/verify: GitHub signs each delivery with HMAC-SHA256 over the exact bytes it sent
+    (X-Hub-Signature-256: sha256=<hex>). n8n hands over the raw body; the secret never leaves the runner."""
+    secret = app_file("webhook-secret")
+    if not secret:
+        return 503, {"error": "the GitHub App webhook secret is not set up on this runner (scripts/github_app_setup.py)"}
+    try:
+        raw = base64.b64decode(body.get("body_base64") or "", validate=True)
+    except (ValueError, TypeError):
+        return 400, {"error": "body_base64 is not valid base64"}
+    given = str(body.get("signature") or "")
+    expected = "sha256=" + hmac.new(secret.encode(), raw, hashlib.sha256).hexdigest()
+    valid = bool(given) and hmac.compare_digest(given.encode(), expected.encode())
+    return 200, {"valid": valid, "reason": "" if valid else ("no signature" if not given else "signature does not match")}
+
+
 # ---------------------------------------------------------------- self-test
 
 def check_claude():
@@ -211,30 +426,18 @@ def check_claude():
     return result
 
 
-def check_repo(url, token):
-    try:
-        proc = subprocess.run(
-            ["git", "-c", "credential.helper=", "-c", f"credential.helper={GIT_CREDENTIAL_HELPER}",
-             "ls-remote", "--heads", url],
-            env={**base_env(), "GH_TOKEN": token}, capture_output=True, text=True, timeout=60)
-    except Exception as e:
-        return {"ok": False, "error": str(e)}
-    if proc.returncode != 0:
-        return {"ok": False, "error": proc.stderr.strip()[-400:]}
-    branches = [line.split("refs/heads/", 1)[1] for line in proc.stdout.splitlines() if "refs/heads/" in line]
-    return {"ok": True, "branches": branches}
-
-
 def check_github():
+    """The GitHub App: its files are present, GitHub accepts its token, and where it is installed."""
     try:
-        clients = load_clients()
-    except Exception as e:
+        status, app = github("GET", "/app", auth=app_jwt())
+        if status != 200:
+            return {"ok": False, "error": f"GitHub refused the app's token (HTTP {status}): {app.get('message', '')}"}
+        status, installs = github("GET", "/app/installations?per_page=100", auth=app_jwt())
+        accounts = sorted(i["account"]["login"] for i in installs) if status == 200 else []
+        return {"ok": True, "app": app.get("slug"), "owner": (app.get("owner") or {}).get("login"),
+                "installed_on": accounts}
+    except GitHubError as e:
         return {"ok": False, "error": str(e)}
-    results = {name: {"code_repo": check_repo(c["code_repo"], c["github_token"]),
-                      "memory_repo": check_repo(c["memory_repo"], c["github_token"])}
-               for name, c in clients.items()}
-    ok = all(r["ok"] for repos in results.values() for r in repos.values())
-    return {"ok": ok, "clients": results}
 
 
 def check_egress():
@@ -375,7 +578,7 @@ def run_simulated(job):
     (queue, job file, call-back) as a real stage. No Claude call, no repository access, no cost."""
     request = job["request"]
     time.sleep(SIMULATED_SLOW_SECONDS if request["simulate"] == "slow" else SIMULATED_SECONDS)
-    return simulate.run(request, load_clients()[request["client"]]["code_repo"])
+    return simulate.run(request, request["client_profile"]["code_repo"])
 
 
 def store_documents(request):
@@ -667,16 +870,31 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, selftest())
         if path == "/stage":
             return self.post_stage()
+        if path in ("/clients/check", "/github/verify"):
+            body = self.read_json(MAX_WEBHOOK_BYTES)
+            if body is None:
+                return
+            if not isinstance(body, dict):
+                return self.reply(400, {"error": "body must be a JSON object"})
+            return self.reply(*(check_client(body) if path == "/clients/check" else verify_webhook(body)))
         self.reply(404, {"error": "not found"})
 
-    def post_stage(self):
+    def read_json(self, limit):
+        """The request body as JSON, or None after answering 413/400."""
         length = int(self.headers.get("Content-Length") or 0)
-        if length > MAX_BODY_BYTES:
-            return self.reply(413, {"error": f"body larger than {MAX_BODY_BYTES} bytes"})
+        if length > limit:
+            self.reply(413, {"error": f"body larger than {limit} bytes"})
+            return None
         try:
-            request = json.loads(self.rfile.read(length) or b"null")
+            return json.loads(self.rfile.read(length) or b"null")
         except (json.JSONDecodeError, UnicodeDecodeError):
-            return self.reply(400, {"error": "body is not valid JSON"})
+            self.reply(400, {"error": "body is not valid JSON"})
+            return None
+
+    def post_stage(self):
+        request = self.read_json(MAX_BODY_BYTES)
+        if request is None:
+            return
         errors = schema_errors(request, REQUEST_SCHEMA)
         if errors:
             return self.reply(400, {"error": "request breaks the contract", "details": errors})
@@ -685,8 +903,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(501, {"error": f"stage '{stage}' is not available in runner {VERSION} yet "
                                              "(only as a simulation: add \"simulate\")"})
         errors = STAGES[stage][0](request.get("input", {})) if stage in STAGES else []
-        if request["client"] not in load_clients():
-            errors.append(f"$.client: '{request['client']}' is not in clients.json")
+        if stage != "ping" and not request.get("client_profile"):
+            errors.append("$.client_profile: required for every stage but ping (n8n sends it from ca_clients)")
         if callback_url(request["resume_url"]) is None:
             errors.append(f"$.resume_url: must start with N8N_PUBLIC_URL ({N8N_PUBLIC_URL or 'not set'})")
         if not errors:
@@ -726,18 +944,17 @@ class Server(ThreadingHTTPServer):
 def startup_check():
     """Stop at once, with a clear reason, when a secret or setting is missing. Values are never shown."""
     problems = []
-    for name in ("claude_credential", "runner_token", "clients"):
+    for name in ("claude_credential", "runner_token"):
         try:
             if not read_secret(name):
                 problems.append(f"secret '{name}' is empty")
         except OSError as e:
             problems.append(f"secret '{name}': {e.strerror}")
     if not problems:
-        for check in (claude_auth, load_clients):
-            try:
-                check()
-            except Exception as e:
-                problems.append(str(e))
+        try:
+            claude_auth()
+        except Exception as e:
+            problems.append(str(e))
     for name in ("N8N_PUBLIC_URL", "N8N_INTERNAL_URL"):
         if not os.environ.get(name):
             problems.append(f"environment variable {name} is not set")
@@ -760,5 +977,9 @@ if __name__ == "__main__":
     for _ in range(MAX_PARALLEL_JOBS):
         threading.Thread(target=worker, daemon=True).start()
     recover()
-    log("started", port=PORT, version=VERSION, max_parallel_jobs=MAX_PARALLEL_JOBS)
+    try:
+        github_app = f"app {app_config()['app_id']}"
+    except GitHubError as e:
+        github_app = f"not set up ({e})"
+    log("started", port=PORT, version=VERSION, max_parallel_jobs=MAX_PARALLEL_JOBS, github_app=github_app)
     Server(("0.0.0.0", PORT), Handler).serve_forever()

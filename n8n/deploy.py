@@ -1,5 +1,5 @@
 """
-Deploys the CA workflows to an n8n instance: data tables, settings, credentials, workflows, publishing.
+Deploys the CA workflows to an n8n instance: data tables, settings, clients, credentials, workflows, publishing.
 
     python n8n/deploy.py                       # laptop (default): n8n at http://localhost:5679, container n8n-local-n8n-1
     python n8n/deploy.py --target server --url https://n8n.example.com --container n8n
@@ -9,6 +9,9 @@ Deploys the CA workflows to an n8n instance: data tables, settings, credentials,
 Safe to run again at any time (idempotent):
   * Data tables and columns are created when missing, never dropped or retyped. Existing rows stay.
   * Settings: a missing value gets its default; a value someone set is never overwritten.
+  * Clients: the register is the ca_clients table (CA – clients adds to it). Once, when it is empty, the clients
+    in config/clients.json are copied in (without their GitHub tokens, which the GitHub App replaces). The intake
+    form's client list is written from the table at every deploy.
   * Credentials are created only when missing, with fixed IDs (the workflows refer to them by ID). Their
     values come from secrets/ files and are never printed.
   * Workflows are imported with fixed IDs and published. CA – code run is not replaced while a run is
@@ -35,7 +38,7 @@ import build_workflows as B  # noqa: E402
 SECRETS = os.path.join(ROOT, "secrets")
 # Publishing order: the error workflow first (the others name it), the code run before the workflows that wake it.
 ORDER = [("ca-error-alert", B.WF_ERROR), ("ca-code-run", B.WF_CODE_RUN), ("ca-decision", B.WF_DECISION),
-         ("ca-github-events", B.WF_GITHUB), ("ca-scheduler", B.WF_SCHEDULER)]
+         ("ca-github-events", B.WF_GITHUB), ("ca-clients", B.WF_CLIENTS), ("ca-scheduler", B.WF_SCHEDULER)]
 RETIRED = ["caSetup000000001"]  # replaced by this script
 SINGLE = [("ca-all-in-one", B.WF_ALL_IN_ONE)]  # --layout single: one workflow, its own Error Trigger inside
 SETTING_DEFAULTS = {"max_rounds": 3, "gate_expiry_hours": 336, "reminder_hours": 48, "gate4_enabled": True}
@@ -132,10 +135,9 @@ def settings(api, ids, check, n8n_url):
         print("  created with the table: defaults are set on the next run")
         return
     rows = api.call("GET", f"/data-tables/{tid}/rows", query={"limit": 10}).get("data", [])
-    repos = ";".join(f"{k}={v}" for k, v in B.client_repos().items())
     if not rows:
         row = {"approver_email": "approver@code-automation.test", "sender_email": "code-automation@code-automation.test",
-               "n8n_url": n8n_url, "curator_email": "", "github_repos": repos, **SETTING_DEFAULTS}
+               "n8n_url": n8n_url, "curator_email": "", "admin_emails": "approver@code-automation.test", **SETTING_DEFAULTS}
         print(f"  add the settings row (approver {row['approver_email']}; edit it for real use)")
         if not check:
             api.call("POST", f"/data-tables/{tid}/rows", {"data": [row], "returnType": "count"})
@@ -143,7 +145,8 @@ def settings(api, ids, check, n8n_url):
     if len(rows) > 1:
         print(f"  WARNING {len(rows)} settings rows; the workflows use the first one")
     row = rows[0]
-    fill = {k: v for k, v in {**SETTING_DEFAULTS, "curator_email": row.get("approver_email"), "github_repos": repos}.items()
+    fill = {k: v for k, v in {**SETTING_DEFAULTS, "curator_email": row.get("approver_email"),
+                              "admin_emails": row.get("approver_email")}.items()
             if row.get(k) in (None, "") and v not in (None, "")}
     print("  " + (f"fill {', '.join(f'{k}={v}' for k, v in fill.items())}" if fill else "complete"))
     if fill and not check:
@@ -152,31 +155,71 @@ def settings(api, ids, check, n8n_url):
             "data": fill})
 
 
+def table_rows(api, tid):
+    out, cursor = [], None
+    while True:
+        page = api.call("GET", f"/data-tables/{tid}/rows", query={"limit": 250, **({"cursor": cursor} if cursor else {})})
+        out += page.get("data", [])
+        cursor = page.get("nextCursor")
+        if not cursor:
+            return out
+
+
+def clients(api, ids, check):
+    """The client register. Returns its rows (the intake form lists the active ones)."""
+    print("Clients (ca_clients)")
+    tid = ids.get("ca_clients")
+    if not tid:
+        print("  created with the table: the clients in config/clients.json are copied on the next run")
+        return []
+    rows = table_rows(api, tid)
+    if rows:
+        print(f"  {sum(1 for r in rows if r.get('active') is not False)} active of {len(rows)}: "
+              + ", ".join(r["client"] for r in rows))
+        return rows
+    path = os.path.join(ROOT, "config", "clients.json")
+    if not os.path.exists(path):
+        print("  none yet: add the first client with the Add a client form (n8n/README.md)")
+        return []
+    with open(path, encoding="utf-8-sig") as f:
+        old = json.load(f)
+    new = [{"client": key, "display_name": key.replace("-", " ").title(), "code_repo": c.get("code_repo", ""), "memory_repo": c.get("memory_repo", ""),
+            "default_branch": c.get("default_branch") or "main", "system": c.get("system") or "odoo",
+            "version": c.get("version") or "20.0", "edition": c.get("edition") or "community", "active": True,
+            "added_by": "deploy.py (from config/clients.json)", "changed_by": "deploy.py (from config/clients.json)"}
+           for key, c in old.items()]
+    print(f"  copy {', '.join(r['client'] for r in new)} from config/clients.json (repositories only; no token). "
+          "The GitHub App replaces the tokens: revoke them in GitHub once the app is installed.")
+    if not check and new:
+        api.call("POST", f"/data-tables/{tid}/rows", {"data": new, "returnType": "count"})
+    return new
+
+
 def credentials(api, container, target, check):
     print("Credentials")
     have = {c["id"]: c for c in api.all("/credentials")}
-    wanted = [(B.CODE_RUNNER, None), (B.GATE_MAIL, None), (B.GATE_DECISION, None), (B.CA_API, "ca_api_token")]
-    if target == "server":
-        wanted.append((B.GITHUB_API, "github_webhook_token"))
+    # (credential, secrets/ file with its value, create that file with a random value if missing)
+    wanted = [(B.CODE_RUNNER, None, False), (B.GATE_MAIL, None, False), (B.GATE_DECISION, None, False),
+              (B.CA_API, "ca_api_token", True), (B.CA_ADMIN, "ca_admin_token", True), (B.N8N_API, "n8n_api_key", False)]
     todo = []
-    for cred, secret_file in wanted:
+    for cred, secret_file, create in wanted:
         (ctype, c), = cred.items()
         if c["id"] in have:
             print(f"  {c['name']}: present")
             continue
         if not secret_file:
             raise SystemExit(f"  {c['name']} (id {c['id']}) is missing: create it as described in n8n/README.md")
-        print(f"  {c['name']}: create (id {c['id']})")
-        todo.append((ctype, c, secret_file))
+        print(f"  {c['name']}: create (id {c['id']}, header {B.HEADERS[c['name']]}, value from secrets/{secret_file})")
+        todo.append((ctype, c, secret_file, create))
     if check or not todo:
         return
     payload = []
-    for ctype, c, secret_file in todo:
-        value = read_secret(secret_file, create=secret_file == "ca_api_token")
+    for ctype, c, secret_file, create in todo:
+        value = read_secret(secret_file, create=create)
         if not value:
-            raise SystemExit(f"  secrets/{secret_file} is missing (a GitHub token with admin:repo_hook on the client repos)")
-        data = {"name": "X-CA-Token", "value": value} if ctype == "httpHeaderAuth" else {"accessToken": value, "server": "https://api.github.com"}
-        payload.append({"id": c["id"], "name": c["name"], "type": ctype, "data": data})
+            raise SystemExit(f"  secrets/{secret_file} is missing")
+        payload.append({"id": c["id"], "name": c["name"], "type": ctype,
+                        "data": {"name": B.HEADERS[c["name"]], "value": value}})
     put_file(container, "/tmp/ca-deploy/credentials.json", json.dumps(payload))
     try:
         docker(container, ["n8n", "import:credentials", "--input=/tmp/ca-deploy/credentials.json"])
@@ -184,7 +227,7 @@ def credentials(api, container, target, check):
         docker(container, ["rm", "-rf", "/tmp/ca-deploy"])
 
 
-def workflows(api, container, target, check, force, layout):
+def workflows(api, container, target, check, force, layout, client_rows):
     print("Workflows")
     order, runner_wf = (ORDER, B.WF_CODE_RUN) if layout == "split" else (SINGLE, B.WF_ALL_IN_ONE)
     known = {w["id"]: w for w in api.all("/workflows")}
@@ -202,7 +245,10 @@ def workflows(api, container, target, check, force, layout):
     folder = os.path.join(HERE, "workflows", target)
     for key, wid in order:
         with open(os.path.join(folder, f"{key}.json"), encoding="utf-8") as f:
-            content = f.read()
+            data = json.load(f)
+        if B.set_client_options(data, client_rows):
+            print(f"  {key}: intake form lists {sum(1 for r in client_rows if r.get('active') is not False)} client(s)")
+        content = json.dumps(data, ensure_ascii=False)
         if wid in known and known[wid].get("active"):
             api.call("POST", f"/workflows/{wid}/unpublish", ok=(200, 400))
         put_file(container, f"/tmp/ca-deploy/{key}.json", content)
@@ -238,8 +284,9 @@ def main():
     if not a.check:
         ids = {t["name"]: t["id"] for t in api.all("/data-tables") if t["name"] in B.TABLES}
     settings(api, ids, a.check, a.url)
+    client_rows = clients(api, ids, a.check)
     credentials(api, a.container, a.target, a.check)
-    workflows(api, a.container, a.target, a.check, a.force, a.layout)
+    workflows(api, a.container, a.target, a.check, a.force, a.layout, client_rows)
     print("Done." if not a.check else "Check finished; nothing was changed.")
 
 

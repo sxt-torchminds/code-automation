@@ -3,7 +3,6 @@
     "code_repo": "https://github.com/<owner>/pilot-odoo20-addons.git",
     "memory_repo": "https://github.com/<owner>/memory-pilot.git",
     "default_branch": "main",
-    "github_token": "<fine-grained token limited to these two repos>",
     "system": "odoo",
     "version": "20.0",
     "edition": "community"
