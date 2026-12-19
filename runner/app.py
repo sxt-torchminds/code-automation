@@ -1,9 +1,11 @@
 """
 runner: the service that runs Claude Code for the code-automation framework.
 
-Milestone 5 version: health check, self-test, and stage jobs with call-back to n8n. The 'ping' stage
-is a connection test that does not call Claude. analyse, build, review and retro exist only as
-simulations (request field "simulate", see simulate.py) until their playbooks come in Milestone 6.
+Health check, self-test, and stage jobs with call-back to n8n. The 'ping' stage is a connection test
+that does not call Claude. analyse, build, review, retro and remember exist only as simulations
+(request field "simulate", see simulate.py) until their playbooks are built.
+Spec documents arrive base64-encoded in analyse requests; they are saved to /work/<run_id>/spec/ and
+the job file keeps only their metadata.
 
   GET  /health          {"ok": true, ...}                    no token; used by the Docker healthcheck
   POST /selftest        checks Claude, GitHub access per client and the egress allowlist
@@ -32,6 +34,8 @@ from the container environment, and never written to a log:
   runner_token        shared with the n8n credential "Code runner"
   clients             JSON: per client, its code repo, memory repo and GitHub token
 """
+import base64
+import hashlib
 import hmac
 import json
 import os
@@ -61,11 +65,14 @@ MAX_QUEUED_JOBS = int(os.environ.get("MAX_QUEUED_JOBS", "20"))
 JOB_RETENTION_DAYS = int(os.environ.get("JOB_RETENTION_DAYS", "30"))
 
 CONTRACT_VERSION = "1"
-MAX_BODY_BYTES = 1_000_000
-STAGE_TIMEOUT_MINUTES = {"ping": 5, "analyse": 30, "build": 120, "review": 45, "retro": 20}
+MAX_BODY_BYTES = 40_000_000                    # spec documents travel base64-encoded in analyse requests
+MAX_DOCUMENT_BYTES = 10_000_000                 # one document, decoded
+WORK_DIR = os.environ.get("WORK_DIR", "/work")
+STAGE_TIMEOUT_MINUTES = {"ping": 5, "analyse": 30, "build": 120, "review": 45, "retro": 20, "remember": 10}
 CALLBACK_RETRY_DELAYS = (0, 5, 15, 60, 300)     # seconds before each try: about 6 minutes in total
 KILL_GRACE_SECONDS = 10                         # SIGTERM first; SIGKILL if still alive after this
 SIMULATED_SECONDS = 2                           # a simulated stage answers after this pause
+SIMULATED_SLOW_SECONDS = 90                     # simulate "slow": tests n8n's wait limit
 
 # Only these variables reach child processes; secrets are added per call, and only the ones it needs.
 PASS_THROUGH = ("PATH", "LANG", "TZ", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy",
@@ -361,8 +368,45 @@ def run_simulated(job):
     """Test runs: a sample result from simulate.py after a short pause, through the same job machinery
     (queue, job file, call-back) as a real stage. No Claude call, no repository access, no cost."""
     request = job["request"]
-    time.sleep(SIMULATED_SECONDS)
+    time.sleep(SIMULATED_SLOW_SECONDS if request["simulate"] == "slow" else SIMULATED_SECONDS)
     return simulate.run(request, load_clients()[request["client"]]["code_repo"])
+
+
+def store_documents(request):
+    """Saves the spec documents of a request to /work/<run_id>/spec/ and replaces their content with
+    metadata (kind, name, bytes, sha256, path), so job files stay small and hold no document content.
+    Returns a list of errors; an empty list means every document was stored."""
+    docs = request.get("documents")
+    if not docs:
+        return []
+    errors, stored = [], []
+    folder = os.path.join(WORK_DIR, request["run_id"], "spec")
+    for i, doc in enumerate(docs):
+        try:
+            data = base64.b64decode(doc["content_base64"], validate=True)
+        except (ValueError, TypeError):
+            errors.append(f"$.documents[{i}].content_base64: not valid base64")
+            continue
+        if not data:
+            errors.append(f"$.documents[{i}]: the file is empty")
+            continue
+        if len(data) > MAX_DOCUMENT_BYTES:
+            errors.append(f"$.documents[{i}]: larger than {MAX_DOCUMENT_BYTES // 1_000_000} MB")
+            continue
+        name = os.path.basename(doc["name"]).strip() or f"document-{i + 1}"
+        path = os.path.join(folder, f"{doc['kind']}-{name}")
+        stored.append(({"kind": doc["kind"], "name": name, "media_type": doc.get("media_type", ""),
+                        "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest(), "path": path}, data))
+    if errors:
+        return errors
+    os.makedirs(folder, exist_ok=True)
+    for meta, data in stored:
+        tmp = meta["path"] + ".tmp"
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, meta["path"])
+    request["documents"] = [meta for meta, _ in stored]
+    return []
 
 
 # stage -> (input check, run). Stages not listed are part of the contract but not built yet;
@@ -612,6 +656,8 @@ class Handler(BaseHTTPRequestHandler):
             errors.append(f"$.client: '{request['client']}' is not in clients.json")
         if callback_url(request["resume_url"]) is None:
             errors.append(f"$.resume_url: must start with N8N_PUBLIC_URL ({N8N_PUBLIC_URL or 'not set'})")
+        if not errors:
+            errors = store_documents(request)
         if errors:
             return self.reply(400, {"error": "request breaks the contract", "details": errors})
         request_id = request["request_id"]

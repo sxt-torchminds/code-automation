@@ -1,0 +1,579 @@
+"""
+End-to-end path tests for the CA workflows on the laptop stack (n8n + runner in simulation + Mailpit).
+
+    python n8n/tests/run_tests.py                 # every scenario (about 10 minutes; most run in parallel)
+    python n8n/tests/run_tests.py happy security  # only the named scenarios
+    CA_LAYOUT=single python n8n/tests/run_tests.py   # the same tests against CA – all-in-one
+
+Each scenario starts a real run through the Intake API, reads the real emails in Mailpit, opens and submits
+the real decision pages, replays real GitHub payloads, and checks the run's record in the data tables
+through the n8n API. Nothing is mocked inside n8n; the runner answers with its simulation (no AI, no cost).
+
+Needs: the stack running, n8n/deploy.py done, secrets/n8n_api_key and secrets/ca_api_token.
+Standard library only. Secret values are never printed.
+"""
+import concurrent.futures as cf
+import hashlib
+import base64
+import html
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+import traceback
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timedelta, timezone
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(os.path.dirname(HERE))
+N8N = os.environ.get("N8N_URL", "http://localhost:5679")
+MAILPIT = os.environ.get("MAILPIT_URL", "http://localhost:8025")
+RUNNER_CONTAINER = os.environ.get("RUNNER_CONTAINER", "code-automation-runner-1")
+SPEC = os.path.join(ROOT, "templates", "examples", "FS-SAL-07-credit-limit.md")
+REPO = "sxt-torchminds/pilot-odoo20-addons"
+LAYOUT = os.environ.get("CA_LAYOUT", "split")                 # split: the five CA workflows; single: CA – all-in-one
+P = {"split": "ca", "single": "ca-all"}[LAYOUT]               # their web address prefix
+
+
+def secret(name):
+    with open(os.path.join(ROOT, "secrets", name), encoding="utf-8") as f:
+        return f.read().strip()
+
+
+API_KEY, CA_TOKEN = secret("n8n_api_key"), secret("ca_api_token")
+PRINT = threading.Lock()
+
+
+class Fail(AssertionError):
+    pass
+
+
+def check(cond, msg):
+    if not cond:
+        raise Fail(msg)
+
+
+# ---------------------------------------------------------------- HTTP
+
+def http(method, url, body=None, headers=None, form=None, timeout=60):
+    data = None
+    h = dict(headers or {})
+    if form is not None:
+        data = urllib.parse.urlencode(form).encode()
+        h["Content-Type"] = "application/x-www-form-urlencoded"
+    elif body is not None:
+        data = json.dumps(body).encode()
+        h["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, method=method, headers=h)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, r.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode("utf-8", errors="replace")
+
+
+def api(method, path, body=None, query=None):
+    url = f"{N8N}/api/v1{path}" + ("?" + urllib.parse.urlencode(query) if query else "")
+    code, text = http(method, url, body, {"X-N8N-API-KEY": API_KEY, "Accept": "application/json"})
+    if code >= 300:
+        raise RuntimeError(f"n8n API {method} {path}: HTTP {code} {text[:300]}")
+    return json.loads(text) if text else None
+
+
+TABLE_IDS = {}
+
+
+def table_id(name):
+    if not TABLE_IDS:
+        for t in api("GET", "/data-tables", query={"limit": 250})["data"]:
+            TABLE_IDS[t["name"]] = t["id"]
+    return TABLE_IDS[name]
+
+
+def rows(tname, **eq):
+    flt = {"type": "and", "filters": [{"columnName": k, "condition": "eq", "value": v} for k, v in eq.items()]}
+    out, cursor = [], None
+    while True:
+        q = {"limit": 250, "filter": json.dumps(flt), "sortBy": "id:asc"}
+        if cursor:
+            q["cursor"] = cursor
+        page = api("GET", f"/data-tables/{table_id(tname)}/rows", query=q)
+        out += page["data"]
+        cursor = page.get("nextCursor")
+        if not cursor:
+            return out
+
+
+def run_row(run_id):
+    r = rows("ca_runs", run_id=run_id)
+    return r[0] if r else None
+
+
+def events(run_id):
+    return rows("ca_run_events", run_id=run_id)
+
+
+def settings():
+    return api("GET", f"/data-tables/{table_id('ca_settings')}/rows", query={"limit": 1})["data"][0]
+
+
+def set_settings(**values):
+    s = settings()
+    api("PATCH", f"/data-tables/{table_id('ca_settings')}/rows/update", {
+        "filter": {"type": "and", "filters": [{"columnName": "id", "condition": "eq", "value": s["id"]}]},
+        "data": values})
+
+
+# ---------------------------------------------------------------- runs, mail, decisions
+
+def spec_doc(kind="FS", path=SPEC, name=None):
+    with open(path, "rb") as f:
+        raw = f.read()
+    return {"kind": kind, "name": name or os.path.basename(path), "media_type": "text/markdown",
+            "content_base64": base64.b64encode(raw).decode()}, hashlib.sha256(raw).hexdigest()
+
+
+def start(mode, project, **over):
+    doc, _ = spec_doc()
+    body = {"client": "pilot", "project": project, "category": "enhancement", "priority": "normal",
+            "base_branch": "main", "mode": mode, "requested_by": "requester@code-automation.test", "documents": [doc]}
+    body.update(over)
+    code, text = http("POST", f"{N8N}/webhook/{P}/runs", body, {"X-CA-Token": CA_TOKEN})
+    check(code == 202, f"intake answered {code}: {text[:300]}")
+    return json.loads(text)["run_id"]
+
+
+def wait_for(run_id, want, timeout=300, what=None):
+    """Waits until the run's status equals want (or matches it, if want is a function)."""
+    end, last = time.time() + timeout, None
+    while time.time() < end:
+        row = run_row(run_id)
+        last = row and row.get("status")
+        if row and (want(row) if callable(want) else last == want):
+            return row
+        if row and row.get("finished_at") and not callable(want) and last != want:
+            raise Fail(f"{run_id}: expected status '{want}', but the run finished as '{last}': {row.get('summary')}")
+        time.sleep(3)
+    raise Fail(f"{run_id}: no status '{what or want}' within {timeout} s (last: {last})")
+
+
+def mails(run_id, contains=""):
+    q = f'subject:"[{run_id}]"'
+    res = json.loads(http("GET", f"{MAILPIT}/api/v1/search?" + urllib.parse.urlencode({"query": q, "limit": 200}))[1])
+    msgs = [m for m in res.get("messages", []) if contains in m["Subject"]]
+    return sorted(msgs, key=lambda m: m["Created"])
+
+
+def mail_html(msg):
+    return json.loads(http("GET", f"{MAILPIT}/api/v1/message/{msg['ID']}")[1])["HTML"]
+
+
+def decision_link(run_id, gate, nth=-1, reminder=False):
+    """The decision link of the latest email for this gate (gate emails carry the gate in their link)."""
+    end = time.time() + 60
+    while time.time() < end:
+        found = []
+        for m in mails(run_id):
+            if ("] Reminder ·" in m["Subject"]) != reminder:
+                continue
+            for href in re.findall(r'href="([^"]+/webhook/' + P + r'/decision\?[^"]+)"', mail_html(m)):
+                href = html.unescape(href)
+                if f"gate={gate}&" in href:
+                    found.append((m, href))
+        if found and (nth < 0 and len(found) >= -nth or nth >= 0 and len(found) > nth):
+            return found[nth]
+        time.sleep(2)
+    raise Fail(f"{run_id}: no {'reminder' if reminder else 'gate'} email for {gate}")
+
+
+def decide(run_id, gate, fields, nth=-1, expect=200):
+    msg, link = decision_link(run_id, gate, nth)
+    code, page = http("GET", link)
+    check(code == 200, f"{run_id}: decision page for {gate} answered {code}")
+    check("<form" in page and "Code automation" in page, f"{run_id}: decision page for {gate} has no form")
+    q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(link).query))
+    code, page = http("POST", link.split("?")[0], form={**q, **fields})
+    check(code == expect, f"{run_id}: answering {gate} gave {code}, expected {expect}: {strip(page)[:300]}")
+    return link, page
+
+
+def strip(page):
+    return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", page))).replace("\xa0", " ")
+
+
+def kinds(run_id):
+    return [(e["kind"], e.get("stage") or "", e.get("gate") or "", e.get("outcome") or "") for e in events(run_id)]
+
+
+def github(event, payload):
+    return http("POST", f"{N8N}/webhook/{P}/test/github", payload, {"X-CA-Token": CA_TOKEN, "X-GitHub-Event": event})
+
+
+def pr_payload(run_id, action, merged=False, repo=REPO, branch=None):
+    return {"action": action, "repository": {"full_name": repo}, "sender": {"login": "dev-b"},
+            "pull_request": {"html_url": f"https://github.com/{repo}/pull/1", "merged": merged,
+                             "merged_by": {"login": "dev-b"} if merged else None,
+                             "head": {"ref": branch or f"run/{run_id}"}}}
+
+
+def review_payload(run_id, state, body):
+    p = pr_payload(run_id, "submitted")
+    p["review"] = {"state": state, "body": body, "user": {"login": "dev-c"}}
+    return p
+
+
+def to_gate5_and_done(run_id, keep=("M2",)):
+    """From Gate 5 open: keep the named lessons (M2 edited), reject the rest, wait for done."""
+    wait_for(run_id, "waiting: Gate 5")
+    fields = {}
+    for cid in ("M1", "M2"):
+        fields[f"{cid}__decision"] = "Keep" if cid in keep else "Reject"
+        fields[f"{cid}__level"] = "client" if cid == "M1" else "global"
+        fields[f"{cid}__statement"] = ("In Odoo 16 views use <tree>, not <list> (edited by the curator)."
+                                       if cid == "M2" else "Pilot client: credit limit is per company.")
+    decide(run_id, "gate5", fields)
+    return wait_for(run_id, "done")
+
+
+def close(run_id):
+    """Ends a test run that waits at Gate 1 or Gate 3 (approve, then close the pull request), so no test run stays open."""
+    row = wait_for(run_id, lambda r: r["status"] in ("waiting: Gate 1", "waiting: Gate 3"), what="Gate 1 or Gate 3")
+    if row["status"] == "waiting: Gate 1":
+        decide(run_id, "gate1", {"decision": "Approve", "comment": ""})
+        wait_for(run_id, "waiting: Gate 3")
+    decide(run_id, "gate3", {"outcome": "Closed without merging", "comment": "End of test."})
+    wait_for(run_id, "closed: not merged")
+
+
+# ---------------------------------------------------------------- scenarios
+
+def t_happy():
+    """All gates by the decision pages: questions-free path, Gate 4 released, one lesson kept (edited)."""
+    run = start("sim-pass", "Happy path")
+    started = mails(run, "Your run has started")
+    check(started, "no 'run started' email")
+    wait_for(run, "waiting: Gate 1")
+    decide(run, "gate1", {"decision": "Approve", "comment": "Looks right."})
+    wait_for(run, "waiting: Gate 3")
+    _, page = decide(run, "gate3", {"outcome": "Merged", "comment": ""})
+    check("Thank you" in page, "no confirmation page")
+    wait_for(run, "waiting: Gate 4")
+    decide(run, "gate4", {"outcome": "Released", "defects": "0", "comment": ""})
+    row = to_gate5_and_done(run)
+    check(row["gate1"].startswith("approved") and "merged" in row["gate3"] and "released" in row["gate4"], f"gate columns: {row}")
+    check(row["gate2"].startswith("passed"), f"gate2: {row['gate2']}")
+    check(row["rounds_analyse"] == 1 and row["rounds_build"] == 1, "rounds")
+    check(row["pr_url"] and row["branch"] == f"run/{run}" and row["commit"], "branch/pr/commit")
+    check(not row["gate_token"] and not row["pending_gate"], "token not cleared")
+    mem = rows("ca_memory_decisions", run_id=run)
+    check(sorted((m["candidate_id"], m["decision"]) for m in mem) == [("M1", "rejected"), ("M2", "kept, edited")], f"memory {mem}")
+    check(any(k[0] == "stage sent" and k[1] == "remember" for k in kinds(run)), "remember not sent")
+    remember = [e for e in events(run) if e["kind"] == "stage result" and e["stage"] == "remember"]
+    check(remember and remember[-1]["outcome"] == "done", "remember result")
+    done = mails(run, "The run is complete")
+    check(done, "no done email")
+    body = strip(mail_html(done[-1]))
+    check("M2 (global, edited)" in body and "Gate 4" in body, "done email lacks lessons or decisions")
+    # the document arrived intact on the runner
+    _, sha = spec_doc()
+    out = subprocess.run(["docker", "exec", RUNNER_CONTAINER, "sh", "-c", f"sha256sum /work/{run}/spec/FS-*"],
+                         capture_output=True, text=True).stdout
+    check(sha in out, f"document checksum on the runner does not match ({out.strip()[:80]})")
+    return run
+
+
+def t_questions_reject():
+    """Questions at analyse, answers loop, Gate 1 reject with comment, round counting."""
+    run = start("sim-questions", "Questions and Gate 1 reject")
+    wait_for(run, "waiting: Questions")
+    decide(run, "questions", {"answers": "1. Per company.\n2. Block the confirmation."})
+    wait_for(run, "waiting: Gate 1")
+    msg, _ = decision_link(run, "gate1")
+    check("Answers taken into account" in strip(mail_html(msg)), "answers not echoed in the spec draft")
+    decide(run, "gate1", {"decision": "Reject", "comment": ""}, expect=400)          # comment required
+    decide(run, "gate1", {"decision": "Reject", "comment": "Add a test for zero limits."})
+    wait_for(run, lambda r: r["status"] == "waiting: Gate 1" and r["rounds_analyse"] == 2, what="Gate 1, round 2")
+    msg, _ = decision_link(run, "gate1")
+    check("Add a test for zero limits." in strip(mail_html(msg)), "Gate 1 feedback not sent to analyse")
+    decide(run, "gate1", {"decision": "Approve", "comment": ""})
+    wait_for(run, "waiting: Gate 3")
+    decide(run, "gate3", {"outcome": "Closed without merging", "comment": "Superseded."})
+    row = wait_for(run, "closed: not merged")
+    check(row["rounds_analyse"] == 2 and row["gate1"].count("|") == 1, f"rounds/gate1: {row['rounds_analyse']} {row['gate1']}")
+    check(mails(run, "closed at Gate 3"), "no closed email")
+
+
+def t_build_loops():
+    """Questions at build, Gate 3 changes requested, Gate 4 UAT failed, every lesson rejected."""
+    run = start("sim-build-questions", "Build loops")
+    wait_for(run, "waiting: Gate 1")
+    decide(run, "gate1", {"decision": "Approve", "comment": ""})
+    wait_for(run, "waiting: Questions")
+    decide(run, "questions", {"answers": "Use the partner's company."})
+    wait_for(run, "waiting: Gate 3")
+    decide(run, "gate3", {"outcome": "Changes requested", "comment": ""}, expect=400)
+    decide(run, "gate3", {"outcome": "Changes requested", "comment": "Rename the field."})
+    wait_for(run, lambda r: r["status"] == "waiting: Gate 3" and r["rounds_build"] == 2, what="Gate 3, build round 2")
+    decide(run, "gate3", {"outcome": "Merged", "comment": ""})
+    wait_for(run, "waiting: Gate 4")
+    decide(run, "gate4", {"outcome": "UAT failed", "defects": "2", "comment": "Limit ignored for credit notes."})
+    wait_for(run, lambda r: r["status"] == "waiting: Gate 3" and r["rounds_build"] == 3, what="Gate 3, build round 3")
+    builds = [e for e in events(run) if e["kind"] == "stage result" and e["stage"] == "build" and e["outcome"] == "done"]
+    check(len(builds) == 3, f"expected 3 builds, got {len(builds)}")
+    decide(run, "gate3", {"outcome": "Merged", "comment": ""})
+    wait_for(run, "waiting: Gate 4")
+    decide(run, "gate4", {"outcome": "Released", "defects": "0", "comment": ""})
+    wait_for(run, "waiting: Gate 5")
+    row = to_gate5_and_done(run, keep=())
+    check("rejected" in row["summary"], f"summary: {row['summary']}")
+    check("UAT failed" in row["gate4"] and "UAT defects: 2" in row["gate4"], f"gate4 record: {row['gate4']}")
+
+
+def t_round_limit():
+    """A fourth spec round fails the run (max_rounds 3)."""
+    run = start("sim-pass", "Round limit")
+    for i in range(3):
+        wait_for(run, lambda r, i=i: r["status"] == "waiting: Gate 1" and r["rounds_analyse"] == i + 1, what=f"Gate 1 round {i + 1}")
+        decide(run, "gate1", {"decision": "Reject", "comment": f"Round {i + 1}: not yet."})
+    row = wait_for(run, "failed: analyse")
+    check("after 3 rounds" in row["summary"], row["summary"])
+    check(mails(run, "stopped at the analyse stage"), "no failure email")
+
+
+def t_gate2_fail():
+    run = start("sim-gate2-fail", "Gate 2 failure")
+    wait_for(run, "waiting: Gate 1")
+    decide(run, "gate1", {"decision": "Approve", "comment": ""})
+    row = wait_for(run, "failed: Gate 2")
+    check(row["gate2"].startswith("failed") and "FAILED" in row["gate2"], row["gate2"])
+    body = strip(mail_html(mails(run, "failed Gate 2")[-1]))
+    check("failing checks" in body, "failure email lacks the failing checks")
+
+
+def t_retry():
+    """Review fails (retryable): retry works in one run; stop ends the other."""
+    a = start("sim-review-retry", "Retry then pass")
+    b = start("sim-review-retry", "Retry then stop")
+    for run in (a, b):
+        wait_for(run, "waiting: Gate 1")
+        decide(run, "gate1", {"decision": "Approve", "comment": ""})
+        wait_for(run, "waiting: Retry")
+    decide(a, "retry", {"decision": "Retry"})
+    wait_for(a, "waiting: Gate 3")
+    sends = [e for e in events(a) if e["kind"] == "stage sent" and e["stage"] == "review"]
+    check([e["request_id"] for e in sends] == [f"{a}-review-1", f"{a}-review-2"], f"review attempts {sends}")
+    decide(a, "gate3", {"outcome": "Closed without merging", "comment": ""})
+    wait_for(a, "closed: not merged")
+    decide(b, "retry", {"decision": "Stop"})
+    row = wait_for(b, "failed: review")
+    check("Stopped at the retry gate" in row["summary"], row["summary"])
+
+
+def t_slow():
+    """No result within the stage's wait limit: the retry gate opens; a retry works; the late result is ignored."""
+    run = start("sim-slow", "No result in time")
+    wait_for(run, "waiting: Retry", timeout=300)
+    row = run_row(run)
+    check("no result" in row["summary"].lower(), row["summary"])
+    decide(run, "retry", {"decision": "Retry"})
+    wait_for(run, "waiting: Gate 1", timeout=200)
+    time.sleep(100)                                           # the first attempt's late result arrives meanwhile
+    row = run_row(run)
+    check(row["status"] == "waiting: Gate 1", f"late result changed the run: {row['status']}")
+    close(run)
+
+
+def t_live_refused():
+    """Live mode on the laptop: the runner has no real stages yet, so the run fails with a clear reason."""
+    run = start("live", "Live mode refused")
+    row = wait_for(run, "failed: analyse", timeout=180)
+    check("501" in row["summary"] and "refused" in row["summary"], row["summary"])
+    check(mails(run, "stopped at the analyse stage"), "no failure email")
+
+
+def t_security():
+    """Links work once, forged/old links fail, the API needs its token and checks the request."""
+    code, _ = http("POST", f"{N8N}/webhook/{P}/runs", {"client": "pilot"})
+    check(code in (401, 403), f"intake without a token answered {code}")
+    code, _ = http("POST", f"{N8N}/webhook/{P}/runs", {"client": "pilot"}, {"X-CA-Token": "wrong"})
+    check(code in (401, 403), f"intake with a wrong token answered {code}")
+    code, text = http("POST", f"{N8N}/webhook/{P}/runs", {"client": "acme", "project": "x", "category": "bug",
+                                                          "mode": "sim-pass", "base_branch": "../etc",
+                                                          "documents": [{"kind": "FS", "name": "../a.exe", "content_base64": ""}]},
+                      {"X-CA-Token": CA_TOKEN})
+    check(code == 400, f"invalid request answered {code}")
+    errors = json.loads(text)["errors"]
+    check(len(errors) >= 5, f"expected every problem listed, got {errors}")
+    run = start("sim-pass", "Security")
+    wait_for(run, "waiting: Gate 1")
+    _, link = decision_link(run, "gate1")
+    forged = re.sub(r"token=[0-9a-f]+", "token=" + "0" * 40, link)
+    check(http("GET", forged)[0] == 410, "a forged token was accepted")
+    check(http("GET", link.replace("gate=gate1", "gate=gate3"))[0] == 410, "a link for another gate was accepted")
+    row = run_row(run)
+    code, _ = http("POST", row["resume_url"], {"gate": "gate1", "decision": "Approve"})
+    check(code in (401, 403), f"the resume URL without the gate credential answered {code}")
+    check(run_row(run)["status"] == "waiting: Gate 1", "the run moved without a decision")
+    decide(run, "gate1", {"decision": "Approve", "comment": ""})
+    check(http("GET", link)[0] == 410, "a used link still works")
+    q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(link).query))
+    check(http("POST", link.split("?")[0], form={**q, "decision": "Reject", "comment": "again"})[0] == 410, "a used link was accepted twice")
+    wait_for(run, "waiting: Gate 3")
+    decide(run, "gate3", {"outcome": "Merged", "comment": ""})
+    wait_for(run, "waiting: Gate 4")
+    decide(run, "gate4", {"outcome": "Released", "defects": "x", "comment": ""}, expect=400)
+    decide(run, "gate4", {"outcome": "Released", "defects": "0", "comment": ""})
+    wait_for(run, "waiting: Gate 5")
+    # a lesson that holds client data cannot be kept as global
+    _, page = decide(run, "gate5", {"M1__decision": "Keep", "M1__level": "global", "M1__statement": "x",
+                                    "M2__decision": "Keep", "M2__level": "global", "M2__statement": "y"}, expect=400)
+    check("cannot be global" in page, "sensitive lesson accepted as global")
+    to_gate5_and_done(run, keep=("M1", "M2"))
+    mem = {m["candidate_id"]: m for m in rows("ca_memory_decisions", run_id=run)}
+    check(mem["M1"]["final_level"] == "client" and mem["M1"]["sensitive"] is True, f"M1 {mem.get('M1')}")
+
+
+def t_github():
+    """Gate 3 through GitHub events (replayed): ignored events, changes requested, merge."""
+    run = start("sim-github", "GitHub events")
+    wait_for(run, "waiting: Gate 1")
+    decide(run, "gate1", {"decision": "Approve", "comment": ""})
+    wait_for(run, "waiting: Gate 3")
+    msg, _ = decision_link(run, "gate3")
+    check("peer review" in strip(mail_html(msg)), "Gate 3 email is not the GitHub version")
+    for name, ev, payload, reason in [
+        ("wrong repo", "pull_request", pr_payload(run, "closed", True, repo="someone/else"), "not a client repo"),
+        ("not a run branch", "pull_request", pr_payload(run, "closed", True, branch="feature/x"), "not a run branch"),
+        ("unknown run", "pull_request", pr_payload("R-20000101-1", "closed", True), "not found"),
+        ("approved review", "pull_request_review", review_payload(run, "approved", "LGTM"), "does not decide"),
+    ]:
+        code, text = github(ev, payload)
+        check(code == 200 and "ignored" in text and reason in text, f"{name}: {code} {text[:200]}")
+    check(run_row(run)["status"] == "waiting: Gate 3", "an ignored event moved the run")
+    code, text = github("pull_request_review", review_payload(run, "changes_requested", "Please add a docstring."))
+    check(code == 200 and "resumed" in text, f"changes requested: {code} {text[:200]}")
+    wait_for(run, lambda r: r["status"] == "waiting: Gate 3" and r["rounds_build"] == 2, what="Gate 3 again")
+    check("Please add a docstring." in run_row(run)["gate3"], "GitHub comment not recorded")
+    code, text = github("pull_request", pr_payload(run, "closed", True))
+    check("resumed" in text, f"merge: {text[:200]}")
+    wait_for(run, "waiting: Gate 4")
+    code, text = github("pull_request", pr_payload(run, "closed", True))
+    check("ignored" in text and "not waiting at Gate 3" in text, f"late event: {text[:200]}")
+    check(any(k[0] == "github event ignored" for k in kinds(run)), "ignored event not logged")
+    decide(run, "gate4", {"outcome": "Released", "defects": "1", "comment": "One minor defect."})
+    to_gate5_and_done(run)
+    check("dev-b" in run_row(run)["gate3"], "GitHub actor not recorded")
+
+
+def t_stopped():
+    """A run stopped by hand in n8n: the next answer finds it, marks it stopped and logs it."""
+    run = start("sim-pass", "Stopped by hand")
+    row = wait_for(run, "waiting: Gate 1")
+    api("POST", f"/executions/{row['execution_id']}/stop")
+    time.sleep(3)
+    _, page = decide(run, "gate1", {"decision": "Approve", "comment": ""}, expect=409)
+    check("stopped in n8n" in page, strip(page)[:200])
+    row = wait_for(run, "stopped", timeout=60)
+    check(row["finished_at"] and not row["gate_token"], "stopped run still has an open gate")
+    check(any(k[0] == "run finished" and k[3] == "stopped" for k in kinds(run)), "stop not logged")
+
+
+def t_large_spec():
+    """A large technical spec draft (about 240 KB) renders in the email and on the page."""
+    run = start("sim-pass", "Large spec [large-spec]")
+    wait_for(run, "waiting: Gate 1")
+    msg, link = decision_link(run, "gate1")
+    check(len(mail_html(msg)) > 200_000, "the email does not carry the whole draft")
+    code, page = http("GET", link)
+    check(code == 200 and len(page) > 200_000, f"page {code} {len(page)}")
+    close(run)
+
+
+def t_reminders():
+    """A gate older than reminder_hours gets one reminder, then at most one a day."""
+    run = start("sim-pass", "Gate reminders")
+    wait_for(run, "waiting: Gate 1")
+    since = datetime.fromisoformat(run_row(run)["pending_since"].replace("Z", "+00:00"))
+    remind = lambda h: http("POST", f"{N8N}/webhook/{P}/admin/reminders",
+                            {"as_of": (since + timedelta(hours=h)).isoformat()}, {"X-CA-Token": CA_TOKEN})
+    remind(10)
+    time.sleep(8)
+    check(not mails(run, "] Reminder ·"), "a reminder came too early")
+    remind(49)
+    _, link = decision_link(run, "gate1", reminder=True)
+    remind(60)
+    time.sleep(8)
+    check(len(mails(run, "] Reminder ·")) == 1, "a second reminder within 24 hours")
+    remind(74)
+    end = time.time() + 30
+    while len(mails(run, "] Reminder ·")) < 2 and time.time() < end:
+        time.sleep(2)
+    check(len(mails(run, "] Reminder ·")) == 2, "no reminder after 24 more hours")
+    check(sum(k[0] == "reminder sent" for k in kinds(run)) == 2, "reminders not logged")
+    check(http("GET", link)[0] == 200, "the reminder link does not work")
+    close(run)
+
+
+def t_expiry():
+    """A gate nobody answers expires: the link says so and the run closes as expired."""
+    old = settings().get("gate_expiry_hours")
+    set_settings(gate_expiry_hours=0.01)                           # 36 seconds
+    try:
+        run = start("sim-pass", "Expiry")
+        wait_for(run, "waiting: Gate 1")
+    finally:
+        set_settings(gate_expiry_hours=old or 336)
+    _, link = decision_link(run, "gate1")
+    time.sleep(40)
+    code, page = http("GET", link)
+    check(code == 410 and "expired" in page, f"expired link answered {code}")
+    row = wait_for(run, "expired: Gate 1", timeout=180)
+    check(row["finished_at"], "not finished")
+    check(mails(run, "Nobody answered Gate 1"), "no expiry email")
+
+
+SCENARIOS = {f.__name__[2:]: f for f in [t_happy, t_questions_reject, t_build_loops, t_round_limit, t_gate2_fail,
+                                         t_retry, t_slow, t_live_refused, t_security, t_github, t_stopped,
+                                         t_large_spec, t_reminders, t_expiry]}
+ALONE = {"expiry"}     # changes a setting, so it runs after the others
+
+
+def run_one(name):
+    t0 = time.time()
+    try:
+        SCENARIOS[name]()
+        result = ("PASS", "")
+    except Fail as e:
+        result = ("FAIL", str(e))
+    except Exception as e:  # noqa: BLE001
+        result = ("ERROR", f"{e.__class__.__name__}: {e}\n{traceback.format_exc(limit=3)}")
+    with PRINT:
+        print(f"{result[0]:5}  {name:18} {time.time() - t0:6.0f} s  {result[1][:400]}", flush=True)
+    return name, result
+
+
+def main():
+    names = sys.argv[1:] or list(SCENARIOS)
+    unknown = [n for n in names if n not in SCENARIOS]
+    if unknown:
+        raise SystemExit(f"unknown scenario(s): {', '.join(unknown)}; known: {', '.join(SCENARIOS)}")
+    print(f"Running {len(names)} scenario(s) against {N8N} ({LAYOUT} layout: /webhook/{P}/...)")
+    results = []
+    with cf.ThreadPoolExecutor(max_workers=8) as pool:
+        results += pool.map(run_one, [n for n in names if n not in ALONE])
+    results += [run_one(n) for n in names if n in ALONE]
+    left = [r["run_id"] for r in rows("ca_runs") if not r.get("finished_at") and r.get("requested_by") == "requester@code-automation.test"]
+    if left:
+        print(f"Test runs still open (a failed scenario left them): {', '.join(left)}")
+    failed = [n for n, (s, _) in results if s != "PASS"]
+    print(f"\n{len(results) - len(failed)} passed, {len(failed)} failed" + (f": {', '.join(failed)}" if failed else ""))
+    sys.exit(1 if failed else 0)
+
+
+if __name__ == "__main__":
+    main()

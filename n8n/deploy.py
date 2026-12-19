@@ -1,0 +1,247 @@
+"""
+Deploys the CA workflows to an n8n instance: data tables, settings, credentials, workflows, publishing.
+
+    python n8n/deploy.py                       # laptop (default): n8n at http://localhost:5679, container n8n-local-n8n-1
+    python n8n/deploy.py --target server --url https://n8n.example.com --container n8n
+    python n8n/deploy.py --check               # only report what would change
+    python n8n/deploy.py --layout single       # CA – all-in-one: the same parts on one canvas (for comparison)
+
+Safe to run again at any time (idempotent):
+  * Data tables and columns are created when missing, never dropped or retyped. Existing rows stay.
+  * Settings: a missing value gets its default; a value someone set is never overwritten.
+  * Credentials are created only when missing, with fixed IDs (the workflows refer to them by ID). Their
+    values come from secrets/ files and are never printed.
+  * Workflows are imported with fixed IDs and published. CA – code run is not replaced while a run is
+    waiting in it (a waiting run would resume into the new version); --force overrides that.
+
+Needs: an n8n API key in secrets/n8n_api_key (n8n: Settings > n8n API > Create an API key), and docker
+access to the n8n container (for the n8n CLI). Standard library only.
+"""
+import argparse
+import json
+import os
+import secrets
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path.insert(0, HERE)
+import build_workflows as B  # noqa: E402
+
+SECRETS = os.path.join(ROOT, "secrets")
+# Publishing order: the error workflow first (the others name it), the code run before the workflows that wake it.
+ORDER = [("ca-error-alert", B.WF_ERROR), ("ca-code-run", B.WF_CODE_RUN), ("ca-decision", B.WF_DECISION),
+         ("ca-github-events", B.WF_GITHUB), ("ca-scheduler", B.WF_SCHEDULER)]
+RETIRED = ["caSetup000000001"]  # replaced by this script
+SINGLE = [("ca-all-in-one", B.WF_ALL_IN_ONE)]  # --layout single: one workflow, its own Error Trigger inside
+SETTING_DEFAULTS = {"max_rounds": 3, "gate_expiry_hours": 336, "reminder_hours": 48, "gate4_enabled": True}
+
+
+class Api:
+    def __init__(self, url, key):
+        self.base = url.rstrip("/") + "/api/v1"
+        self.key = key
+
+    def call(self, method, path, body=None, query=None, ok=(200, 201, 204)):
+        url = self.base + path + ("?" + urllib.parse.urlencode(query) if query else "")
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(url, data=data, method=method, headers={
+            "X-N8N-API-KEY": self.key, "Accept": "application/json", "Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                raw = r.read()
+                return json.loads(raw) if raw else None
+        except urllib.error.HTTPError as e:
+            if e.code in ok:
+                return None
+            raise SystemExit(f"n8n API {method} {path} failed: HTTP {e.code} {e.read()[:500].decode(errors='replace')}")
+
+    def all(self, path, query=None):
+        out, cursor = [], None
+        while True:
+            q = dict(query or {}, limit=250)
+            if cursor:
+                q["cursor"] = cursor
+            page = self.call("GET", path, query=q)
+            items = page.get("data", page) if isinstance(page, dict) else page
+            out += items
+            cursor = page.get("nextCursor") if isinstance(page, dict) else None
+            if not cursor:
+                return out
+
+
+def read_secret(name, create=False):
+    path = os.path.join(SECRETS, name)
+    if not os.path.exists(path):
+        if not create:
+            return None
+        os.makedirs(SECRETS, exist_ok=True)
+        with open(path, "w", encoding="utf-8", newline="\n") as f:
+            f.write(secrets.token_urlsafe(32) + "\n")
+        print(f"  created secrets/{name} (random; value not shown)")
+    with open(path, encoding="utf-8") as f:
+        return f.read().strip()
+
+
+def docker(container, args, stdin=None):
+    r = subprocess.run(["docker", "exec", "-i", container, *args], input=stdin, capture_output=True)
+    if r.returncode:
+        raise SystemExit(f"docker exec {' '.join(args[:2])} failed: {r.stderr.decode(errors='replace')[-800:]}")
+    return r.stdout.decode(errors="replace")
+
+
+def put_file(container, path, content):
+    docker(container, ["sh", "-c", f"umask 077 && mkdir -p {os.path.dirname(path)} && cat > {path}"],
+           stdin=content.encode("utf-8"))
+
+
+# ---------------------------------------------------------------- steps
+
+def tables(api, check):
+    print("Data tables")
+    existing = {t["name"]: t for t in api.all("/data-tables")}
+    ids = {}
+    for name, cols in B.TABLES.items():
+        t = existing.get(name)
+        if not t:
+            print(f"  {name}: create with {len(cols)} columns")
+            if not check:
+                t = api.call("POST", "/data-tables", {"name": name, "columns": [{"name": c, "type": ty} for c, ty in cols]})
+        else:
+            have = {c["name"]: c["type"] for c in api.call("GET", f"/data-tables/{t['id']}/columns")}
+            missing = [(c, ty) for c, ty in cols if c not in have]
+            wrong = [f"{c} is {have[c]}, expected {ty}" for c, ty in cols if c in have and have[c] != ty]
+            for w in wrong:
+                print(f"  {name}: WARNING column {w} (left as it is)")
+            print(f"  {name}: " + (f"add {', '.join(c for c, _ in missing)}" if missing else "up to date"))
+            if not check:
+                for c, ty in missing:
+                    api.call("POST", f"/data-tables/{t['id']}/columns", {"name": c, "type": ty})
+        ids[name] = t["id"] if t else None
+    return ids
+
+
+def settings(api, ids, check, n8n_url):
+    print("Settings (ca_settings)")
+    tid = ids.get("ca_settings")
+    if not tid:
+        print("  created with the table: defaults are set on the next run")
+        return
+    rows = api.call("GET", f"/data-tables/{tid}/rows", query={"limit": 10}).get("data", [])
+    repos = ";".join(f"{k}={v}" for k, v in B.client_repos().items())
+    if not rows:
+        row = {"approver_email": "approver@code-automation.test", "sender_email": "code-automation@code-automation.test",
+               "n8n_url": n8n_url, "curator_email": "", "github_repos": repos, **SETTING_DEFAULTS}
+        print(f"  add the settings row (approver {row['approver_email']}; edit it for real use)")
+        if not check:
+            api.call("POST", f"/data-tables/{tid}/rows", {"data": [row], "returnType": "count"})
+        return
+    if len(rows) > 1:
+        print(f"  WARNING {len(rows)} settings rows; the workflows use the first one")
+    row = rows[0]
+    fill = {k: v for k, v in {**SETTING_DEFAULTS, "curator_email": row.get("approver_email"), "github_repos": repos}.items()
+            if row.get(k) in (None, "") and v not in (None, "")}
+    print("  " + (f"fill {', '.join(f'{k}={v}' for k, v in fill.items())}" if fill else "complete"))
+    if fill and not check:
+        api.call("PATCH", f"/data-tables/{tid}/rows/update", {
+            "filter": {"type": "and", "filters": [{"columnName": "id", "condition": "eq", "value": row["id"]}]},
+            "data": fill})
+
+
+def credentials(api, container, target, check):
+    print("Credentials")
+    have = {c["id"]: c for c in api.all("/credentials")}
+    wanted = [(B.CODE_RUNNER, None), (B.GATE_MAIL, None), (B.GATE_DECISION, None), (B.CA_API, "ca_api_token")]
+    if target == "server":
+        wanted.append((B.GITHUB_API, "github_webhook_token"))
+    todo = []
+    for cred, secret_file in wanted:
+        (ctype, c), = cred.items()
+        if c["id"] in have:
+            print(f"  {c['name']}: present")
+            continue
+        if not secret_file:
+            raise SystemExit(f"  {c['name']} (id {c['id']}) is missing: create it as described in n8n/README.md")
+        print(f"  {c['name']}: create (id {c['id']})")
+        todo.append((ctype, c, secret_file))
+    if check or not todo:
+        return
+    payload = []
+    for ctype, c, secret_file in todo:
+        value = read_secret(secret_file, create=secret_file == "ca_api_token")
+        if not value:
+            raise SystemExit(f"  secrets/{secret_file} is missing (a GitHub token with admin:repo_hook on the client repos)")
+        data = {"name": "X-CA-Token", "value": value} if ctype == "httpHeaderAuth" else {"accessToken": value, "server": "https://api.github.com"}
+        payload.append({"id": c["id"], "name": c["name"], "type": ctype, "data": data})
+    put_file(container, "/tmp/ca-deploy/credentials.json", json.dumps(payload))
+    try:
+        docker(container, ["n8n", "import:credentials", "--input=/tmp/ca-deploy/credentials.json"])
+    finally:
+        docker(container, ["rm", "-rf", "/tmp/ca-deploy"])
+
+
+def workflows(api, container, target, check, force, layout):
+    print("Workflows")
+    order, runner_wf = (ORDER, B.WF_CODE_RUN) if layout == "split" else (SINGLE, B.WF_ALL_IN_ONE)
+    known = {w["id"]: w for w in api.all("/workflows")}
+    waiting = api.all("/executions", {"workflowId": runner_wf, "status": "waiting"}) if runner_wf in known else []
+    if waiting and not force:
+        raise SystemExit(f"  {known[runner_wf]['name']} has {len(waiting)} waiting run(s) (executions "
+                         f"{', '.join(str(e['id']) for e in waiting)}). Finish or stop them first, or use --force.")
+    for key, wid in order:
+        print(f"  {key}: {'replace' if wid in known else 'create'} and publish")
+    for wid in RETIRED if layout == "split" else []:
+        if wid in known and not known[wid].get("isArchived"):
+            print(f"  {known[wid]['name']}: archive (replaced by deploy.py)")
+    if check:
+        return
+    folder = os.path.join(HERE, "workflows", target)
+    for key, wid in order:
+        with open(os.path.join(folder, f"{key}.json"), encoding="utf-8") as f:
+            content = f.read()
+        if wid in known and known[wid].get("active"):
+            api.call("POST", f"/workflows/{wid}/unpublish", ok=(200, 400))
+        put_file(container, f"/tmp/ca-deploy/{key}.json", content)
+        docker(container, ["n8n", "import:workflow", f"--input=/tmp/ca-deploy/{key}.json"])
+    docker(container, ["rm", "-rf", "/tmp/ca-deploy"])
+    for key, wid in order:
+        api.call("POST", f"/workflows/{wid}/publish")
+        print(f"  {key}: published")
+    for wid in RETIRED if layout == "split" else []:
+        if wid in known and not known[wid].get("isArchived"):
+            if known[wid].get("active"):
+                api.call("POST", f"/workflows/{wid}/unpublish", ok=(200, 400))
+            api.call("POST", f"/workflows/{wid}/archive")
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--target", choices=["laptop", "server"], default="laptop")
+    p.add_argument("--url", default="http://localhost:5679", help="n8n address for the API (and the default n8n_url setting)")
+    p.add_argument("--container", default="n8n-local-n8n-1")
+    p.add_argument("--layout", choices=["split", "single"], default="split",
+                   help="split: the five CA workflows (default); single: CA – all-in-one")
+    p.add_argument("--check", action="store_true", help="report only, change nothing")
+    p.add_argument("--force", action="store_true", help="replace CA – code run even while runs wait in it")
+    a = p.parse_args()
+    key = read_secret("n8n_api_key")
+    if not key:
+        raise SystemExit("secrets/n8n_api_key is missing. In n8n: Settings > n8n API > Create an API key, "
+                         "then save the key in that file (one line).")
+    api = Api(a.url, key)
+    print(f"Deploying the {a.target} build ({a.layout} layout) to {a.url}" + (" (check only)" if a.check else ""))
+    ids = tables(api, a.check)
+    if not a.check:
+        ids = {t["name"]: t["id"] for t in api.all("/data-tables") if t["name"] in B.TABLES}
+    settings(api, ids, a.check, a.url)
+    credentials(api, a.container, a.target, a.check)
+    workflows(api, a.container, a.target, a.check, a.force, a.layout)
+    print("Done." if not a.check else "Check finished; nothing was changed.")
+
+
+if __name__ == "__main__":
+    main()

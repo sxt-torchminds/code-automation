@@ -10,7 +10,7 @@
     "contract_version": { "const": "1" },
     "request_id": { "type": "string" },
     "run_id": { "type": "string" },
-    "stage": { "enum": ["ping", "analyse", "build", "review", "retro"] },
+    "stage": { "enum": ["ping", "analyse", "build", "review", "retro", "remember"] },
     "status": {
       "enum": ["done", "needs_input", "failed"],
       "description": "done: go on to the next gate. needs_input: a human must answer 'questions', then n8n sends the stage again. failed: see 'error'."
@@ -42,13 +42,47 @@
       "type": "object",
       "description": "Gate 2 automated checks: name to {\"ok\": true|false, \"summary\": \"...\"}."
     },
+    "commit": {
+      "type": ["string", "null"],
+      "maxLength": 64,
+      "description": "Last commit the stage made (build: on the run branch; remember: in the memory repo)."
+    },
+    "files_changed": {
+      "type": "array",
+      "maxItems": 500,
+      "items": { "type": "string", "maxLength": 500 },
+      "description": "Paths changed by the stage, relative to the repository root."
+    },
+    "session_id": {
+      "type": ["string", "null"],
+      "maxLength": 200,
+      "description": "Agent session of the stage. A later stage can continue it (input.resume_session); the run record links to its transcript."
+    },
+    "report": {
+      "type": ["string", "null"],
+      "maxLength": 100000,
+      "description": "Markdown run report of the stage, for the run report and the pull request description."
+    },
     "memory_candidates": {
       "type": "array",
-      "description": "Lessons proposed for the client memory repo (Gate 5)."
+      "maxItems": 20,
+      "description": "Lessons proposed for the client's memory (retro stage, Gate 5).",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "statement", "level"],
+        "properties": {
+          "id": { "type": "string", "pattern": "^[A-Za-z0-9-]{1,20}$" },
+          "statement": { "type": "string", "maxLength": 2000, "description": "The lesson, as it would be stored." },
+          "evidence": { "type": "string", "maxLength": 2000, "description": "Where it comes from: run, file or document." },
+          "level": { "enum": ["global", "client", "project"], "description": "Suggested level. Global holds no client data." },
+          "sensitive": { "type": "boolean", "description": "True when the statement holds client data; such a lesson can never be global." }
+        }
+      }
     },
     "details": {
       "type": "object",
-      "description": "Stage-specific extra data. ping: {\"reply\": \"pong\", \"delay_seconds\": n}. analyse: {\"module\", \"ts_draft\", \"acceptance_criteria\"}. retro: {\"ts_asbuilt\"}. Simulated results carry \"simulated\": true."
+      "description": "Stage-specific extra data. ping: {\"reply\": \"pong\", \"delay_seconds\": n}. analyse: {\"module\", \"ts_draft\", \"acceptance_criteria\", \"documents\": [{kind, name, bytes, sha256}]}. retro: {\"ts_asbuilt\", \"release_notes\"}. remember: {\"entries\": n}. Simulated results carry \"simulated\": true."
     },
     "error": {
       "type": "object",

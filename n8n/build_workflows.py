@@ -1,12 +1,17 @@
 """
-Builds the code-automation n8n workflows (n8n/workflows/*.json) from code.
+Builds the code-automation n8n workflows from code.
 
-    python n8n/build_workflows.py
+    python n8n/build_workflows.py              # writes n8n/workflows/laptop/ and n8n/workflows/server/
 
-Why from code: the four CA workflows share one email and page design, one set of data-table columns
-and fixed IDs. Building them here keeps those consistent and makes every change reviewable in git.
-After building, import the files into n8n (see n8n/README.md). A quick experiment in the n8n editor is
-fine, but port the change back here before committing, or the next build overwrites it.
+Why from code: the CA workflows share one email and page design, one set of data-table columns, one state
+machine and fixed IDs. Building them here keeps those consistent and makes every change reviewable in git.
+Deploy with n8n/deploy.py (see n8n/README.md). An experiment in the n8n editor is fine, but port it back
+here: the next deploy overwrites it.
+
+The two targets differ only in what cannot be the same:
+  laptop: GitHub cannot reach the laptop, so the GitHub Trigger is disabled and a token-protected replay
+          webhook takes its place (used by the automated tests); the intake form defaults to a test mode.
+  server: the GitHub Trigger is enabled and the replay webhook disabled; the intake form defaults to Live.
 
 Standard library only. n8n version this targets: 2.48 (node versions are pinned per node below).
 """
@@ -15,36 +20,120 @@ import os
 import uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-OUT = os.path.join(HERE, "workflows")
+ROOT = os.path.dirname(HERE)
 
 # ---------------------------------------------------------------- identities
 # Fixed IDs, so links between workflows and re-imports behave the same on every n8n instance.
-WF_CODE_RUN, WF_DECISION, WF_ERROR, WF_SETUP = ("caCodeRun0000001", "caDecision000001", "caErrorAlert0001",
-                                                "caSetup000000001")
-# Credentials (n8n/README.md: "Credentials"). Names must match; IDs are those of this n8n instance.
+WF_CODE_RUN = "caCodeRun0000001"
+WF_DECISION = "caDecision000001"
+WF_ERROR = "caErrorAlert0001"
+WF_GITHUB = "caGithubEvents01"
+WF_SCHEDULER = "caScheduler00001"
+# Credentials (n8n/README.md). Names must match; IDs are fixed, deploy.py creates the ones that are missing.
 CODE_RUNNER = {"httpHeaderAuth": {"id": "abZknKDWb14Aa1J5", "name": "Code runner"}}
 GATE_DECISION = {"httpHeaderAuth": {"id": "caGateDecision01", "name": "Gate decision"}}
 GATE_MAIL = {"smtp": {"id": "caGateMail000001", "name": "Gate mail"}}
+CA_API = {"httpHeaderAuth": {"id": "caApiToken000001", "name": "CA API"}}
+GITHUB_API = {"githubApi": {"id": "caGithubApi00001", "name": "GitHub webhooks"}}
 
 RUNNER_URL = "http://runner:8000/stage"
-DECISION_PATH = "ca/decision"
-INTAKE_PATH = "ca-new-run"
+WF_ALL_IN_ONE = "caAllInOne000001"
+# Two layouts of the same design (n8n/README.md, "Layouts"):
+#   split:  five workflows, one per entry point (the standard layout)
+#   single: CA – all-in-one, every entry point on one canvas (for comparison)
+# Both run side by side on one n8n, so each has its own web addresses; both use the same data tables.
+LAYOUTS = {
+    "split": {"prefix": "ca", "intake": "ca-new-run", "code_run": WF_CODE_RUN},
+    "single": {"prefix": "ca-all", "intake": "ca-all-new-run", "code_run": WF_ALL_IN_ONE},
+}
+
+
+def use_layout(name):
+    """Points the path and ID globals the builders read at the given layout."""
+    global DECISION_PATH, INTAKE_PATH, INTAKE_API_PATH, REPLAY_PATH, REMINDERS_PATH, CODE_RUN_ID
+    L = LAYOUTS[name]
+    DECISION_PATH = f"{L['prefix']}/decision"
+    INTAKE_PATH = L["intake"]
+    INTAKE_API_PATH = f"{L['prefix']}/runs"
+    REPLAY_PATH = f"{L['prefix']}/test/github"
+    REMINDERS_PATH = f"{L['prefix']}/admin/reminders"
+    CODE_RUN_ID = L["code_run"]
+
+
+use_layout("split")
 RUN = "$('New run').first().json"
+MAX_DOC_MB = 10
 
-SIM_OPTIONS = ["Every stage succeeds", "Analyse asks questions first", "Build fails Gate 2", "Review stage fails"]
+# Run modes. "live" runs the real stages; every other mode is a test scenario answered by the runner's
+# simulation (no AI, no cost). The machine in "Next step" decides what each stage attempt simulates.
+MODES = [
+    ("live", "Live: the real agent (costs money)"),
+    ("sim-pass", "Test: every stage succeeds"),
+    ("sim-questions", "Test: analyse asks questions first"),
+    ("sim-build-questions", "Test: build asks a question"),
+    ("sim-gate2-fail", "Test: build fails Gate 2"),
+    ("sim-review-retry", "Test: review fails once, a retry works"),
+    ("sim-slow", "Test: analyse gives no result in time"),
+    ("sim-github", "Test: Gate 3 through GitHub events"),
+]
+STAGE_WAIT_MINUTES = {"analyse": 40, "build": 130, "review": 55, "retro": 30, "remember": 20}
 
-RUNS_COLUMNS = [("run_id", "string"), ("client", "string"), ("project", "string"), ("category", "string"),
-                ("mode", "string"), ("status", "string"), ("stage", "string"), ("requested_by", "string"),
-                ("approver", "string"), ("fs_file", "string"), ("ts_file", "string"),
-                ("rounds_analyse", "number"), ("rounds_build", "number"), ("gate1", "string"),
-                ("gate2", "string"), ("gate3", "string"), ("gate5", "string"), ("branch", "string"),
-                ("pr_url", "string"), ("summary", "string"), ("cost_usd", "number"),
-                ("pending_gate", "string"), ("gate_token", "string"), ("gate_page", "string"),
-                ("resume_url", "string"), ("n8n_execution", "string"), ("started_at", "date"),
-                ("finished_at", "date")]
-SETTINGS_COLUMNS = [("approver_email", "string"), ("sender_email", "string"), ("n8n_url", "string"),
-                    ("max_rounds", "number")]
-COLTYPE = dict(RUNS_COLUMNS + SETTINGS_COLUMNS)
+# ---------------------------------------------------------------- data tables (deploy.py creates and migrates them)
+TABLES = {
+    "ca_runs": [
+        ("run_id", "string"), ("client", "string"), ("project", "string"), ("category", "string"),
+        ("priority", "string"), ("mode", "string"), ("base_branch", "string"), ("status", "string"),
+        ("stage", "string"), ("requested_by", "string"), ("approver", "string"), ("curator", "string"),
+        ("fs_file", "string"), ("ts_file", "string"), ("documents", "string"),
+        ("rounds_analyse", "number"), ("rounds_build", "number"),
+        ("gate1", "string"), ("gate2", "string"), ("gate3", "string"), ("gate4", "string"), ("gate5", "string"),
+        ("branch", "string"), ("pr_url", "string"), ("commit", "string"), ("session_id", "string"),
+        ("summary", "string"), ("cost_usd", "number"),
+        ("pending_gate", "string"), ("gate_token", "string"), ("gate_page", "string"), ("resume_url", "string"),
+        ("pending_since", "date"), ("gate_expires_at", "date"), ("reminded_at", "date"),
+        ("n8n_execution", "string"), ("execution_id", "string"), ("started_at", "date"), ("finished_at", "date"),
+    ],
+    "ca_run_events": [
+        ("run_id", "string"), ("at", "date"), ("kind", "string"), ("stage", "string"), ("gate", "string"),
+        ("outcome", "string"), ("actor", "string"), ("detail", "string"), ("request_id", "string"),
+        ("session_id", "string"), ("cost_usd", "number"), ("execution_id", "string"),
+    ],
+    "ca_memory_decisions": [
+        ("run_id", "string"), ("client", "string"), ("project", "string"), ("candidate_id", "string"),
+        ("decision", "string"), ("statement", "string"), ("original_statement", "string"),
+        ("evidence", "string"), ("suggested_level", "string"), ("final_level", "string"),
+        ("sensitive", "boolean"), ("curator", "string"), ("decided_at", "date"),
+    ],
+    "ca_settings": [
+        ("approver_email", "string"), ("sender_email", "string"), ("n8n_url", "string"), ("max_rounds", "number"),
+        ("curator_email", "string"), ("gate_expiry_hours", "number"), ("reminder_hours", "number"),
+        ("gate4_enabled", "boolean"), ("github_repos", "string"),
+    ],
+}
+COLTYPE = {t: dict(cols) for t, cols in TABLES.items()}
+# ca_runs columns the state machine recomputes at every step (the row is a projection of the run's history)
+STATE_COLUMNS = ["status", "stage", "rounds_analyse", "rounds_build", "gate1", "gate2", "gate3", "gate4",
+                 "gate5", "branch", "pr_url", "commit", "session_id", "summary", "cost_usd", "pending_gate",
+                 "gate_token", "gate_page", "resume_url", "pending_since", "gate_expires_at", "reminded_at",
+                 "finished_at"]
+
+
+def client_repos():
+    """client key -> 'owner/repo' of its code repository (no secrets are read)."""
+    for name in ("clients.json", "clients.example.json"):
+        path = os.path.join(ROOT, "config", name)
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+            out = {}
+            for key, c in data.items():
+                url = c.get("code_repo", "").removesuffix(".git")
+                parts = url.split("github.com/")[-1].split("/")
+                if len(parts) >= 2:
+                    out[key] = f"{parts[0]}/{parts[1]}"
+            return out
+    return {}
+
 
 # ---------------------------------------------------------------- design (emails, pages, forms)
 # One palette for everything a person sees. Emails use inline styles (mail clients drop most CSS).
@@ -53,7 +142,7 @@ C = {"ink": "#111827", "muted": "#6b7280", "line": "#e5e7eb", "bg": "#f3f4f6", "
      "bad": "#b91c1c", "bad_soft": "#fef2f2", "warn": "#92400e", "warn_soft": "#fffbeb",
      "font": "-apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif"}
 
-# JavaScript shared by every node that renders an email or a page. Kept in one place here.
+# JavaScript shared by every node that renders an email or a page.
 LIB_JS = r"""
 // ---- shared rendering helpers (generated by n8n/build_workflows.py; same block in every CA node that renders HTML)
 const C = __PALETTE__;
@@ -97,13 +186,30 @@ const dataTable = (head, rows) => `<table role="presentation" cellpadding="0" ce
   + rows.map((r) => `<tr>${r.map((c) => `<td style="padding:8px 10px;border-bottom:1px solid ${C.line};vertical-align:top;color:${C.ink}">${c}</td>`).join('')}</tr>`).join('') + '</table>';
 const callout = (html, fg, bg) => `<div style="padding:12px 14px;border-radius:8px;background:${bg};color:${fg};font-size:14px;margin:0 0 16px">${html}</div>`;
 const button = (href, label) => `<a href="${esc(href)}" style="display:inline-block;background:${C.accent};color:#ffffff;text-decoration:none;font-weight:600;font-size:15px;padding:12px 22px;border-radius:8px">${esc(label)}</a>`;
+const link = (href, label) => `<a href="${esc(href)}" style="color:${C.accent}">${esc(label ?? href)}</a>`;
+const cap = (t) => String(t ?? '').replace(/^./, (c) => c.toUpperCase());
+// Dates from data tables may arrive as Date objects, ISO text or SQL text: one reader for all of them.
+function toDT(v) {
+  if (v === null || v === undefined || v === '') return null;
+  if (v instanceof Date) return DateTime.fromJSDate(v);
+  if (DateTime.isDateTime(v)) return v;
+  const s = String(v);
+  for (const parse of [DateTime.fromISO, DateTime.fromSQL, DateTime.fromRFC2822, DateTime.fromHTTP]) {
+    const d = parse(s, { zone: 'utc' });
+    if (d.isValid) return d;
+  }
+  const d = DateTime.fromJSDate(new Date(s));
+  return d.isValid ? d : null;
+}
+const when = (v) => { const d = toDT(v); return d ? d.setZone($now.zone).toFormat('d LLL yyyy, HH:mm') : ''; };
 const runFacts = (r) => factsTable([
   ['Run', `<strong>${esc(r.run_id)}</strong>`],
   ['Project', esc(r.project)],
   ['Client', esc(r.client)],
-  ['Category', esc(String(r.category ?? '').replace(/^./, (c) => c.toUpperCase()))],
+  ['Category', esc(cap(r.category))],
+  ['Priority', esc(cap(r.priority))],
   ['Requested by', esc(r.requested_by)],
-  ['Mode', r.mode === 'simulated' ? badge('Simulated: sample results, no AI', C.warn, C.warn_soft) : badge('Live', C.ok, C.ok_soft)],
+  ['Mode', r.mode === 'live' ? badge('Live', C.ok, C.ok_soft) : badge('Test: sample results, no AI, no cost', C.warn, C.warn_soft)],
 ]);
 // A whole email: brand bar, title, intro, facts, body, optional button, footer.
 function emailHtml({ preheader, kicker, title, intro, facts, body, cta, ctaNote, footer }) {
@@ -118,7 +224,7 @@ function emailHtml({ preheader, kicker, title, intro, facts, body, cta, ctaNote,
 <div style="font-size:22px;font-weight:600;line-height:1.3;margin:0 0 10px">${esc(title)}</div>
 <div style="font-size:15px;line-height:1.55;color:#374151;margin:0 0 18px">${intro}</div>
 </td></tr>
-<tr><td style="padding:0 28px"><div style="border-top:1px solid ${C.line};border-bottom:1px solid ${C.line};padding:10px 0">${facts}</div></td></tr>
+${facts ? `<tr><td style="padding:0 28px"><div style="border-top:1px solid ${C.line};border-bottom:1px solid ${C.line};padding:10px 0">${facts}</div></td></tr>` : ''}
 <tr><td style="padding:20px 28px 8px;font-size:14px;line-height:1.6;color:${C.ink}">${body}</td></tr>
 ${cta ? `<tr><td style="padding:8px 28px 4px">${cta}</td></tr><tr><td style="padding:8px 28px 0;font-size:13px;color:${C.muted}">${ctaNote ?? ''}</td></tr>` : ''}
 <tr><td style="padding:24px 28px 26px;font-size:12px;line-height:1.5;color:${C.muted}">${footer}</td></tr>
@@ -126,27 +232,27 @@ ${cta ? `<tr><td style="padding:8px 28px 4px">${cta}</td></tr><tr><td style="pad
 }
 const runFooter = (r, executionUrl) => `Run ${esc(r.run_id)} · sent by the code-automation framework`
   + (executionUrl ? ` · <a href="${esc(executionUrl)}" style="color:${C.muted}">open in n8n</a>` : '');
+const GATE_NAMES = { questions: 'Questions', gate1: 'Gate 1', gate2: 'Gate 2', gate3: 'Gate 3', gate4: 'Gate 4', gate5: 'Gate 5', retry: 'Retry' };
 """.replace("__PALETTE__", json.dumps(C))
 
-# JavaScript for nodes of CA – code run that need the run's history (decisions, rounds, cost).
+# Every run of a node in this execution, oldest first. Used by the state machine and the notices.
 HISTORY_JS = r"""
-// ---- run history (generated by n8n/build_workflows.py): every run of a node in this execution, oldest first
+// ---- run history (generated by n8n/build_workflows.py)
 function runsOf(name) {
   const out = [];
   if (!$(name).isExecuted) return out;
-  for (let r = 0; r < 100; r++) {
+  for (let r = 0; r < 500; r++) {
     let items;
     try { items = $(name).all(0, r); } catch (e) { break; }   // throws past the last run
     if (items && items.length) out.push(items[0].json);
   }
   return out;
 }
-const allDecisions = () => runsOf('Wait for decision').map((j) => j.body).filter(Boolean);
-const gateHistory = (gate) => allDecisions().filter((d) => d.gate === gate).map((d) => d.record).join(' | ');
-const roundsOf = (stage) => runsOf('Wait for ' + stage).length;
-const totalCost = () => Math.round(['analyse', 'build', 'review', 'retro']
-  .flatMap((s) => runsOf('Wait for ' + s)).reduce((sum, j) => sum + (Number(j.body?.cost_usd) || 0), 0) * 100) / 100;
-const GATE_NAMES = { questions: 'Questions', gate1: 'Gate 1', gate3: 'Gate 3', gate5: 'Gate 5' };
+const history = () => ({
+  steps: runsOf('Continue'),                                     // every transition the machine took
+  results: runsOf('Stage result').filter((r) => !r.stale),       // every stage result (or its absence)
+  decisions: runsOf('Decision received'),                         // every gate answer (or expiry)
+});
 """
 
 # Theme for the n8n intake form, through n8n's own form variables (stable across n8n upgrades).
@@ -205,8 +311,8 @@ def nid(wf, name):
 
 
 class WF:
-    def __init__(self, key, wid, name):
-        self.key, self.id, self.name = key, wid, name
+    def __init__(self, key, wid, name, target):
+        self.key, self.id, self.name, self.target = key, wid, name, target
         self.nodes, self.conn = [], {}
 
     def add(self, name, ntype, version, params, pos, **extra):
@@ -224,7 +330,46 @@ class WF:
         for a, b in zip(names, names[1:]):
             self.link(a, b)
 
-    def dump(self, settings):
+    def note(self, name, pos, text, width=420, height=200):
+        self.add(name, "n8n-nodes-base.stickyNote", 1, {"content": text, "width": width, "height": height}, pos)
+
+    def done(self, settings):
+        self.settings = settings
+        return self
+
+    def absorb(self, other, prefix, dx, dy):
+        """Copies another workflow's nodes into this one (single layout): names get the section prefix, every
+        reference to them ($('Name') in code and expressions, connections) follows, and positions shift."""
+        import copy
+        ren = {n["name"]: prefix + n["name"] for n in other.nodes}
+        order = sorted(ren, key=len, reverse=True)
+
+        def rewrite(v):
+            if isinstance(v, str):
+                for old in order:
+                    v = v.replace(f"$('{old}')", f"$('{ren[old]}')").replace(f'$("{old}")', f'$("{ren[old]}")')
+                return v
+            if isinstance(v, list):
+                return [rewrite(x) for x in v]
+            if isinstance(v, dict):
+                return {k: rewrite(x) for k, x in v.items()}
+            return v
+
+        for n in other.nodes:
+            m = copy.deepcopy(n)
+            old = n["name"]
+            m["name"] = ren[old]
+            m["parameters"] = rewrite(m["parameters"])
+            m["position"] = [n["position"][0] + dx, n["position"][1] + dy]
+            m["id"] = nid(f"{self.key}/{other.key}", old)
+            if "webhookId" in m:
+                m["webhookId"] = nid(f"{self.key}/{other.key}", old + "/webhook")
+            self.nodes.append(m)
+        for src, c in other.conn.items():
+            self.conn[ren[src]] = {"main": [[{**t, "node": ren[t["node"]]} for t in outs] for outs in c["main"]]}
+
+    def dump(self, settings=None):
+        settings = self.settings if settings is None else settings
         names = [n["name"] for n in self.nodes]
         assert len(names) == len(set(names)), "duplicate node names"
         for src, c in self.conn.items():
@@ -232,13 +377,26 @@ class WF:
             for outs in c["main"]:
                 for t in outs:
                     assert t["node"] in names, t["node"]
+        # n8n 2.x refuses to open a form whose later nodes include a Respond to Webhook node (every visit fails).
+        kinds = {n["name"]: n["type"] for n in self.nodes}
+        for form in [n for n in names if kinds[n] == "n8n-nodes-base.formTrigger"]:
+            seen, todo = set(), [form]
+            while todo:
+                for outs in self.conn.get(todo.pop(), {}).get("main", []):
+                    for t in outs:
+                        if t["node"] not in seen:
+                            seen.add(t["node"]); todo.append(t["node"])
+            bad = [n for n in seen if kinds[n] == "n8n-nodes-base.respondToWebhook"]
+            assert not bad, f"{self.name}: '{form}' leads to Respond to Webhook node(s) {bad}; n8n would refuse the form"
         data = {"id": self.id, "name": self.name, "nodes": self.nodes, "connections": self.conn,
                 "settings": {"executionOrder": "v1", **settings}, "active": False, "pinData": {}}
-        path = os.path.join(OUT, f"{self.key}.json")
+        folder = os.path.join(HERE, "workflows", self.target)
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, f"{self.key}.json")
         with open(path, "w", encoding="utf-8", newline="\n") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
             f.write("\n")
-        print(f"wrote {os.path.relpath(path)} ({len(self.nodes)} nodes)")
+        print(f"wrote {os.path.relpath(path, ROOT)} ({len([n for n in self.nodes if 'stickyNote' not in n['type']])} nodes)")
 
 
 # ---------------------------------------------------------------- node helpers
@@ -247,26 +405,39 @@ def table(name):
     return {"__rl": True, "mode": "name", "value": name}
 
 
-def mapping(values):
+def mapping(tname, values):
     schema = [{"id": k, "displayName": k, "required": False, "defaultMatch": False, "display": True,
-               "type": "dateTime" if COLTYPE[k] == "date" else COLTYPE[k], "canBeUsedToMatch": True,
+               "type": "dateTime" if COLTYPE[tname][k] == "date" else COLTYPE[tname][k], "canBeUsedToMatch": True,
                "readOnly": False, "removed": False} for k in values]
     return {"mappingMode": "defineBelow", "value": values, "matchingColumns": [], "schema": schema,
             "attemptToConvertTypes": False, "convertFieldsToString": False}
 
 
-def runs_update(wf, name, pos, values, run_id=f"={{{{ {RUN}.run_id }}}}"):
+def row_filter(column, value):
+    return {"conditions": [{"keyName": column, "condition": "eq", "keyValue": value}]}
+
+
+def runs_update(wf, name, pos, values, run_id=f"={{{{ {RUN}.run_id }}}}", **extra):
     return wf.add(name, "n8n-nodes-base.dataTable", 1.1, {
         "resource": "row", "operation": "update", "dataTableId": table("ca_runs"), "matchType": "allConditions",
-        "filters": {"conditions": [{"keyName": "run_id", "condition": "eq", "keyValue": run_id}]},
-        "columns": mapping(values), "options": {}}, pos)
+        "filters": row_filter("run_id", run_id), "columns": mapping("ca_runs", values), "options": {}}, pos, **extra)
 
 
-def runs_get(wf, name, pos, run_id):
+def runs_get(wf, name, pos, column, value):
     return wf.add(name, "n8n-nodes-base.dataTable", 1.1, {
         "resource": "row", "operation": "get", "dataTableId": table("ca_runs"), "matchType": "allConditions",
-        "filters": {"conditions": [{"keyName": "run_id", "condition": "eq", "keyValue": run_id}]},
-        "returnAll": False, "limit": 1}, pos, alwaysOutputData=True)
+        "filters": row_filter(column, value), "returnAll": False, "limit": 1}, pos, alwaysOutputData=True)
+
+
+def insert(wf, name, pos, tname, values, **extra):
+    return wf.add(name, "n8n-nodes-base.dataTable", 1.1, {
+        "resource": "row", "operation": "insert", "dataTableId": table(tname),
+        "columns": mapping(tname, values), "options": {}}, pos, **extra)
+
+
+def insert_events(wf, name, pos):
+    """Writes every input item as one row of ca_run_events (append-only: never updated, never deleted)."""
+    return insert(wf, name, pos, "ca_run_events", {k: f"={{{{ $json.{k} }}}}" for k, _ in TABLES["ca_run_events"]})
 
 
 def read_settings(wf, name, pos):
@@ -293,13 +464,11 @@ def filt(*conds):
             "conditions": list(conds), "combinator": "and"}
 
 
-def history_code(wf, name, pos, js, lib=False):
-    return code(wf, name, pos, js, lib=lib, history=True)
-
-
-def if_node(wf, name, pos, cond):
-    return wf.add(name, "n8n-nodes-base.if", 2.2, {"conditions": filt(cond), "looseTypeValidation": True,
-                                                   "options": {}}, pos)
+def if_true(wf, name, pos, expr, **extra):
+    """If node: output 0 when the expression is true, output 1 otherwise."""
+    return wf.add(name, "n8n-nodes-base.if", 2.2, {
+        "conditions": filt(condition(expr, "boolean", "true", single=True)), "looseTypeValidation": True,
+        "options": {}}, pos, **extra)
 
 
 def switch(wf, name, pos, left, keys, fallback=None):
@@ -310,154 +479,42 @@ def switch(wf, name, pos, left, keys, fallback=None):
                                                        "options": options}, pos)
 
 
-def set_node(wf, name, pos, fields):
-    return wf.add(name, "n8n-nodes-base.set", 3.4, {"assignments": {"assignments": [
-        {"id": str(uuid.uuid5(uuid.NAMESPACE_URL, name + k)), "name": k, "value": v, "type": "string"}
-        for k, v in fields.items()]}, "options": {}}, pos)
-
-
-def send_stage(wf, name, pos):
-    return wf.add(name, "n8n-nodes-base.httpRequest", 4.2, {
-        "method": "POST", "url": RUNNER_URL, "authentication": "genericCredentialType",
-        "genericAuthType": "httpHeaderAuth", "sendBody": True, "specifyBody": "json",
-        "jsonBody": "={{ JSON.stringify({ ...$json.request, resume_url: $execution.resumeUrl }) }}",
-        "options": {"timeout": 30000}}, pos, credentials=CODE_RUNNER, retryOnFail=True, maxTries=3,
-        waitBetweenTries=5000, onError="continueErrorOutput",
-        notes="Starts the stage on the runner (202 at once). Retrying is safe: the same request_id never "
-              "starts a second job. Refused or unreachable: the error output goes to Run failed.")
-
-
-def wait_stage(wf, name, pos, minutes):
-    return wf.add(name, "n8n-nodes-base.wait", 1.1, {
-        "resume": "webhook", "httpMethod": "POST", "incomingAuthentication": "headerAuth",
-        "limitWaitTime": True, "limitType": "afterTimeInterval", "resumeAmount": minutes,
-        "resumeUnit": "minutes", "options": {}}, pos, webhookId=nid(wf.key, name + "/webhook"),
-        credentials=CODE_RUNNER,
-        notes=f"Woken by the runner's result (X-Runner-Token checked). Wait limit {minutes} min = the stage's "
-              "time limit + call-back retries; past it the run fails with 'no result'.")
-
-
-def email_html(wf, name, pos, to, subject, html):
+def email(wf, name, pos, to, subject, html, from_expr):
     return wf.add(name, "n8n-nodes-base.emailSend", 2.1, {
-        "operation": "send", "fromEmail": f"={{{{ {RUN}.sender }}}}", "toEmail": to, "subject": subject,
+        "operation": "send", "fromEmail": from_expr, "toEmail": to, "subject": subject,
         "emailFormat": "html", "html": html, "options": {"appendAttribution": False}}, pos,
-        credentials=GATE_MAIL, webhookId=nid(wf.key, name + "/webhook"))
+        credentials=GATE_MAIL, webhookId=nid(wf.key, name + "/webhook"),
+        retryOnFail=True, maxTries=3, waitBetweenTries=5000)
 
 
-def prepare_js(stage, simulate_expr, extra=""):
-    return f"""
-// One {stage} attempt: the stage request (contract/request.schema.json). The HTTP node adds resume_url.
-const run = {RUN};
-const round = $runIndex + 1;
-const input = {{}};
-const decisions = allDecisions();
-const last = decisions[decisions.length - 1];
-{extra}
-return [{{ json: {{
-  stage: '{stage}',
-  round,
-  over_limit: round > run.max_rounds,
-  request: {{
-    contract_version: '1',
-    request_id: `${{run.run_id}}-{stage}-${{round}}`,
-    run_id: run.run_id,
-    client: run.client,
-    project: run.project,
-    category: run.category,
-    stage: '{stage}',
-    input,
-    simulate: {simulate_expr},
-  }},
-}} }}];
-"""
+def respond(wf, name, pos, body_expr, code_expr, content_type="text/html; charset=utf-8", kind="text"):
+    return wf.add(name, "n8n-nodes-base.respondToWebhook", 1.5, {
+        "respondWith": kind, "responseBody": body_expr,
+        "options": {"responseCode": code_expr, "responseHeaders": {"entries": [
+            {"name": "Content-Type", "value": content_type},
+            {"name": "Cache-Control", "value": "no-store"}, {"name": "X-Robots-Tag", "value": "noindex"},
+            {"name": "Referrer-Policy", "value": "no-referrer"}]}}}, pos)
 
 
-# ================================================================ CA – setup
-
-def build_setup():
-    wf = WF("ca-setup", WF_SETUP, "CA – setup")
-    wf.add("Run setup", "n8n-nodes-base.manualTrigger", 1, {}, (0, 0),
-           notes="Run once per n8n instance (laptop and server). Safe to run again: nothing is overwritten.")
-    for i, (tname, cols) in enumerate((("ca_runs", RUNS_COLUMNS), ("ca_settings", SETTINGS_COLUMNS))):
-        wf.add(f"Create {tname}", "n8n-nodes-base.dataTable", 1.1, {
-            "resource": "table", "operation": "create", "tableName": tname,
-            "columns": {"column": [{"name": c, "type": t} for c, t in cols]},
-            "options": {"createIfNotExists": True}}, (240 + 240 * i, 0))
-    read_settings(wf, "Read settings", (720, 0))
-    if_node(wf, "No settings yet?", (960, 0), condition("={{ $json.approver_email }}", "string", "empty", single=True))
-    wf.add("Insert default settings", "n8n-nodes-base.dataTable", 1.1, {
-        "resource": "row", "operation": "insert", "dataTableId": table("ca_settings"),
-        "columns": mapping({"approver_email": "approver@code-automation.test",
-                            "sender_email": "code-automation@code-automation.test",
-                            "n8n_url": "http://localhost:5679", "max_rounds": "={{ 3 }}"}),
-        "options": {}}, (1200, -100),
-        notes="Laptop defaults (Mailpit catches every address). On the server, edit the row in Data tables > "
-              "ca_settings: the real approver email, the sender address and the public n8n URL.")
-    wf.chain("Run setup", "Create ca_runs", "Create ca_settings", "Read settings", "No settings yet?")
-    wf.link("No settings yet?", "Insert default settings", 0)
-    wf.dump({})
+def webhook(wf, name, pos, path, method, response, auth=None, **extra):
+    params = {"httpMethod": method, "path": path, "responseMode": response, "options": {}}
+    kw = dict(extra)
+    if auth:
+        params["authentication"] = "headerAuth"
+        kw["credentials"] = auth
+    return wf.add(name, "n8n-nodes-base.webhook", 2.1, params, pos, webhookId=nid(wf.key, name + "/hook"), **kw)
 
 
-# ================================================================ CA – error alert
-
-def build_error():
-    wf = WF("ca-error-alert", WF_ERROR, "CA – error alert")
-    wf.add("Workflow failed", "n8n-nodes-base.errorTrigger", 1, {}, (0, 0),
-           notes="The error workflow of every CA workflow (Workflow settings > Error workflow).")
-    read_settings(wf, "Read settings", (240, 0))
-    code(wf, "Compose alert", (480, 0), """
-const e = $('Workflow failed').first().json;
-const s = $input.first().json;
-const body = callout(`<strong>${esc(e.workflow?.name)}</strong> stopped with an error. Any run it was handling is not closed in ca_runs; check the execution, then start the run again.`, C.bad, C.bad_soft)
-  + factsTable([
-    ['Workflow', esc(e.workflow?.name)],
-    ['Failed node', esc(e.execution?.lastNodeExecuted ?? 'unknown')],
-    ['Error', esc(e.execution?.error?.message ?? 'unknown')],
-    ['Time', esc($now.toFormat('yyyy-MM-dd HH:mm'))],
-  ]);
-return [{ json: {
-  to: s.approver_email || 'approver@code-automation.test',
-  from: s.sender_email || 'code-automation@code-automation.test',
-  subject: `[code-automation] Workflow failed: ${e.workflow?.name ?? 'unknown'}`,
-  html: emailHtml({
-    preheader: 'An n8n workflow of the framework stopped with an error.',
-    kicker: 'Alert', title: 'A workflow stopped with an error', intro: 'This needs a person to look at it.',
-    facts: '', body,
-    cta: e.execution?.url ? button(e.execution.url, 'Open the execution') : '',
-    footer: 'Sent by the code-automation framework (CA – error alert).',
-  }),
-} }];
-""", lib=True)
-    wf.add("Email the approver", "n8n-nodes-base.emailSend", 2.1, {
-        "operation": "send", "fromEmail": "={{ $json.from }}", "toEmail": "={{ $json.to }}",
-        "subject": "={{ $json.subject }}", "emailFormat": "html", "html": "={{ $json.html }}",
-        "options": {"appendAttribution": False}}, (720, 0), credentials=GATE_MAIL,
-        webhookId=nid("ca-error-alert", "mail/webhook"))
-    wf.chain("Workflow failed", "Read settings", "Compose alert", "Email the approver")
-    wf.dump({})
-
-
-# ================================================================ CA – decision (the approver's pages)
-
-def build_decision():
-    wf = WF("ca-decision", WF_DECISION, "CA – decision")
-    wf.add("Decision link", "n8n-nodes-base.webhook", 2.1, {
-        "multipleMethods": True, "httpMethod": ["GET", "POST"], "path": DECISION_PATH,
-        "responseMode": "responseNode", "options": {}}, (0, 200), webhookId=nid("ca-decision", "webhook"),
-        notes="GET: shows the decision page for the link in a gate email. POST: the approver's answer. "
-              "Each link carries a one-time token that the code run stored in ca_runs.")
-    runs_get(wf, "Find the run", (240, 100), "={{ $json.query.run }}")
-    runs_get(wf, "Find the run again", (240, 380), "={{ $json.body.run }}")
-
-    page_lib = r"""
-// ---- decision page (one HTML page; n8n serves it inside a sandbox, so it has no script)
+# The decision page (one HTML page; n8n serves webhook HTML inside a sandbox, so the page has no script)
+PAGE_JS = r"""
+// ---- decision page
 function pageHtml({ title, kicker, intro, run, contentHtml, formHtml, notice }) {
   return `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="robots" content="noindex"><title>${esc(title)} · Code automation</title>
 <style>
 *{box-sizing:border-box} body{margin:0;background:${C.bg};font-family:${C.font};color:${C.ink};line-height:1.55}
 .bar{background:${C.brand};color:#fff;padding:14px 24px;font-weight:600;font-size:15px}
-.wrap{max-width:760px;margin:28px auto;padding:0 16px}
+.wrap{max-width:780px;margin:28px auto;padding:0 16px}
 .card{background:${C.card};border:1px solid ${C.line};border-radius:12px;padding:28px 32px;margin-bottom:16px}
 .kicker{font-size:12px;font-weight:600;letter-spacing:.6px;text-transform:uppercase;color:${C.accent};margin-bottom:6px}
 h1{font-size:24px;margin:0 0 8px;font-weight:600} .intro{color:#374151;font-size:15px;margin:0 0 18px}
@@ -465,11 +522,13 @@ fieldset{border:0;padding:0;margin:0 0 18px} legend,label.field{display:block;fo
 .req{color:${C.bad}} .choices{display:flex;flex-wrap:wrap;gap:10px}
 .choice{display:flex;align-items:center;gap:8px;border:1px solid #d1d5db;border-radius:8px;padding:10px 16px;cursor:pointer;font-size:15px}
 .choice input{accent-color:${C.accent};width:16px;height:16px}
-textarea{width:100%;min-height:110px;border:1px solid #d1d5db;border-radius:8px;padding:10px 12px;font:inherit;font-size:15px;color:${C.ink}}
-textarea:focus{outline:2px solid ${C.accent};border-color:${C.accent}}
+textarea,input[type=number]{width:100%;border:1px solid #d1d5db;border-radius:8px;padding:10px 12px;font:inherit;font-size:15px;color:${C.ink}}
+textarea{min-height:110px} input[type=number]{max-width:160px}
+textarea:focus,input:focus{outline:2px solid ${C.accent};border-color:${C.accent}}
 .hint{font-size:13px;color:${C.muted};margin-top:6px}
-.lesson{border:1px solid ${C.line};border-radius:8px;padding:14px 16px;margin-bottom:12px}
-.lesson .text{margin:4px 0 6px} .lesson .ev{font-size:13px;color:${C.muted};margin-bottom:10px}
+.lesson{border:1px solid ${C.line};border-radius:10px;padding:16px 18px;margin-bottom:14px}
+.lesson h3{font-size:15px;margin:0 0 4px} .lesson .ev{font-size:13px;color:${C.muted};margin-bottom:12px}
+.lesson textarea{min-height:70px}
 button{font-family:inherit;background:${C.accent};color:#fff;border:0;border-radius:8px;padding:12px 24px;font-size:15px;font-weight:600;cursor:pointer}
 .foot{font-size:12px;color:${C.muted};text-align:center;margin:8px 0 32px}
 </style></head><body><div class="bar">Code automation</div><div class="wrap">
@@ -477,20 +536,24 @@ ${notice ?? ''}
 <div class="card"><div class="kicker">${esc(kicker)}</div><h1>${esc(title)}</h1><div class="intro">${intro}</div>${run ? runFacts(run) : ''}</div>
 ${contentHtml ? `<div class="card">${contentHtml}</div>` : ''}
 ${formHtml ? `<div class="card">${formHtml}</div>` : ''}
-<div class="foot">Code automation framework · decisions are recorded in the run log</div></div></body></html>`;
+<div class="foot">Code automation framework · every decision is recorded in the run log</div></div></body></html>`;
 }
+const radios = (name, options, value, required) => `<div class="choices">${options.map((o) =>
+  `<label class="choice"><input type="radio" name="${esc(name)}" value="${esc(o)}"${required ? ' required' : ''}${value === o ? ' checked' : ''}> ${esc(o)}</label>`).join('')}</div>`;
 function fieldHtml(f, values) {
-  const v = values?.[f.name] ?? '';
+  const v = values?.[f.name] ?? f.value ?? '';
   const star = f.required ? ' <span class="req">*</span>' : '';
-  if (f.type === 'radio') {
-    return `<fieldset><legend>${esc(f.label)}${star}</legend><div class="choices">${f.options.map((o) =>
-      `<label class="choice"><input type="radio" name="${esc(f.name)}" value="${esc(o)}"${f.required ? ' required' : ''}${v === o ? ' checked' : ''}> ${esc(o)}</label>`).join('')}</div>${f.hint ? `<div class="hint">${esc(f.hint)}</div>` : ''}</fieldset>`;
-  }
+  const hint = f.hint ? `<div class="hint">${esc(f.hint)}</div>` : '';
+  if (f.type === 'radio') return `<fieldset><legend>${esc(f.label)}${star}</legend>${radios(f.name, f.options, v, f.required)}${hint}</fieldset>`;
+  if (f.type === 'number') return `<label class="field" for="${esc(f.name)}">${esc(f.label)}${star}</label><input type="number" min="0" step="1" id="${esc(f.name)}" name="${esc(f.name)}" value="${esc(v)}"${f.required ? ' required' : ''}>${hint}<div style="height:16px"></div>`;
   if (f.type === 'lesson') {
-    return `<div class="lesson"><strong>${esc(f.name)}</strong> · ${esc(f.level)}<div class="text">${esc(f.text)}</div><div class="ev">Evidence: ${esc(f.evidence)}</div><div class="choices">${['Keep', 'Reject'].map((o) =>
-      `<label class="choice"><input type="radio" name="${esc(f.name)}" value="${o}" required${v === o ? ' checked' : ''}> ${o}</label>`).join('')}</div></div>`;
+    const val = (k, d) => values?.[`${f.name}__${k}`] ?? d;
+    return `<div class="lesson"><h3>${esc(f.name)} ${f.sensitive ? badge('Holds client data', C.warn, C.warn_soft) : ''}</h3><div class="ev">Evidence: ${esc(f.evidence || 'not given')} · Suggested level: ${esc(f.level)}</div>
+<fieldset><legend>Decision <span class="req">*</span></legend>${radios(`${f.name}__decision`, ['Keep', 'Reject'], val('decision', ''), true)}</fieldset>
+<label class="field" for="${esc(f.name)}__statement">Wording (edit before keeping, if needed)</label><textarea id="${esc(f.name)}__statement" name="${esc(f.name)}__statement">${esc(val('statement', f.statement))}</textarea><div style="height:12px"></div>
+<fieldset><legend>Level</legend>${radios(`${f.name}__level`, ['global', 'client', 'project'], val('level', f.level), true)}<div class="hint">Global lessons are shared with every client, so they must hold no client data.</div></fieldset></div>`;
   }
-  return `<label class="field" for="${esc(f.name)}">${esc(f.label)}${star}</label><textarea id="${esc(f.name)}" name="${esc(f.name)}" placeholder="${esc(f.placeholder ?? '')}"${f.required ? ' required' : ''}>${esc(v)}</textarea>${f.hint ? `<div class="hint">${esc(f.hint)}</div>` : ''}<div style="height:16px"></div>`;
+  return `<label class="field" for="${esc(f.name)}">${esc(f.label)}${star}</label><textarea id="${esc(f.name)}" name="${esc(f.name)}" placeholder="${esc(f.placeholder ?? '')}"${f.required ? ' required' : ''}>${esc(v)}</textarea>${hint}<div style="height:16px"></div>`;
 }
 function decisionForm(q, gatePage, values) {
   return `<form method="post" action="">
@@ -500,84 +563,201 @@ ${gatePage.fields.map((f) => fieldHtml(f, values)).join('')}
 }
 const invalidPage = () => ({ code: 410, html: pageHtml({ kicker: 'Link not valid', title: 'This link can no longer be used',
   intro: 'Each decision link works once. This one was already used, or a newer email replaced it. Use the link in the latest email for this run.' }) });
-const linkValid = (row, q) => !!(row && row.run_id && q.token && row.gate_token && q.token === row.gate_token && q.gate === row.pending_gate);
+const expiredPage = () => ({ code: 410, html: pageHtml({ kicker: 'Link expired', title: 'This decision link has expired',
+  intro: 'The time to decide has passed, so the run was closed as expired. The requester and the approver were told by email. Start a new run if the change is still needed.' }) });
+// A link is valid when its token matches the one the run stored for its open gate (compared in constant time).
+function sameToken(a, b) {
+  a = String(a ?? ''); b = String(b ?? '');
+  if (!a || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+const linkValid = (row, q) => !!(row && row.run_id && row.pending_gate && q.gate === row.pending_gate && sameToken(q.token, row.gate_token));
+// A link of a gate that expired (the run then closed and cleared its token) says so, instead of 'not valid'.
+const expiredRun = (row, q) => !!(row?.status && q?.gate && row.status === `expired: ${GATE_NAMES[q.gate] ?? ''}`);
+const linkExpired = (row) => { const d = toDT(row?.gate_expires_at); return !!(d && d.toMillis() < Date.now()); };
 """
-    code(wf, "Show the decision page", (480, 100), onError="continueErrorOutput", js=page_lib + r"""
+
+
+# ================================================================ CA – error alert
+
+def build_error(target):
+    wf = WF("ca-error-alert", WF_ERROR, "CA – error alert", target)
+    wf.add("Workflow failed", "n8n-nodes-base.errorTrigger", 1, {}, (0, 0),
+           notes="The error workflow of every CA workflow (Workflow settings > Error workflow). Must be published.")
+    read_settings(wf, "Read settings", (240, 0))
+    runs_get(wf, "Find the run", (480, 0), "execution_id", "={{ String($('Workflow failed').first().json.execution?.id ?? 'none') }}")
+    code(wf, "Compose alert", (720, 0), """
+// An n8n workflow of the framework crashed. If it was running a code run, that run is closed as failed in
+// ca_runs (so the record never says 'analysing' forever) and the alert names it.
+const e = $('Workflow failed').first().json;
+const s = $('Read settings').first().json;
+const row = $input.first().json;
+const open = !!(row?.run_id && !row.finished_at);
+const body = callout(`<strong>${esc(e.workflow?.name)}</strong> stopped with an error.${open ? ` Run <strong>${esc(row.run_id)}</strong> was closed as failed; start it again once the cause is fixed.` : ''}`, C.bad, C.bad_soft)
+  + factsTable([
+    ['Workflow', esc(e.workflow?.name)],
+    ['Run', open ? esc(row.run_id) : 'none'],
+    ['Failed node', esc(e.execution?.lastNodeExecuted ?? 'unknown')],
+    ['Error', esc(e.execution?.error?.message ?? 'unknown')],
+    ['Time', esc(when($now.toISO()))],
+  ]);
+const to = [...new Set([s.approver_email, open ? row.requested_by : ''].filter(Boolean))].join(', ');
+return [{ json: {
+  open, run_id: open ? row.run_id : '',
+  reason: `The workflow ${e.workflow?.name ?? ''} stopped with an error in node ${e.execution?.lastNodeExecuted ?? 'unknown'}: ${e.execution?.error?.message ?? 'unknown'}`.slice(0, 2000),
+  to: to || 'approver@code-automation.test',
+  from: s.sender_email || 'code-automation@code-automation.test',
+  subject: `[code-automation] Workflow failed: ${e.workflow?.name ?? 'unknown'}${open ? ' · run ' + row.run_id : ''}`,
+  html: emailHtml({
+    preheader: 'An n8n workflow of the framework stopped with an error.',
+    kicker: 'Alert', title: 'A workflow stopped with an error', intro: 'This needs a person to look at it.',
+    facts: '', body,
+    cta: e.execution?.url ? button(e.execution.url, 'Open the execution') : '',
+    footer: 'Sent by the code-automation framework (CA – error alert).',
+  }),
+} }];
+""", lib=True)
+    email(wf, "Email the alert", (960, 0), "={{ $json.to }}", "={{ $json.subject }}", "={{ $json.html }}",
+          "={{ $json.from }}")
+    if_true(wf, "Was a run open?", (1200, 0), "={{ $('Compose alert').first().json.open }}")
+    a = "$('Compose alert').first().json"
+    runs_update(wf, "Close the run as failed", (1440, -80), {
+        "status": "failed: workflow error", "summary": f"={{{{ {a}.reason }}}}", "pending_gate": "",
+        "gate_token": "", "gate_page": "", "finished_at": "={{ $now.toISO() }}"}, run_id=f"={{{{ {a}.run_id }}}}")
+    insert(wf, "Log the failure", (1680, -80), "ca_run_events", {
+        "run_id": f"={{{{ {a}.run_id }}}}", "at": "={{ $now.toISO() }}", "kind": "run finished",
+        "outcome": "failed: workflow error", "actor": "n8n", "detail": f"={{{{ {a}.reason }}}}",
+        "execution_id": "={{ String($('Workflow failed').first().json.execution?.id ?? '') }}"})
+    wf.chain("Workflow failed", "Read settings", "Find the run", "Compose alert", "Email the alert", "Was a run open?")
+    wf.chain("Was a run open?", "Close the run as failed", "Log the failure")
+    return wf.done({})
+
+
+# ================================================================ CA – decision (the approver's pages)
+
+def build_decision(target):
+    wf = WF("ca-decision", WF_DECISION, "CA – decision", target)
+    wf.add("Decision link", "n8n-nodes-base.webhook", 2.1, {
+        "multipleMethods": True, "httpMethod": ["GET", "POST"], "path": DECISION_PATH,
+        "responseMode": "responseNode", "options": {}}, (0, 200), webhookId=nid("ca-decision", "webhook"),
+        notes="GET: shows the decision page for the link in a gate email. POST: the answer. Each link carries a "
+              "one-time token that the code run stored in ca_runs; it also expires with the gate.")
+    runs_get(wf, "Find the run", (240, 100), "run_id", "={{ $json.query.run }}")
+    runs_get(wf, "Find the run again", (240, 380), "run_id", "={{ $json.body.run }}")
+
+    code(wf, "Show the decision page", (480, 100), onError="continueErrorOutput", lib=True, js=PAGE_JS + r"""
 const q = $('Decision link').first().json.query ?? {};
 const row = $input.first().json;
-if (!linkValid(row, q)) return [{ json: invalidPage() }];
+if (!linkValid(row, q)) return [{ json: expiredRun(row, q) ? expiredPage() : invalidPage() }];
+if (linkExpired(row)) return [{ json: expiredPage() }];
 const gatePage = JSON.parse(row.gate_page);
 return [{ json: { code: 200, html: pageHtml({ kicker: gatePage.kicker, title: gatePage.title, intro: gatePage.intro, run: row,
   contentHtml: gatePage.content_html, formHtml: decisionForm(q, gatePage) }) } }];
-""", lib=True)
-    code(wf, "Check the answer", (480, 380), onError="continueErrorOutput", js=page_lib + r"""
+""")
+    code(wf, "Check the answer", (480, 380), onError="continueErrorOutput", lib=True, js=PAGE_JS + r"""
 const b = $('Decision link').first().json.body ?? {};
 const row = $input.first().json;
-if (!linkValid(row, b)) return [{ json: { ok: false, ...invalidPage() } }];
+if (!linkValid(row, b)) return [{ json: { ok: false, ...(expiredRun(row, b) ? expiredPage() : invalidPage()) } }];
+if (linkExpired(row)) return [{ json: { ok: false, ...expiredPage() } }];
 const gatePage = JSON.parse(row.gate_page);
+const val = (k) => String(b[k] ?? '').trim();
 const errors = [];
+const answer = { gate: b.gate, decided_at: $now.toISO(), actor: gatePage.recipient, source: 'decision page' };
+const lessons = [];
 for (const f of gatePage.fields) {
-  const v = String(b[f.name] ?? '').trim();
-  const needed = f.required || (f.required_if && f.required_if.values.includes(b[f.required_if.field]));
-  if (needed && !v) errors.push(f.type === 'lesson' ? `Choose Keep or Reject for ${f.name}.` : `${f.label} is required${f.required_if && !f.required ? ' for this choice' : ''}.`);
+  if (f.type === 'lesson') {
+    const decision = val(`${f.name}__decision`), statement = val(`${f.name}__statement`), level = val(`${f.name}__level`) || f.level;
+    if (!['Keep', 'Reject'].includes(decision)) errors.push(`${f.name}: choose Keep or Reject.`);
+    if (decision === 'Keep' && !statement) errors.push(`${f.name}: the wording cannot be empty when you keep it.`);
+    if (!['global', 'client', 'project'].includes(level)) errors.push(`${f.name}: choose a level.`);
+    if (decision === 'Keep' && level === 'global' && f.sensitive) errors.push(`${f.name} holds client data, so it cannot be global. Choose client or project, or reject it.`);
+    lessons.push({ id: f.name, decision, statement, original_statement: f.statement, level, suggested_level: f.level,
+      evidence: f.evidence ?? '', sensitive: !!f.sensitive, edited: decision === 'Keep' && statement !== f.statement });
+    continue;
+  }
+  const v = val(f.name);
+  const needed = f.required || (f.required_if && f.required_if.values.includes(val(f.required_if.field)));
+  if (needed && !v) errors.push(`${f.label} is required${f.required_if && !f.required ? ' for this choice' : ''}.`);
   if (f.options && v && !f.options.includes(v)) errors.push(`${f.label}: choose one of the options.`);
+  if (f.type === 'number' && v && !/^\d{1,5}$/.test(v)) errors.push(`${f.label}: enter a whole number.`);
+  answer[f.name] = f.type === 'number' ? (v === '' ? null : Number(v)) : v;
 }
 if (errors.length) {
   const notice = callout(errors.map(esc).join('<br>'), C.bad, C.bad_soft);
   return [{ json: { ok: false, code: 400, html: pageHtml({ kicker: gatePage.kicker, title: gatePage.title, intro: gatePage.intro, run: row,
     contentHtml: gatePage.content_html, formHtml: decisionForm(b, gatePage, b), notice }) } }];
 }
-const answer = { gate: b.gate, decided_at: $now.toISO() };
-for (const f of gatePage.fields) answer[f.name] = String(b[f.name] ?? '').trim();
+if (lessons.length) answer.lessons = lessons;
 const main = answer.decision ?? answer.outcome ?? '';
-const summary = gatePage.fields.filter((f) => f.type === 'lesson').map((f) => `${f.name} ${answer[f.name] === 'Keep' ? 'kept' : 'rejected'}`).join(', ');
-const comment = answer.comment || answer.notes || '';
-const past = { Approve: 'approved', Reject: 'rejected', Merged: 'merged', 'Changes requested': 'changes requested', 'Closed without merging': 'closed without merging' };
-const record = `${past[main] ?? (summary || 'answered')} ${$now.toFormat('yyyy-MM-dd HH:mm')} via the approval link sent to ${row.approver}${comment ? ': ' + comment : ''}`;
-answer.record = record;
-answer.label = past[main] ?? (summary || 'answered');
-// n8n calls itself: same container, internal port (the stored URL has the public host)
+const kept = lessons.filter((l) => l.decision === 'Keep');
+const PAST = { Approve: 'approved', Reject: 'rejected', Merged: 'merged', 'Changes requested': 'changes requested',
+  'Closed without merging': 'closed without merging', Released: 'released', 'UAT failed': 'UAT failed', Retry: 'retry', Stop: 'stopped' };
+answer.label = PAST[main] ?? (lessons.length ? `${kept.length} of ${lessons.length} kept` : 'answered');
+const comment = answer.comment || answer.answers || '';
+answer.record = `${answer.label} ${$now.toFormat('yyyy-MM-dd HH:mm')} by ${gatePage.recipient} (decision page)${answer.defects != null ? ` (UAT defects: ${answer.defects})` : ''}${comment ? ': ' + comment.replace(/\s+/g, ' ').slice(0, 300) : ''}`;
+// n8n calls itself: same container, internal port (the stored URL carries the public host)
 const resume = String(row.resume_url).replace(/^https?:\/\/[^/]+/, 'http://127.0.0.1:5678');
-return [{ json: { ok: true, answer, gate: b.gate, run_id: row.run_id, resume,
+return [{ json: { ok: true, answer, gate: b.gate, run_id: row.run_id, token: b.token, resume,
   done: { code: 200, html: pageHtml({ kicker: gatePage.kicker,
     title: b.gate === 'questions' ? 'Thank you, your answers are sent' : 'Thank you, your decision is recorded',
-    intro: `<strong>${esc(main || summary || 'Answers sent to the agent')}</strong>${comment ? ` · ${esc(comment)}` : ''}<br>The run continues on its own. The next email arrives when it needs you again. You can close this page.`, run: row }) } } }];
-""", lib=True)
-    if_node(wf, "Answer valid?", (720, 380), condition("={{ $json.ok }}", "boolean", "true", single=True))
+    intro: `<strong>${esc(cap(answer.label))}</strong>${comment ? ` · ${esc(comment.slice(0, 300))}` : ''}<br>The run continues on its own. The next email arrives when it needs you again. You can close this page.`, run: row }) } } }];
+""")
+    if_true(wf, "Answer valid?", (720, 380), "={{ $json.ok }}")
     wf.add("Resume the run", "n8n-nodes-base.httpRequest", 4.2, {
         "method": "POST", "url": "={{ $json.resume }}", "authentication": "genericCredentialType",
         "genericAuthType": "httpHeaderAuth", "sendBody": True, "specifyBody": "json",
         "jsonBody": "={{ JSON.stringify($json.answer) }}", "options": {"timeout": 20000}}, (960, 300),
         credentials=GATE_DECISION, onError="continueErrorOutput",
-        notes="Wakes the waiting code run (its Wait node checks X-Gate-Token); the code run then logs the decision "
-              "and clears the token. A second answer finds the run no longer waiting, so nothing is decided twice.")
+        notes="Wakes the waiting code run (its Wait node checks X-Gate-Token). A second answer finds the run no "
+              "longer waiting, so nothing is decided twice.")
     a = "$('Check the answer').first().json"
-    respond = lambda name, pos, expr: wf.add(name, "n8n-nodes-base.respondToWebhook", 1.5, {
-        "respondWith": "text", "responseBody": f"={{{{ {expr}.html }}}}",
-        "options": {"responseCode": f"={{{{ {expr}.code }}}}", "responseHeaders": {"entries": [
-            {"name": "Content-Type", "value": "text/html; charset=utf-8"},
-            {"name": "Cache-Control", "value": "no-store"}, {"name": "X-Robots-Tag", "value": "noindex"},
-            {"name": "Referrer-Policy", "value": "no-referrer"}]}}}, pos)
-    respond("Send the page", (720, 100), "$json")
-    respond("Send the confirmation", (1200, 220), f"{a}.done")
-    respond("Send the problem", (960, 480), "$json")
-    code(wf, "Problem page", (720, 620), page_lib + r"""
+    respond(wf, "Send the page", (720, 100), "={{ $json.html }}", "={{ $json.code }}")
+    respond(wf, "Send the confirmation", (1200, 220), f"={{{{ {a}.done.html }}}}", f"={{{{ {a}.done.code }}}}")
+    respond(wf, "Send the problem", (960, 480), "={{ $json.html }}", "={{ $json.code }}")
+    code(wf, "Problem page", (720, 700), lib=True, js=PAGE_JS + r"""
 // Shown instead of a raw n8n error. The details stay in the n8n execution (and the error alert email).
 return [{ json: { code: 500, html: pageHtml({ kicker: 'Something went wrong', title: 'Your answer could not be processed',
   intro: 'Nothing was decided. Try the link again in a few minutes. If it keeps failing, contact the automation team and quote the run number from the email.' }) } }];
-""", lib=True)
-    code(wf, "Already decided", (1200, 400), page_lib + r"""
-return [{ json: { code: 409, html: pageHtml({ kicker: 'No longer waiting', title: 'This run is no longer waiting for a decision',
-  intro: 'The decision was already given, or the run was stopped in n8n. Nothing was changed. If you expected the run to continue, contact the automation team and quote the run number from the email.' }) } }];
-""", lib=True)
-    respond("Send already decided", (1440, 400), "$json")
-    respond("Send the problem page", (960, 620), "$json")
-    wf.link("Show the decision page", "Problem page", 1)
-    wf.link("Check the answer", "Problem page", 1)
+""")
+    respond(wf, "Send the problem page", (960, 700), "={{ $json.html }}", "={{ $json.code }}")
     wf.add("Alert the team", "n8n-nodes-base.stopAndError", 1, {
         "errorType": "errorMessage",
         "errorMessage": "={{ 'Decision page failed: ' + ($('Check the answer').isExecuted ? $('Check the answer').first().json.error : $('Show the decision page').first().json.error) }}"},
-        (1200, 620), notes="After the friendly page is sent: fail the execution so CA – error alert emails the approver.")
+        (1200, 700), notes="After the friendly page is sent: fail the execution so CA – error alert emails the team.")
+
+    # The run did not accept the answer. Either it is busy for a moment (a double click), or it was stopped
+    # in n8n. Wait a few seconds, then look again: if the same gate is still open with the same token, the
+    # run was stopped by hand, so the record is corrected (self-healing) and the person is told.
+    wf.add("Give the run a moment", "n8n-nodes-base.wait", 1.1, {"resume": "timeInterval", "amount": 5,
+                                                                 "unit": "seconds"}, (1200, 400),
+           webhookId=nid("ca-decision", "moment/webhook"))
+    runs_get(wf, "Look at the run again", (1440, 400), "run_id", f"={{{{ {a}.run_id }}}}")
+    code(wf, "Was it stopped?", (1680, 400), lib=True, js=PAGE_JS + f"""
+const row = $input.first().json;
+const sent = {a};
+const stopped = !!(row?.run_id && row.pending_gate === sent.gate && sameToken(sent.token, row.gate_token) && !row.finished_at);
+return [{{ json: {{ stopped, run_id: sent.run_id, gate: sent.gate, code: 409, html: pageHtml({{ kicker: 'No longer waiting',
+  title: 'This run is no longer waiting for a decision',
+  intro: stopped
+    ? 'The run was stopped in n8n, so your answer could not be used. The run is now marked as stopped in the run log. Contact the automation team if it should continue.'
+    : 'The decision was already given (for example by a second click). Nothing was changed.' }}) }} }}];
+""")
+    respond(wf, "Send no longer waiting", (1920, 400), "={{ $json.html }}", "={{ $json.code }}")
+    if_true(wf, "Mark it stopped?", (2160, 400), "={{ $('Was it stopped?').first().json.stopped }}")
+    s = "$('Was it stopped?').first().json"
+    runs_update(wf, "Mark the run stopped", (2400, 320), {
+        "status": "stopped", "summary": "Stopped in n8n while waiting for a decision; found when an answer arrived.",
+        "pending_gate": "", "gate_token": "", "gate_page": "", "finished_at": "={{ $now.toISO() }}"},
+        run_id=f"={{{{ {s}.run_id }}}}")
+    insert(wf, "Log the stop", (2640, 320), "ca_run_events", {
+        "run_id": f"={{{{ {s}.run_id }}}}", "at": "={{ $now.toISO() }}", "kind": "run finished",
+        "gate": f"={{{{ {s}.gate }}}}", "outcome": "stopped", "actor": "n8n",
+        "detail": "The execution was stopped by hand; an answer arrived afterwards."})
+
+    wf.link("Show the decision page", "Problem page", 1)
+    wf.link("Check the answer", "Problem page", 1)
     wf.chain("Problem page", "Send the problem page", "Alert the team")
     wf.link("Decision link", "Find the run", 0)
     wf.link("Decision link", "Find the run again", 1)
@@ -586,39 +766,376 @@ return [{ json: { code: 409, html: pageHtml({ kicker: 'No longer waiting', title
     wf.link("Answer valid?", "Resume the run", 0)
     wf.link("Answer valid?", "Send the problem", 1)
     wf.link("Resume the run", "Send the confirmation", 0)
-    wf.link("Resume the run", "Already decided", 1)
-    wf.chain("Already decided", "Send already decided")
-    wf.dump({"errorWorkflow": WF_ERROR})
+    wf.link("Resume the run", "Give the run a moment", 1)
+    wf.chain("Give the run a moment", "Look at the run again", "Was it stopped?", "Send no longer waiting",
+             "Mark it stopped?")
+    wf.chain("Mark it stopped?", "Mark the run stopped", "Log the stop")
+    return wf.done({"errorWorkflow": WF_ERROR})
 
 
-# ================================================================ CA – code run
+# ================================================================ CA – code run (Workflow A)
 
-def build_code_run():
-    wf = WF("ca-code-run", WF_CODE_RUN, "CA – code run")
-    Y0, Y1, Y2, Y3, YH, YN = 0, 360, 720, 1080, 1500, 1860   # rows: analyse, build, review, retro, human, notices
+NEXT_STEP_JS = r"""
+// THE STATE MACHINE. Every step of a run passes through here: the start, every stage result and every gate
+// answer. It decides the next action (send a stage, open a gate, or finish the run), lists the events to
+// append to ca_run_events, and recomputes the run's ca_runs row from its whole history, so the row can
+// never drift from what happened.
+const run = $('New run').first().json;
+const inp = $input.first().json;
+const { steps, results, decisions } = history();
+const now = $now.toISO();
+const stamp = $now.toFormat('yyyy-MM-dd HH:mm');
+const STATUS = { analyse: 'analysing', build: 'building', review: 'reviewing', retro: 'retro', remember: 'remembering' };
+const WAIT = __WAIT__;
+const MAX_RETRIES = 2;            // per stage, through the retry gate
+const events = [];
+const ev = (kind, f = {}) => events.push({ run_id: run.run_id, at: now, kind, stage: '', gate: '', outcome: '', actor: '',
+  detail: '', request_id: '', session_id: '', cost_usd: 0, execution_id: run.execution_id, ...f,
+  detail: String(f.detail ?? '').slice(0, 4000) });
+const sendsOf = (stage, all = steps) => all.filter((s) => s.action === 'stage' && s.stage === stage);
+const doneOf = (stage) => results.filter((r) => r.stage === stage && r.body?.status === 'done').at(-1)?.body;
 
-    # ---- intake
+function simulateFor(stage, attempt) {
+  if (run.mode === 'live') return undefined;
+  const sc = run.mode;
+  if (sc === 'sim-questions' && stage === 'analyse' && attempt === 1) return 'needs_input';
+  if (sc === 'sim-build-questions' && stage === 'build' && attempt === 1) return 'needs_input';
+  if (sc === 'sim-gate2-fail' && stage === 'build') return 'failed';
+  if (sc === 'sim-review-retry' && stage === 'review' && attempt === 1) return 'failed';
+  if (sc === 'sim-slow' && stage === 'analyse' && attempt === 1) return 'slow';
+  return 'done';
+}
+
+// What a stage needs to know: the answers to its own questions, the feedback of every rejection sent back
+// to it (oldest first), and for build the analyse session to continue.
+const FEEDBACK_TO = { gate1: { Reject: 'analyse' }, gate3: { 'Changes requested': 'build' }, gate4: { 'UAT failed': 'build' } };
+function stageInput(stage, extra = {}) {
+  const input = {};
+  const answers = decisions.filter((d) => d.gate === 'questions' && d.ctx?.stage === stage && d.answer).map((d) => d.answer.answers);
+  if (answers.length) input.answers = answers.join('\n\n');
+  const feedback = decisions.filter((d) => d.answer && FEEDBACK_TO[d.gate]?.[d.answer.decision ?? d.answer.outcome] === stage)
+    .map((d) => ({ gate: d.gate, outcome: d.answer.decision ?? d.answer.outcome, decided_by: d.answer.actor ?? '',
+      comment: [d.answer.comment, d.answer.defects != null ? `UAT defects: ${d.answer.defects}` : ''].filter(Boolean).join(' · ') }));
+  if (feedback.length) input.feedback = feedback;
+  if (stage === 'build' && doneOf('analyse')?.session_id) input.resume_session = doneOf('analyse').session_id;
+  return { ...input, ...extra };
+}
+
+function toStage(stage, cause, extra) {
+  const earlier = sendsOf(stage);
+  const attempt = earlier.length + 1;
+  const counts = (c) => c !== 'retry' && c !== 'answers';   // a round = a new attempt at the work, not a retry or answered questions
+  const round = earlier.filter((s) => counts(s.cause)).length + (counts(cause) ? 1 : 0);
+  if (counts(cause) && round > run.max_rounds) {
+    return toFinish('failed', { stage, over_limit: true, reason: stage === 'analyse'
+      ? `The technical spec was not approved after ${run.max_rounds} rounds (max_rounds in ca_settings). Read the comments in the decisions below, clarify the specification, then start a new run.`
+      : `The ${stage} stage needed more than ${run.max_rounds} rounds (max_rounds in ca_settings). Read the comments in the decisions below, then start a new run.` });
+  }
+  const request = { contract_version: '1', request_id: `${run.run_id}-${stage}-${attempt}`, run_id: run.run_id,
+    client: run.client, project: run.project, category: run.category, priority: run.priority,
+    base_branch: run.base_branch, requested_by: run.requested_by, stage,
+    input: cause === 'retry' ? (sendsOf(stage).at(-1)?.request?.input ?? {}) : stageInput(stage, extra) };
+  const simulate = simulateFor(stage, attempt);
+  if (simulate) request.simulate = simulate;
+  ev('stage sent', { stage, request_id: request.request_id, detail: `attempt ${attempt}, round ${round}, after ${cause}` });
+  return { action: 'stage', stage, cause, attempt, round, request, with_documents: stage === 'analyse',
+    wait_minutes: simulate === 'slow' ? 1 : WAIT[stage] };
+}
+function toGate(gate, ctx) {
+  ev('gate opened', { gate, stage: ctx.stage ?? '', detail: ctx.summary ?? '' });
+  return { action: 'gate', gate, gate_ctx: ctx, expiry_hours: run.expiry_hours };
+}
+function toFinish(finish, info = {}) {
+  ev('run finished', { outcome: finish, stage: info.stage ?? '', gate: info.gate ?? '', detail: info.reason ?? '' });
+  return { action: 'finish', finish, ...info };
+}
+const checksText = (checks) => Object.entries(checks ?? {}).map(([n, c]) => `${n} ${c.ok ? 'ok' : 'FAILED'} (${c.summary})`).join('; ');
+
+let next;
+if (inp.kind === 'start') {
+  ev('run started', { actor: run.requested_by, detail: `${run.mode === 'live' ? 'Live' : 'Test mode ' + run.mode}. Documents: ${run.doc_summary}` });
+  next = toStage('analyse', 'intake');
+} else if (inp.kind === 'stage_result') {
+  const b = inp.body, st = inp.stage;
+  ev('stage result', { stage: st, request_id: inp.request_id, outcome: b?.status ?? (inp.send_error ? 'refused' : 'no result'),
+    cost_usd: Number(b?.cost_usd) || 0, session_id: b?.session_id ?? '',
+    detail: b ? (b.error?.message ?? b.summary) : (inp.send_error ?? `No result within the wait limit (${sendsOf(st).at(-1)?.wait_minutes} minutes).`) });
+  const retries = sendsOf(st).filter((s) => s.cause === 'retry').length;
+  const retryOrFail = (reason, retryable) => retryable && retries < MAX_RETRIES
+    ? toGate('retry', { stage: st, reason, summary: reason })
+    : toFinish('failed', { stage: st, reason: reason + (retryable ? ` It already failed after ${retries} retr${retries === 1 ? 'y' : 'ies'}.` : '') });
+  if (!b) {
+    next = retryOrFail(inp.send_error ?? `The ${st} stage gave no result within ${sendsOf(st).at(-1)?.wait_minutes} minutes.`, inp.send_error ? inp.retryable : true);
+  } else if (b.status === 'needs_input') {
+    next = toGate('questions', { stage: st, questions: b.questions ?? [], summary: b.summary });
+  } else if (st === 'build' && (b.status === 'failed' && b.checks || b.status === 'done')) {
+    const checks = b.checks ?? {};
+    const failing = Object.entries(checks).filter(([, c]) => !c.ok).map(([n, c]) => [n, c.summary]);
+    const passed = b.status === 'done' && Object.keys(checks).length > 0 && failing.length === 0;
+    ev('gate decided', { gate: 'gate2', stage: 'build', outcome: passed ? 'passed' : 'failed', actor: 'n8n (automatic)',
+      detail: Object.keys(checks).length ? checksText(checks) : 'The build reported no checks.' });
+    next = passed ? toStage('review', 'Gate 2 passed')
+      : toFinish('failed', { stage: 'build', gate2_failed: true, failing,
+          reason: Object.keys(checks).length ? (b.error?.message ?? b.summary) : 'The build reported no Gate 2 checks, so Gate 2 cannot pass.' });
+  } else if (b.status === 'failed') {
+    next = retryOrFail(b.error?.message ?? b.summary, b.error?.retryable === true);
+  } else if (st === 'analyse') {
+    next = toGate('gate1', { stage: st, summary: b.summary, ts_draft: b.details?.ts_draft ?? '', documents: b.details?.documents ?? [] });
+  } else if (st === 'review') {
+    const build = doneOf('build');
+    next = toGate('gate3', { stage: st, summary: b.summary, pr_url: b.pull_request?.url ?? '', branch: b.branch ?? build?.branch ?? '',
+      checks: build?.checks ?? {}, source: run.mode === 'live' || run.mode === 'sim-github' ? 'github' : 'page' });
+  } else if (st === 'retro') {
+    const candidates = b.memory_candidates ?? [];
+    next = candidates.length ? toGate('gate5', { stage: st, summary: b.summary, candidates }) : toFinish('done', { reason: 'No lessons were proposed.' });
+  } else {
+    next = toFinish('done', { reason: b.summary });
+  }
+} else if (inp.kind === 'decision') {
+  const g = inp.gate, a = inp.answer;
+  if (!a) {
+    ev('gate expired', { gate: g, stage: inp.ctx?.stage ?? '', detail: `No answer within ${run.expiry_hours} hours.` });
+    next = g === 'retry'
+      ? toFinish('failed', { stage: inp.ctx.stage, reason: `${inp.ctx.reason} Nobody asked for a retry before the link expired.` })
+      : toFinish('expired', { gate: g, reason: `${GATE_NAMES[g] ?? g} was not answered within ${run.expiry_hours} hours, so the run was closed.` });
+  } else {
+    ev('gate decided', { gate: g, stage: inp.ctx?.stage ?? '', outcome: a.label, actor: a.actor ?? '', detail: a.comment || a.answers || '' });
+    if (g === 'questions') next = toStage(inp.ctx.stage, 'answers');
+    else if (g === 'gate1') next = a.decision === 'Approve' ? toStage('build', 'Gate 1 approved') : toStage('analyse', 'Gate 1 rejected');
+    else if (g === 'gate3') {
+      if (a.outcome === 'Merged') next = run.gate4_enabled ? toGate('gate4', { stage: 'review', pr_url: inp.ctx.pr_url, summary: 'Merged; waiting for UAT and release sign-off.' }) : toStage('retro', 'Gate 3 merged');
+      else if (a.outcome === 'Changes requested') next = toStage('build', 'Gate 3 changes requested');
+      else next = toFinish('closed', { gate: 'gate3', reason: a.comment || 'The pull request was closed without merging.' });
+    } else if (g === 'gate4') next = a.outcome === 'Released' ? toStage('retro', 'Gate 4 released') : toStage('build', 'Gate 4 UAT failed');
+    else if (g === 'gate5') {
+      const kept = (a.lessons ?? []).filter((l) => l.decision === 'Keep');
+      next = kept.length
+        ? toStage('remember', 'Gate 5', { entries: kept.map((l) => ({ id: l.id, statement: l.statement, level: l.level,
+            evidence: l.evidence, sensitive: l.sensitive, edited: l.edited, curator: a.actor, source_run: run.run_id })) })
+        : toFinish('done', { reason: 'Every proposed lesson was rejected at Gate 5.' });
+    } else if (g === 'retry') next = a.decision === 'Retry' ? toStage(inp.ctx.stage, 'retry')
+      : toFinish('failed', { stage: inp.ctx.stage, reason: `${inp.ctx.reason} Stopped at the retry gate by ${a.actor}.` });
+    else throw new Error(`Unknown gate ${g}`);
+  }
+} else {
+  throw new Error(`Next step got an unknown input: ${JSON.stringify(inp).slice(0, 200)}`);
+}
+
+// ---- the ca_runs row, recomputed from the whole history (steps so far + this one)
+const all = [...steps, next];
+const rounds = (stage) => sendsOf(stage, all).filter((s) => s.cause !== 'retry' && s.cause !== 'answers').length;
+const gateHist = (g) => decisions.filter((d) => d.gate === g)
+  .map((d) => d.answer ? d.answer.record : `expired ${DateTime.fromISO(d.at).toFormat('yyyy-MM-dd HH:mm')}`).join(' | ');
+const builds = results.filter((r) => r.stage === 'build' && r.body?.checks);
+const lastBuild = builds.at(-1)?.body;
+const latest = (f) => results.map((r) => r.body?.[f]).filter(Boolean).at(-1) ?? '';
+const reviewDone = doneOf('review');
+const finishStatus = { done: 'done', closed: 'closed: not merged', expired: `expired: ${GATE_NAMES[next.gate] ?? ''}`,
+  failed: next.gate2_failed ? 'failed: Gate 2' : `failed: ${next.stage}` }[next.finish];
+const row = {
+  status: next.action === 'stage' ? STATUS[next.stage] : next.action === 'gate' ? `waiting: ${GATE_NAMES[next.gate]}` : finishStatus,
+  stage: all.filter((s) => s.action === 'stage').at(-1)?.stage ?? 'analyse',
+  rounds_analyse: rounds('analyse'), rounds_build: rounds('build'),
+  gate1: gateHist('gate1'), gate3: gateHist('gate3'), gate4: gateHist('gate4'), gate5: gateHist('gate5'),
+  gate2: lastBuild ? `${lastBuild.status === 'done' && Object.values(lastBuild.checks).every((c) => c.ok) ? 'passed' : 'failed'} ${DateTime.fromISO(builds.at(-1).at).toFormat('yyyy-MM-dd HH:mm')}: ${checksText(lastBuild.checks)}` : '',
+  branch: latest('branch'), pr_url: reviewDone?.pull_request?.url ?? '', commit: doneOf('build')?.commit ?? '',
+  session_id: latest('session_id'),
+  summary: String(next.reason ?? next.gate_ctx?.summary ?? results.at(-1)?.body?.summary ?? '').slice(0, 4000),
+  cost_usd: Math.round(results.reduce((sum, r) => sum + (Number(r.body?.cost_usd) || 0), 0) * 100) / 100,
+  pending_gate: '', gate_token: '', gate_page: '', resume_url: '', pending_since: null, gate_expires_at: null, reminded_at: null,
+  finished_at: next.action === 'finish' ? now : null,
+};
+return [{ json: { ...next, row, events } }];
+""".replace("__WAIT__", json.dumps(STAGE_WAIT_MINUTES))
+
+COMPOSE_GATE_JS = r"""
+// What the person sees for this gate: the email, and the decision page served by "CA – decision".
+const run = $('New run').first().json;
+const step = $input.first().json;
+const gate = step.gate, ctx = step.gate_ctx ?? {};
+const tick = (ok) => ok ? `<span style="color:${C.ok};font-weight:600">Passed</span>` : `<span style="color:${C.bad};font-weight:600">Failed</span>`;
+const checksTable = (checks) => dataTable(['Check', 'Result', 'Details'], Object.entries(checks ?? {}).map(([n, c]) => [esc(n.replace(/_/g, ' ')), tick(c.ok), esc(c.summary)]));
+const prLink = ctx.pr_url ? link(ctx.pr_url) : 'none';
+let page, to = run.approver, primary = true;
+if (gate === 'questions') {
+  page = { kicker: `Questions from the ${ctx.stage} stage`, title: 'The agent needs your answers',
+    intro: `The ${esc(ctx.stage)} stage stopped because the specification leaves these points open. Answer them and the stage runs again with your answers.`,
+    content_html: `<div style="font-weight:600;margin:0 0 8px">Questions</div><ol style="margin:0;padding-left:22px">${(ctx.questions ?? []).map((q) => `<li style="margin:0 0 8px">${esc(q)}</li>`).join('')}</ol>`,
+    fields: [{ name: 'answers', type: 'textarea', label: 'Your answers', required: true, placeholder: '1. ...\n2. ...', hint: 'Answer each question by its number.' }],
+    submit: 'Send the answers', button: 'Answer the questions' };
+} else if (gate === 'gate1') {
+  const docs = (ctx.documents ?? []).map((d) => `${esc(d.kind)}: ${esc(d.name)} (${Math.round(d.bytes / 1024)} KB)`).join('<br>');
+  page = { kicker: 'Gate 1 · specification', title: 'Approve the technical specification',
+    intro: 'Check the draft below and its acceptance criteria. Approve it to start the build, or reject it with what must change; the agent then writes a new draft.',
+    content_html: callout(esc(ctx.summary), C.accent, C.accent_soft) + (docs ? factsTable([['Documents read', docs]]) + '<div style="height:12px"></div>' : '') + md(ctx.ts_draft),
+    fields: [{ name: 'decision', type: 'radio', label: 'Decision', options: ['Approve', 'Reject'], required: true },
+      { name: 'comment', type: 'textarea', label: 'Comment', placeholder: 'What must change? (required when you reject)', required_if: { field: 'decision', values: ['Reject'] } }],
+    submit: 'Submit the decision', button: 'Review and decide' };
+} else if (gate === 'gate3') {
+  const viaGitHub = ctx.source === 'github';
+  page = { kicker: 'Gate 3 · pull request', title: viaGitHub ? 'The pull request is ready for peer review' : 'Review and merge the pull request',
+    intro: viaGitHub
+      ? 'A developer other than the requester reviews and merges it in GitHub. The run continues by itself when GitHub reports the merge, a change request or the closing. You do not need to act.'
+      : 'Review the change, then record what happened: merged, changes requested, or closed.',
+    content_html: callout(esc(ctx.summary), C.accent, C.accent_soft)
+      + factsTable([['Pull request', prLink], ['Branch', `<code>${esc(ctx.branch)}</code>`]])
+      + `<div style="font-weight:600;margin:16px 0 8px">Gate 2: automated checks</div>` + checksTable(ctx.checks),
+    fields: [{ name: 'outcome', type: 'radio', label: 'Outcome', options: ['Merged', 'Changes requested', 'Closed without merging'], required: true },
+      { name: 'comment', type: 'textarea', label: 'Comment', placeholder: 'What must change? (required when you ask for changes)', required_if: { field: 'outcome', values: ['Changes requested'] } }],
+    submit: 'Record the outcome', button: viaGitHub ? 'Record the outcome by hand' : 'Record the outcome' };
+  primary = !viaGitHub;
+} else if (gate === 'gate4') {
+  page = { kicker: 'Gate 4 · release', title: 'Record the UAT result and the release',
+    intro: 'The pull request is merged. Once the client has tested it (UAT), record the result: released to production, or UAT failed with what must change.',
+    content_html: factsTable([['Pull request', prLink]]),
+    fields: [{ name: 'outcome', type: 'radio', label: 'Outcome', options: ['Released', 'UAT failed'], required: true },
+      { name: 'defects', type: 'number', label: 'Defects found in UAT', required: true, value: '0', hint: 'Counts toward the framework metric "Defects found in UAT".' },
+      { name: 'comment', type: 'textarea', label: 'Comment', placeholder: 'What failed in UAT? (required when UAT failed)', required_if: { field: 'outcome', values: ['UAT failed'] } }],
+    submit: 'Record the result', button: 'Record the result' };
+} else if (gate === 'gate5') {
+  to = run.curator;
+  const lessons = ctx.candidates ?? [];
+  page = { kicker: 'Gate 5 · memory', title: 'Decide what the agent remembers',
+    intro: 'The agent proposes these lessons. Keep, edit or reject each one, and set its level. Only what you keep is committed to the memory repo and used in later runs.',
+    content_html: callout(esc(ctx.summary), C.accent, C.accent_soft),
+    email_html: callout(esc(ctx.summary), C.accent, C.accent_soft)
+      + dataTable(['Lesson', 'Level', 'Statement', 'Evidence'], lessons.map((l) => [`<strong>${esc(l.id)}</strong>${l.sensitive ? '<br>' + badge('client data', C.warn, C.warn_soft) : ''}`, esc(l.level), esc(l.statement), esc(l.evidence ?? '')])),
+    fields: lessons.map((l) => ({ name: l.id, type: 'lesson', level: l.level, statement: l.statement, evidence: l.evidence ?? '', sensitive: !!l.sensitive })),
+    submit: 'Save the decisions', button: 'Review the lessons' };
+} else if (gate === 'retry') {
+  page = { kicker: `Retry · ${ctx.stage} stage`, title: `The ${ctx.stage} stage failed, and a retry may work`,
+    intro: 'The failure looks temporary (for example a lost connection or no answer in time). Retry the stage with the same input, or stop the run.',
+    content_html: callout(esc(ctx.reason), C.bad, C.bad_soft),
+    fields: [{ name: 'decision', type: 'radio', label: 'Decision', options: ['Retry', 'Stop'], required: true }],
+    submit: 'Submit the decision', button: 'Retry or stop' };
+} else {
+  throw new Error(`Unknown gate ${gate}`);
+}
+const expires = $now.plus({ hours: run.expiry_hours });
+const html = emailHtml({
+  preheader: `${page.title} · ${run.project}`,
+  kicker: page.kicker, title: page.title, intro: page.intro,
+  facts: runFacts(run), body: page.email_html ?? page.content_html,
+  cta: button('%%DECISION_LINK%%', page.button),
+  ctaNote: primary
+    ? `The button opens a page where you decide. The link works once and expires on ${esc(when(expires.toISO()))}.`
+    : 'Only if GitHub did not report the outcome: the button records it by hand. It works once.',
+  footer: runFooter(run, run.execution_url),
+});
+const gatePage = { gate, kicker: page.kicker, title: page.title, intro: page.intro, content_html: page.content_html,
+  fields: page.fields, submit: page.submit, recipient: to, button: page.button };
+return [{ json: { gate, to, status: `waiting: ${GATE_NAMES[gate]}`, expires_at: expires.toISO(),
+  subject: `[${run.run_id}] ${page.kicker}: ${page.title} · ${run.project}`, html, gate_page: JSON.stringify(gatePage) } }];
+"""
+
+NOTICE_JS = r"""
+// Information emails (no decision needed): run started, rejected at intake, and the end of a run.
+const run = $('New run').first().json;
+const j = $input.first().json;
+const notice = j.notice ?? j.finish;
+const { decisions, results } = history();
+const ends = [...new Set([run.approver, run.requested_by, notice === 'done' ? run.curator : ''].filter(Boolean))];
+// Every decision in time order, the automatic Gate 2 included.
+const entries = [
+  ...decisions.map((d) => ({ gate: d.gate, at: d.answer?.decided_at ?? d.at, label: d.answer?.label ?? 'expired', by: d.answer?.actor ?? '',
+    comment: [d.answer?.comment || d.answer?.answers || '', d.answer?.defects ? `UAT defects: ${d.answer.defects}` : ''].filter(Boolean).join(' · ') })),
+  ...results.filter((r) => r.stage === 'build' && r.body?.checks).map((r) => {
+    const failing = Object.entries(r.body.checks).filter(([, c]) => !c.ok).map(([n]) => n.replace(/_/g, ' '));
+    return { gate: 'gate2', at: r.at, label: r.body.status === 'done' && !failing.length ? 'passed' : 'failed', by: 'automatic checks',
+      comment: failing.length ? `Failing: ${failing.join(', ')}` : `${Object.keys(r.body.checks).length} checks passed` };
+  }),
+].sort((x, y) => String(x.at).localeCompare(String(y.at)));
+const decisionsHtml = entries.length
+  ? `<div style="font-weight:600;margin:20px 0 8px">Decisions</div>` + dataTable(['Gate', 'Decision', 'When', 'By', 'Comment'],
+      entries.map((e) => [esc(GATE_NAMES[e.gate] ?? e.gate).replace(/ /g, '&nbsp;'), esc(cap(e.label)),
+        esc(when(e.at)).replace(/ /g, '&nbsp;'), esc(e.by), esc(String(e.comment).slice(0, 500))]))
+  : '';
+const cost = Math.round(results.reduce((s, r) => s + (Number(r.body?.cost_usd) || 0), 0) * 100) / 100;
+const pr = results.filter((r) => r.stage === 'review' && r.body?.status === 'done').at(-1)?.body?.pull_request?.url;
+const docsTable = dataTable(['Kind', 'File', 'Size'], run.documents.map((d) => [esc(d.kind), esc(d.name), `${Math.max(1, Math.round(d.bytes / 1024))} KB`]));
+let n;
+if (notice === 'started') {
+  n = { to: [run.requested_by || run.approver], kicker: 'Run started', title: 'Your run has started',
+    intro: 'The agent is analysing the specification. The approver gets an email whenever a decision is needed; you get one when the run ends.',
+    body: factsTable([['Base branch', `<code>${esc(run.base_branch)}</code>`], ['Approver', esc(run.approver)]]) + '<div style="height:12px"></div>' + docsTable
+      + `<div style="font-weight:600;margin:16px 0 8px">What happens next</div><ol style="margin:0;padding-left:22px"><li>Analyse: questions if needed, then a technical spec draft</li><li>Gate 1: the approver approves the spec</li><li>Build: tests first, then code; Gate 2 checks it automatically</li><li>Review, then Gate 3: a developer reviews and merges the pull request</li>${run.gate4_enabled ? '<li>Gate 4: UAT result and release sign-off</li>' : ''}<li>Retro, then Gate 5: lessons are kept, edited or rejected</li></ol>` };
+} else if (notice === 'rejected') {
+  n = { to: [run.requested_by || run.approver], kicker: 'Run not started', title: 'The run could not start',
+    intro: 'The request was incomplete, so nothing was sent to the agent. Fix the points below and submit the form again.',
+    body: callout(run.errors.map(esc).join('<br>'), C.bad, C.bad_soft) };
+} else if (notice === 'done') {
+  const remembered = results.filter((r) => r.stage === 'remember' && r.body?.status === 'done').at(-1)?.body;
+  const g5 = decisions.filter((d) => d.gate === 'gate5' && d.answer).at(-1)?.answer;
+  const kept = (g5?.lessons ?? []).filter((l) => l.decision === 'Keep');
+  n = { to: ends, kicker: 'Run done', title: 'The run is complete', intro: 'Every gate is passed. Summary below.',
+    body: callout(esc(j.reason || 'Done.'), C.ok, C.ok_soft) + factsTable([
+      ['Pull request', pr ? link(pr) : 'none'],
+      ['Lessons kept', esc(kept.map((l) => `${l.id} (${l.level}${l.edited ? ', edited' : ''})`).join(', ') || 'none')],
+      ['Memory commit', esc(remembered?.commit ?? 'none')],
+      ['Rounds', `analyse ${$('Next step').last().json.row.rounds_analyse}, build ${$('Next step').last().json.row.rounds_build}`],
+      ['Agent cost', `USD ${cost.toFixed(2)}`]]) + decisionsHtml };
+} else if (notice === 'closed') {
+  n = { to: ends, kicker: 'Run closed', title: 'The run was closed at Gate 3',
+    intro: 'The pull request was closed without merging, so the run ends here.',
+    body: callout(esc(j.reason), C.warn, C.warn_soft) + decisionsHtml };
+} else if (notice === 'expired') {
+  n = { to: ends, kicker: 'Run expired', title: `Nobody answered ${GATE_NAMES[j.gate] ?? 'the gate'} in time`,
+    intro: 'The decision link expired, so the run was closed. Start a new run if the change is still needed.',
+    body: callout(esc(j.reason), C.warn, C.warn_soft) + decisionsHtml };
+} else {
+  const failing = j.failing ?? [];
+  n = { to: ends, kicker: 'Run failed',
+    title: j.gate2_failed ? 'The change failed Gate 2 (automated checks)' : `The run stopped at the ${j.stage} stage`,
+    intro: 'Read the reason below before starting the run again.',
+    body: callout(esc(j.reason), C.bad, C.bad_soft)
+      + (failing.length ? `<div style="font-weight:600;margin:16px 0 8px">Gate 2: failing checks</div>` + dataTable(['Check', 'Details'], failing.map(([c, s]) => [esc(c.replace(/_/g, ' ')), esc(s)])) : '') + decisionsHtml };
+}
+return [{ json: { notice, to: n.to.join(', '), subject: `[${run.run_id}] ${n.title} · ${run.project}`,
+  html: emailHtml({ preheader: n.title, kicker: n.kicker, title: n.title, intro: esc(n.intro), facts: runFacts(run),
+    body: n.body, footer: runFooter(run, run.execution_url) }) } }];
+"""
+
+
+def build_code_run(target):
+    wf = WF("ca-code-run", WF_CODE_RUN, "CA – code run", target)
+    default_mode = MODES[0][1] if target == "server" else MODES[1][1]
+
+    wf.note("Note: how it works", (-1700, -520), (
+        "## CA – code run (Workflow A)\n"
+        "One execution per run, from intake to the end.\n\n"
+        "1. **Intake**: the form (people) or the API (systems, tests) → `New run`.\n"
+        "2. **Next step** is the state machine: it decides the next action, logs events and recomputes the "
+        "ca_runs row from the run's history.\n"
+        "3. **Stage**: send to the runner, wait for its call-back, back to Next step.\n"
+        "4. **Gate**: email + one-time link, wait for the decision page (or GitHub), back to Next step.\n"
+        "5. **Finish**: the closing email.\n\n"
+        "Generated by `n8n/build_workflows.py`: change the script, not this canvas."), width=520, height=330)
+
+    # ---- intake (form or API)
     wf.add("Intake form", "n8n-nodes-base.formTrigger", 2.6, {
         "authentication": "n8nUserAuth",
         "formTitle": "Start a code run",
-        "formDescription": "Submit one specification. The agent analyses it and builds the change; the approver "
-                           "decides at each gate by email. You get a confirmation email with the run number.",
+        "formDescription": "Submit one specification. The agent analyses it and builds the change; people decide "
+                           "at each gate by email. You get a confirmation email with the run number.",
         "formFields": {"values": [
             {"fieldLabel": "Client", "fieldName": "client", "fieldType": "dropdown", "requiredField": True,
-             "defaultValue": "pilot", "fieldOptions": {"values": [{"option": "pilot"}]}},
-            {"fieldLabel": "Project or ticket", "fieldName": "project", "fieldType": "text",
-             "placeholder": "e.g. FS-SAL-07 Credit limit check", "requiredField": True},
+             "defaultValue": "pilot", "fieldOptions": {"values": [{"option": k} for k in (client_repos() or {"pilot": ""})]}},
+            {"fieldLabel": "Project name", "fieldName": "project", "fieldType": "text",
+             "placeholder": "e.g. Credit limit check on sales orders", "requiredField": True},
             {"fieldLabel": "Category", "fieldName": "category", "fieldType": "dropdown", "requiredField": True,
              "defaultValue": "Enhancement", "fieldOptions": {"values": [{"option": "Enhancement"}, {"option": "Report"}]}},
+            {"fieldLabel": "Priority", "fieldName": "priority", "fieldType": "dropdown", "requiredField": True,
+             "defaultValue": "Normal", "fieldOptions": {"values": [{"option": "Low"}, {"option": "Normal"}, {"option": "High"}]}},
             {"fieldLabel": "Base branch", "fieldName": "base_branch", "fieldType": "text", "defaultValue": "main",
              "requiredField": True},
             {"fieldLabel": "Functional specification (FS)", "fieldName": "fs_file", "fieldType": "file",
              "multipleFiles": False, "acceptFileTypes": ".pdf, .docx, .md, .txt", "requiredField": True},
             {"fieldLabel": "Technical specification (TS), optional", "fieldName": "ts_file", "fieldType": "file",
              "multipleFiles": False, "acceptFileTypes": ".pdf, .docx, .md, .txt", "requiredField": False},
-            {"fieldLabel": "Test mode (simulation: sample results, no AI, no cost)", "fieldName": "simulation",
-             "fieldType": "dropdown", "requiredField": True, "defaultValue": SIM_OPTIONS[0],
-             "fieldOptions": {"values": [{"option": o} for o in SIM_OPTIONS]}},
+            {"fieldLabel": "Business requirements (BRS), optional", "fieldName": "brs_file", "fieldType": "file",
+             "multipleFiles": False, "acceptFileTypes": ".pdf, .docx, .md, .txt", "requiredField": False},
+            {"fieldLabel": "Run mode", "fieldName": "mode", "fieldType": "dropdown", "requiredField": True,
+             "defaultValue": default_mode, "fieldOptions": {"values": [{"option": label} for _, label in MODES]}},
         ]},
         "responseMode": "onReceived",
         "options": {"path": INTAKE_PATH, "buttonLabel": "Start the run", "appendAttribution": False,
@@ -626,384 +1143,462 @@ def build_code_run():
                     "respondWithOptions": {"values": {"respondWith": "text", "formSubmittedText":
                                                       "The run has started. A confirmation email with the run "
                                                       "number is on its way."}}},
-    }, (-1200, Y0), webhookId=nid("ca-code-run", "intake/webhook"),
+    }, (-1700, 0), webhookId=nid("ca-code-run", "intake/webhook"),
         notes="Only people logged in to n8n can open this form. No Form node may follow it in this workflow: "
               "that would turn it into a multi-page form and keep the requester waiting for the gates.")
-    read_settings(wf, "Read settings", (-960, Y0))
-    code(wf, "New run", (-720, Y0), f"""
-// The run record: one per submitted form. Every later node reads it with {RUN}.
-const form = $('Intake form').first().json;
-const s = $input.first().json;
-if (!s.approver_email) {{
-  throw new Error('No settings: run the workflow "CA – setup" once, then check the ca_settings table.');
+    code(wf, "Read the form", (-1460, 0), f"""
+// The submitted form as an intake request: fields plus the uploaded files (base64, for the runner).
+const item = $input.first();
+const f = item.json;
+const KINDS = {{ fs_file: 'FS', ts_file: 'TS', brs_file: 'BRS' }};
+const MODES = {json.dumps({label: key for key, label in MODES})};
+const documents = [];
+for (const [key, meta] of Object.entries(item.binary ?? {{}})) {{
+  const field = Object.keys(KINDS).find((k) => key === k || key.startsWith(k + '_'));
+  if (!field) continue;
+  const buf = await this.helpers.getBinaryDataBuffer(0, key);
+  documents.push({{ kind: KINDS[field], name: meta.fileName ?? key, media_type: meta.mimeType ?? '', bytes: buf.length,
+    content_base64: buf.toString('base64') }});
 }}
-const simulations = {{
-  '{SIM_OPTIONS[0]}': 'ok',
-  '{SIM_OPTIONS[1]}': 'questions',
-  '{SIM_OPTIONS[2]}': 'gate2_fail',
-  '{SIM_OPTIONS[3]}': 'stage_fail',
-}};
-const fileNames = (f) => [].concat(f ?? []).map((x) => x.filename).filter(Boolean).join(', ');
+return [{{ json: {{ source: 'form', client: f.client, project: f.project, category: f.category, priority: f.priority,
+  base_branch: f.base_branch, mode: MODES[f.mode] ?? 'invalid', requested_by: f.user?.email ?? '', documents }} }}];
+""")
+    webhook(wf, "Intake API", (-1700, 300), INTAKE_API_PATH, "POST", "responseNode", auth=CA_API,
+            notes="POST a JSON run request (see n8n/README.md). Header X-CA-Token. Used by other systems and by "
+                  "the automated tests; the form is the way in for people.")
+    # The intake checks, shared by the API path (which must answer before it joins the form path) and 'New run'.
+    check_js = f"""
+function checkIntake(intake) {{
+  const CLIENTS = {json.dumps(sorted(client_repos() or {"pilot": ""}))};
+  const MODES = {json.dumps([k for k, _ in MODES])};
+  const MAX = {MAX_DOC_MB} * 1000 * 1000;
+  const errors = [];
+  const lower = (v) => String(v ?? '').trim().toLowerCase();
+  const client = lower(intake.client), category = lower(intake.category), priority = lower(intake.priority) || 'normal';
+  const project = String(intake.project ?? '').trim(), base_branch = String(intake.base_branch ?? '').trim() || 'main';
+  if (!CLIENTS.includes(client)) errors.push(`Client must be one of: ${{CLIENTS.join(', ')}}.`);
+  if (project.length < 3 || project.length > 200) errors.push('Project name must be 3 to 200 characters.');
+  if (!['enhancement', 'report'].includes(category)) errors.push('Category must be Enhancement or Report.');
+  if (!['low', 'normal', 'high'].includes(priority)) errors.push('Priority must be Low, Normal or High.');
+  if (!/^[A-Za-z0-9][A-Za-z0-9._\\/-]{{0,99}}$/.test(base_branch) || base_branch.includes('..')) errors.push('Base branch is not a valid branch name.');
+  if (!MODES.includes(intake.mode)) errors.push('Run mode is not one of the listed modes.');
+  const docs = intake.documents ?? [];
+  if (!docs.some((d) => d.kind === 'FS')) errors.push('The functional specification (FS) is required.');
+  if (docs.length > 4) errors.push('At most 4 documents.');
+  for (const d of docs) {{
+    if (!['FS', 'TS', 'BRS', 'CFD'].includes(d.kind)) errors.push(`${{d.name || 'A document'}}: kind must be FS, TS, BRS or CFD.`);
+    if (!/^[^\\/\\\\:*?"<>|]{{1,200}}$/.test(d.name)) errors.push(`${{d.name || 'A document'}}: the file name is not allowed.`);
+    if (!/\\.(pdf|docx|md|txt)$/i.test(d.name)) errors.push(`${{d.name}}: only .pdf, .docx, .md and .txt files are accepted.`);
+    if (!d.bytes) errors.push(`${{d.name}}: the file is empty.`);
+    if (d.bytes > MAX) errors.push(`${{d.name}}: larger than {MAX_DOC_MB} MB.`);
+  }}
+  if (new Set(docs.map((d) => d.kind)).size !== docs.length) errors.push('Each kind of document may be sent once.');
+  return {{ errors, client, category, priority, project: project.slice(0, 200), base_branch,
+    mode: MODES.includes(intake.mode) ? intake.mode : 'invalid', docs }};
+}}
+const newRunId = () => `R-${{$now.toFormat('yyyyMMdd')}}-${{$execution.id}}`;
+"""
+    code(wf, "Read the API request", (-1460, 300), check_js + """
+// The API body as an intake request, checked here so 'Answer the API' can reply before the path joins the
+// form's. (n8n refuses a form whose later nodes include a Respond to Webhook node, so the reply must stay on
+// this path.) 'New run' runs the same checks again for both ways in.
+const b = $input.first().json.body ?? {};
+const documents = (Array.isArray(b.documents) ? b.documents : []).map((d) => {
+  const content = String(d?.content_base64 ?? '');
+  return { kind: String(d?.kind ?? '').toUpperCase(), name: String(d?.name ?? ''), media_type: String(d?.media_type ?? ''),
+    bytes: Math.floor(content.replace(/=+$/, '').length * 3 / 4), content_base64: content };
+});
+const intake = { source: 'api', client: b.client, project: b.project, category: b.category, priority: b.priority ?? 'normal',
+  base_branch: b.base_branch ?? 'main', mode: b.mode ?? 'live', requested_by: b.requested_by ?? '', documents };
+return [{ json: { ...intake, run_id: newRunId(), errors: checkIntake(intake).errors } }];
+""")
+    respond(wf, "Answer the API", (-1220, 300), "={{ JSON.stringify($json.errors.length ? { accepted: false, errors: $json.errors } : { accepted: true, run_id: $json.run_id }) }}",
+            "={{ $json.errors.length ? 400 : 202 }}", content_type="application/json", kind="text")
+    read_settings(wf, "Read settings", (-1220, 0))
+    code(wf, "New run", (-980, 0), f"""{check_js}
+// The run: one per intake. Every later node reads it with {RUN}. Checks are the same for form and API.
+const intake = $('Read the form').isExecuted ? $('Read the form').first().json : $('Read the API request').first().json;
+const s = $input.first().json;
+if (!s.approver_email) throw new Error('No settings: run n8n/deploy.py, then check the ca_settings table.');
+const c = checkIntake(intake);
+const {{ errors, client, category, priority, project, base_branch, docs }} = c;
 const base = String(s.n8n_url || '').replace(/\\/$/, '');
+const kb = (n) => `${{Math.max(1, Math.round(n / 1024))}} KB`;
 return [{{ json: {{
-  run_id: `R-${{$now.toFormat('yyyyMMdd')}}-${{$execution.id}}`,
-  client: form.client,
-  project: String(form.project).trim(),
-  category: String(form.category).toLowerCase(),
-  base_branch: String(form.base_branch || 'main').trim(),
-  simulation: simulations[form.simulation] ?? 'ok',
-  mode: 'simulated',
-  requested_by: form.user?.email ?? '',
-  fs_file: fileNames(form.fs_file),
-  ts_file: fileNames(form.ts_file),
+  run_id: intake.run_id ?? newRunId(),
+  execution_id: String($execution.id),
+  source: intake.source, errors,
+  client, project, category, priority, base_branch,
+  mode: c.mode,
+  requested_by: String(intake.requested_by ?? '').trim(),
+  documents: docs,
+  doc_summary: docs.map((d) => `${{d.kind}} ${{d.name}} (${{kb(d.bytes)}})`).join(', ') || 'none',
+  fs_file: docs.find((d) => d.kind === 'FS')?.name ?? '',
+  ts_file: docs.find((d) => d.kind === 'TS')?.name ?? '',
   approver: s.approver_email,
+  curator: s.curator_email || s.approver_email,
   sender: s.sender_email,
   n8n_url: base,
   max_rounds: Number(s.max_rounds) || 3,
+  expiry_hours: Number(s.gate_expiry_hours) || 336,
+  gate4_enabled: s.gate4_enabled !== false,
   execution_url: `${{base}}/workflow/${{$workflow.id}}/executions/${{$execution.id}}`,
   started_at: $now.toISO(),
 }} }}];
 """)
-    wf.add("Log new run", "n8n-nodes-base.dataTable", 1.1, {
-        "resource": "row", "operation": "insert", "dataTableId": table("ca_runs"),
-        "columns": mapping({k: f"={{{{ $json.{k} }}}}" for k in
-                            ("run_id", "client", "project", "category", "mode", "requested_by", "approver",
-                             "fs_file", "ts_file", "started_at")}
-                           | {"status": "analysing", "stage": "analyse", "n8n_execution": "={{ $json.execution_url }}"}),
-        "options": {}}, (-480, Y0))
-    set_node(wf, "Notice: run started", (-240, Y0 - 160), {"notice": "started"})
-    wf.chain("Intake form", "Read settings", "New run", "Log new run", "Notice: run started")
+    if_true(wf, "Request complete?", (-740, 0), f"={{{{ {RUN}.errors.length === 0 }}}}")
+    runs_cols = {k: f"={{{{ {RUN}.{k} }}}}" for k in ("run_id", "client", "project", "category", "priority", "mode",
+                                                      "base_branch", "requested_by", "approver", "curator", "fs_file",
+                                                      "ts_file", "execution_id", "started_at")}
+    insert(wf, "Log new run", (-20, -100), "ca_runs", runs_cols | {
+        "status": "analysing", "stage": "analyse", "documents": f"={{{{ {RUN}.doc_summary }}}}",
+        "n8n_execution": f"={{{{ {RUN}.execution_url }}}}", "rounds_analyse": "={{ 0 }}", "rounds_build": "={{ 0 }}",
+        "cost_usd": "={{ 0 }}"})
+    insert(wf, "Log rejected run", (-20, 120), "ca_runs", runs_cols | {
+        "status": "rejected at intake", "documents": f"={{{{ {RUN}.doc_summary }}}}",
+        "summary": f"={{{{ {RUN}.errors.join(' ') }}}}", "n8n_execution": f"={{{{ {RUN}.execution_url }}}}",
+        "finished_at": "={{ $now.toISO() }}"})
+    code(wf, "Notice: started", (220, -100), "return [{ json: { notice: 'started' } }];")
+    code(wf, "Notice: rejected", (220, 120), "return [{ json: { notice: 'rejected' } }];")
+    wf.chain("Intake form", "Read the form", "Read settings")
+    wf.chain("Intake API", "Read the API request", "Answer the API", "Read settings")
+    wf.chain("Read settings", "New run", "Request complete?")
+    wf.link("Request complete?", "Log new run", 0)
+    wf.link("Request complete?", "Log rejected run", 1)
+    wf.link("Log new run", "Notice: started")
+    wf.link("Log rejected run", "Notice: rejected")
 
-    # ---- analyse
-    history_code(wf, "Prepare analyse", (-240, Y0), prepare_js(
-        "analyse", "run.simulation === 'questions' && round === 1 ? 'needs_input' : 'done'",
-        "const answers = decisions.filter((d) => d.gate === 'questions').map((d) => d.answers);\n"
-        "if (answers.length) input.answers = answers.join('\\n\\n');\n"
-        "if (last?.gate === 'gate1' && last.decision === 'Reject') input.gate1_feedback = last.comment;"))
-    if_node(wf, "Analyse: within round limit?", (0, Y0), condition("={{ $json.over_limit }}", "boolean", "false", single=True))
-    send_stage(wf, "Send analyse", (240, Y0))
-    wait_stage(wf, "Wait for analyse", (480, Y0), 45)
-    switch(wf, "Analyse result", (720, Y0), "={{ $json.body?.status ?? 'no_result' }}", ["needs_input", "done"], "failed")
-    set_node(wf, "Ask: questions", (960, Y0 - 100), {"gate": "questions"})
-    set_node(wf, "Ask: Gate 1", (960, Y0 + 60), {"gate": "gate1"})
-    wf.chain("Prepare analyse", "Analyse: within round limit?", "Send analyse", "Wait for analyse", "Analyse result")
-    wf.link("Analyse: within round limit?", "Run failed", 1)
-    wf.link("Send analyse", "Run failed", 1)
-    wf.link("Analyse result", "Ask: questions", 0)
-    wf.link("Analyse result", "Ask: Gate 1", 1)
-    wf.link("Analyse result", "Run failed", 2)
-    wf.link("Ask: questions", "Compose gate")
-    wf.link("Ask: Gate 1", "Compose gate")
+    # ---- notices (started, rejected, and the end of a run): one template
+    YN = 1100
+    code(wf, "Compose notice", (460, YN), NOTICE_JS, lib=True, history=True)
+    email(wf, "Email the notice", (700, YN), "={{ $json.to }}", "={{ $json.subject }}", "={{ $json.html }}",
+          f"={{{{ {RUN}.sender }}}}")
+    if_true(wf, "Run starting?", (940, YN), "={{ $('Compose notice').last().json.notice === 'started' }}")
+    code(wf, "Start", (1180, YN - 80), "return [{ json: { kind: 'start' } }];")
+    wf.link("Notice: started", "Compose notice")
+    wf.link("Notice: rejected", "Compose notice")
+    wf.chain("Compose notice", "Email the notice", "Run starting?")
+    wf.link("Run starting?", "Start", 0)
 
-    # ---- build + Gate 2 (automatic)
-    history_code(wf, "Prepare build", (-240, Y1), prepare_js(
-        "build", "run.simulation === 'gate2_fail' ? 'failed' : 'done'",
-        "const approval = decisions.filter((d) => d.gate === 'gate1' && d.decision === 'Approve').pop();\n"
-        "if (approval?.comment) input.gate1_comment = approval.comment;\n"
-        "if (last?.gate === 'gate3' && last.outcome === 'Changes requested') input.review_feedback = last.comment;"))
-    if_node(wf, "Build: within round limit?", (0, Y1), condition("={{ $json.over_limit }}", "boolean", "false", single=True))
-    send_stage(wf, "Send build", (240, Y1))
-    wait_stage(wf, "Wait for build", (480, Y1), 150)
-    if_node(wf, "Gate 2: checks passed?", (720, Y1), condition(
-        "={{ $json.body?.status === 'done' && Object.keys($json.body?.checks ?? {}).length > 0 && "
-        "Object.values($json.body.checks).every((c) => c.ok) }}", "boolean", "true", single=True))
-    wb = "$('Wait for build').last().json.body"
-    runs_update(wf, "Log: Gate 2 passed", (960, Y1), {
-        "gate2": f"={{{{ 'passed ' + $now.toFormat('yyyy-MM-dd HH:mm') + ': ' + Object.entries({wb}.checks).map(([n, c]) => n + ' ' + c.summary).join('; ') }}}}",
-        "branch": f"={{{{ {wb}.branch ?? '' }}}}", "status": "reviewing", "stage": "review",
-        "rounds_build": "={{ $('Prepare build').last().json.round }}", "summary": f"={{{{ {wb}.summary }}}}"})
-    wf.chain("Prepare build", "Build: within round limit?", "Send build", "Wait for build", "Gate 2: checks passed?")
-    wf.link("Build: within round limit?", "Run failed", 1)
-    wf.link("Send build", "Run failed", 1)
-    wf.link("Gate 2: checks passed?", "Log: Gate 2 passed", 0)
-    wf.link("Gate 2: checks passed?", "Run failed", 1)
-    wf.link("Log: Gate 2 passed", "Prepare review")
+    # ---- the state machine
+    Y = 500
+    code(wf, "Next step", (220, Y), NEXT_STEP_JS, lib=True, history=True,
+         notes="The state machine (see the note). Throws on an impossible input, so CA – error alert closes the run.")
+    runs_update(wf, "Save the run", (460, Y), {c: f"={{{{ $('Next step').last().json.row.{c} }}}}" for c in STATE_COLUMNS},
+                notes="The run's row, recomputed from its whole history at every step.")
+    code(wf, "Events", (700, Y), "return $('Next step').last().json.events.map((e) => ({ json: e }));")
+    insert_events(wf, "Log the events", (940, Y))
+    code(wf, "Continue", (1180, Y), """
+// The step the machine took (without the row and events, which are saved). Its runs are the run's history.
+const { row, events, ...step } = $('Next step').last().json;
+return [{ json: step }];
+""")
+    switch(wf, "Route", (1420, Y), "={{ $json.action }}", ["stage", "gate", "finish"])
+    wf.link("Start", "Next step")
+    wf.chain("Next step", "Save the run", "Events", "Log the events", "Continue", "Route")
+    wf.link("Route", "Compose notice", 2)
 
-    # ---- review
-    history_code(wf, "Prepare review", (-240, Y2), prepare_js("review", "run.simulation === 'stage_fail' ? 'failed' : 'done'"))
-    if_node(wf, "Review: within round limit?", (0, Y2), condition("={{ $json.over_limit }}", "boolean", "false", single=True))
-    send_stage(wf, "Send review", (240, Y2))
-    wait_stage(wf, "Wait for review", (480, Y2), 60)
-    if_node(wf, "Review done?", (720, Y2), condition("={{ $json.body?.status ?? 'no_result' }}", "string", "equals", "done"))
-    wr = "$('Wait for review').last().json.body"
-    runs_update(wf, "Log: pull request open", (960, Y2), {
-        "pr_url": f"={{{{ {wr}.pull_request?.url ?? '' }}}}", "summary": f"={{{{ {wr}.summary }}}}"})
-    set_node(wf, "Ask: Gate 3", (1200, Y2), {"gate": "gate3"})
-    wf.chain("Prepare review", "Review: within round limit?", "Send review", "Wait for review", "Review done?")
-    wf.link("Review: within round limit?", "Run failed", 1)
-    wf.link("Send review", "Run failed", 1)
-    wf.link("Review done?", "Log: pull request open", 0)
-    wf.link("Review done?", "Run failed", 1)
-    wf.chain("Log: pull request open", "Ask: Gate 3", "Compose gate")
+    # ---- a stage: send it, wait for the runner's call-back
+    YS = 200
+    wf.add("Send the stage", "n8n-nodes-base.httpRequest", 4.2, {
+        "method": "POST", "url": RUNNER_URL, "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth", "sendBody": True, "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ ...$json.request, resume_url: $execution.resumeUrl, "
+                    "...($json.with_documents ? { documents: " + RUN + ".documents.map((d) => ({ kind: d.kind, "
+                    "name: d.name, media_type: d.media_type, content_base64: d.content_base64 })) } : {}) }) }}",
+        "options": {"timeout": 60000}}, (1660, YS), credentials=CODE_RUNNER, retryOnFail=True, maxTries=3,
+        waitBetweenTries=5000, onError="continueErrorOutput",
+        notes="Starts the stage on the runner (202 at once). Retrying is safe: the same request_id never starts a "
+              "second job. Spec documents travel with every analyse request.")
+    wf.add("Wait for the stage", "n8n-nodes-base.wait", 1.1, {
+        "resume": "webhook", "httpMethod": "POST", "incomingAuthentication": "headerAuth",
+        "limitWaitTime": True, "limitType": "afterTimeInterval",
+        "resumeAmount": "={{ $('Continue').last().json.wait_minutes }}", "resumeUnit": "minutes", "options": {}},
+        (1900, YS), webhookId=nid("ca-code-run", "stage/webhook"), credentials=CODE_RUNNER,
+        notes="Woken by the runner's result (X-Runner-Token checked). Limit = the stage's time limit + call-back "
+              "retries; past it the stage counts as 'no result' and the retry gate opens.")
+    code(wf, "Stage result", (2140, YS), """
+// The runner's answer to the stage just sent, or why there is none: refused, unreachable, or no call-back
+// in time. A late call-back of an earlier attempt is marked stale and the wait goes on.
+const step = $('Continue').last().json;
+const j = $input.first().json;
+const out = { kind: 'stage_result', stage: step.stage, request_id: step.request.request_id, at: $now.toISO(),
+  body: null, send_error: null, retryable: false, stale: false };
+if (j.body && typeof j.body === 'object' && j.body.request_id) {
+  if (j.body.request_id !== step.request.request_id) out.stale = true;
+  else out.body = j.body;
+} else if (j.error) {
+  const msg = typeof j.error === 'string' ? j.error : (j.error.message ?? JSON.stringify(j.error));
+  const code = Number((String(msg).match(/\\b([45]\\d\\d)\\b/) ?? [])[1]) || null;
+  out.send_error = `The runner refused the ${step.stage} request or could not be reached${code ? ` (HTTP ${code})` : ''}: ${msg}`.slice(0, 2000);
+  out.retryable = !code || code === 429 || code === 502 || code === 503 || code === 504;
+}
+return [{ json: out }];
+""")
+    if_true(wf, "Current attempt?", (2380, YS), "={{ !$json.stale }}")
+    wf.link("Route", "Send the stage", 0)
+    wf.link("Send the stage", "Wait for the stage", 0)
+    wf.link("Send the stage", "Stage result", 1)
+    wf.chain("Wait for the stage", "Stage result", "Current attempt?")
+    wf.link("Current attempt?", "Next step", 0)
+    wf.link("Current attempt?", "Wait for the stage", 1)
 
-    # ---- retro
-    history_code(wf, "Prepare retro", (-240, Y3), prepare_js("retro", "'done'"))
-    send_stage(wf, "Send retro", (0, Y3))
-    wait_stage(wf, "Wait for retro", (240, Y3), 40)
-    if_node(wf, "Retro done?", (480, Y3), condition("={{ $json.body?.status ?? 'no_result' }}", "string", "equals", "done"))
-    wt = "$('Wait for retro').last().json.body"
-    if_node(wf, "Lessons proposed?", (720, Y3), condition(f"={{{{ ({wt}.memory_candidates ?? []).length }}}}", "number", "gt", 0))
-    set_node(wf, "Ask: Gate 5", (960, Y3 - 80), {"gate": "gate5"})
-    wf.chain("Prepare retro", "Send retro", "Wait for retro", "Retro done?", "Lessons proposed?")
-    wf.link("Send retro", "Run failed", 1)
-    wf.link("Retro done?", "Run failed", 1)
-    wf.link("Lessons proposed?", "Ask: Gate 5", 0)
-    wf.link("Lessons proposed?", "Gate 5 result", 1)
-    wf.link("Ask: Gate 5", "Compose gate")
-
-    # ---- the human step: one email + one decision page for every gate
-    code(wf, "Compose gate", (-240, YH), f"""
-// What the approver sees for this gate: the email, and the decision page served by "CA – decision".
-const run = {RUN};
-const gate = $input.first().json.gate;
-const wa = $('Wait for analyse').last()?.json.body ?? {{}};
-let page;
-if (gate === 'questions') {{
-  page = {{ kicker: 'Questions', title: 'The agent needs your answers', status: 'waiting: answers to questions',
-    intro: 'Before it can write the technical specification, the agent needs these points cleared up.',
-    content_html: `<div style="font-weight:600;margin:0 0 8px">Questions</div><ol style="margin:0;padding-left:22px">${{(wa.questions ?? []).map((q) => `<li style="margin:0 0 8px">${{esc(q)}}</li>`).join('')}}</ol>`,
-    fields: [{{ name: 'answers', type: 'textarea', label: 'Your answers', required: true, placeholder: '1. ...\\n2. ...\\n3. ...', hint: 'Answer each question by its number.' }}],
-    submit: 'Send the answers', button: 'Answer the questions' }};
-}} else if (gate === 'gate1') {{
-  page = {{ kicker: 'Gate 1 of 5', title: 'Approve the technical specification', status: 'waiting: Gate 1',
-    intro: 'Check the draft below. Approve it to start the build, or reject it with what must change; the agent then writes a new draft.',
-    content_html: callout(esc(wa.summary), C.accent, C.accent_soft) + md(wa.details?.ts_draft ?? ''),
-    fields: [{{ name: 'decision', type: 'radio', label: 'Decision', options: ['Approve', 'Reject'], required: true }},
-      {{ name: 'comment', type: 'textarea', label: 'Comment', placeholder: 'What must change? (required when you reject)', required_if: {{ field: 'decision', values: ['Reject'] }} }}],
-    submit: 'Submit the decision', button: 'Review and decide' }};
-}} else if (gate === 'gate3') {{
-  const wr = $('Wait for review').last().json.body;
-  const wb = $('Wait for build').last().json.body;
-  const tick = (ok) => ok ? `<span style="color:${{C.ok}};font-weight:600">Passed</span>` : `<span style="color:${{C.bad}};font-weight:600">Failed</span>`;
-  page = {{ kicker: 'Gate 3 of 5', title: 'Review and merge the pull request', status: 'waiting: Gate 3',
-    intro: 'Review the change on GitHub, then record what you did: merged, asked for changes, or closed it.',
-    content_html: callout(esc(wr.summary), C.accent, C.accent_soft)
-      + factsTable([['Pull request', wr.pull_request?.url ? `<a href="${{esc(wr.pull_request.url)}}" style="color:${{C.accent}}">${{esc(wr.pull_request.url)}}</a>` : 'none'], ['Branch', `<code>${{esc(wr.branch ?? wb.branch ?? '')}}</code>`]])
-      + `<div style="font-weight:600;margin:16px 0 8px">Gate 2: automated checks</div>`
-      + dataTable(['Check', 'Result', 'Details'], Object.entries(wb.checks ?? {{}}).map(([n, c]) => [esc(n.replace(/_/g, ' ')), tick(c.ok), esc(c.summary)])),
-    fields: [{{ name: 'outcome', type: 'radio', label: 'Outcome', options: ['Merged', 'Changes requested', 'Closed without merging'], required: true }},
-      {{ name: 'comment', type: 'textarea', label: 'Comment', placeholder: 'What must change? (required when you ask for changes)', required_if: {{ field: 'outcome', values: ['Changes requested'] }} }}],
-    submit: 'Record the outcome', button: 'Record the outcome' }};
-}} else {{
-  const wt = $('Wait for retro').last().json.body;
-  const lessons = wt.memory_candidates ?? [];
-  page = {{ kicker: 'Gate 5 of 5', title: 'Keep or reject the proposed lessons', status: 'waiting: Gate 5',
-    intro: 'The agent proposes these lessons for its memory. Only what you keep is used in later runs.',
-    content_html: callout(esc(wt.summary), C.accent, C.accent_soft),
-    email_html: callout(esc(wt.summary), C.accent, C.accent_soft)
-      + dataTable(['Lesson', 'Level', 'Text', 'Evidence'], lessons.map((l) => [`<strong>${{esc(l.id)}}</strong>`, esc(l.level), esc(l.text), esc(l.evidence ?? '')])),
-    fields: [...lessons.map((l) => ({{ name: l.id, type: 'lesson', level: l.level, text: l.text, evidence: l.evidence ?? '', required: true }})),
-      {{ name: 'notes', type: 'textarea', label: 'Edits or notes', placeholder: 'Optional: how a kept lesson should be worded' }}],
-    submit: 'Save the decisions', button: 'Review the lessons' }};
-}}
-const html = emailHtml({{
-  preheader: `${{page.title}} for ${{run.project}}`,
-  kicker: page.kicker, title: page.title, intro: esc(page.intro),
-  facts: runFacts(run), body: page.email_html ?? page.content_html,
-  cta: button('%%DECISION_LINK%%', page.button),
-  ctaNote: 'The button opens a page in n8n where you decide. The link works once.',
-  footer: runFooter(run, run.execution_url),
-}});
-const gatePage = {{ gate, kicker: page.kicker, title: page.title, intro: esc(page.intro), content_html: page.content_html,
-  fields: page.fields, submit: page.submit }};
-return [{{ json: {{ gate, status: page.status, subject: `[${{run.run_id}}] ${{page.kicker}}: ${{page.title}} · ${{run.project}}`,
-  html, gate_page: JSON.stringify(gatePage) }} }}];
-""", lib=True)
+    # ---- a gate: email with a one-time link, wait for the decision page (or GitHub)
+    YG = 800
+    code(wf, "Compose the gate", (1660, YG), COMPOSE_GATE_JS, lib=True)
     wf.add("New one-time token", "n8n-nodes-base.crypto", 2, {
-        "action": "generate", "dataPropertyName": "token", "encodingType": "hex", "stringLength": 40}, (0, YH),
-        notes="128+ bits of randomness for the decision link. Stored in ca_runs; cleared once the decision is in.")
+        "action": "generate", "dataPropertyName": "token", "encodingType": "hex", "stringLength": 40}, (1900, YG),
+        notes="160 bits of randomness for the decision link. Stored in ca_runs; cleared at the next step.")
     g = "$('New one-time token').last().json"
-    runs_update(wf, "Log: waiting for decision", (240, YH), {
+    runs_update(wf, "Mark the run waiting", (2140, YG), {
         "status": f"={{{{ {g}.status }}}}", "pending_gate": f"={{{{ {g}.gate }}}}",
         "gate_token": f"={{{{ {g}.token }}}}", "gate_page": f"={{{{ {g}.gate_page }}}}",
-        "resume_url": "={{ $execution.resumeUrl }}"})
-    link = (f"{RUN}.n8n_url + '/webhook/{DECISION_PATH}?run=' + encodeURIComponent({RUN}.run_id) + '&gate=' + "
-            f"{g}.gate + '&token=' + {g}.token")
-    email_html(wf, "Email the approver", (480, YH), f"={{{{ {RUN}.approver }}}}", f"={{{{ {g}.subject }}}}",
-               f"={{{{ {g}.html.replace('%%DECISION_LINK%%', {link}) }}}}")
-    wf.add("Wait for decision", "n8n-nodes-base.wait", 1.1, {
+        "resume_url": "={{ $execution.resumeUrl }}", "pending_since": "={{ $now.toISO() }}",
+        "gate_expires_at": f"={{{{ {g}.expires_at }}}}"})
+    link_expr = (f"{RUN}.n8n_url + '/webhook/{DECISION_PATH}?run=' + encodeURIComponent({RUN}.run_id) + '&gate=' + "
+                 f"{g}.gate + '&token=' + {g}.token")
+    email(wf, "Email the gate", (2380, YG), f"={{{{ {g}.to }}}}", f"={{{{ {g}.subject }}}}",
+          f"={{{{ {g}.html.replace('%%DECISION_LINK%%', {link_expr}) }}}}", f"={{{{ {RUN}.sender }}}}")
+    wf.add("Wait for the decision", "n8n-nodes-base.wait", 1.1, {
         "resume": "webhook", "httpMethod": "POST", "incomingAuthentication": "headerAuth",
-        "limitWaitTime": False, "options": {}}, (720, YH), webhookId=nid("ca-code-run", "decision/webhook"),
-        credentials=GATE_DECISION,
-        notes="Woken only by the workflow 'CA – decision' (X-Gate-Token), after the approver submits the page. "
-              "Waits as long as needed; open gates show as 'waiting: ...' in ca_runs.")
-    history_code(wf, "Decision received", (960, YH), """
-// The decision that woke the run, plus the run's history for the log: every decision per gate (an audit
-// trail, not just the last one), rounds so far and Claude cost so far.
-return [{ json: {
-  body: $('Wait for decision').last().json.body,
-  gate1: gateHistory('gate1'),
-  gate3: gateHistory('gate3'),
-  gate5: gateHistory('gate5'),
-  rounds_analyse: roundsOf('analyse'),
-  rounds_build: roundsOf('build'),
-  cost_usd: totalCost(),
-} }];
-""")
-    switch(wf, "Route the decision", (1200, YH), "={{ $json.body.gate }}", ["questions", "gate1", "gate3", "gate5"])
-    wf.chain("Compose gate", "New one-time token", "Log: waiting for decision", "Email the approver",
-             "Wait for decision", "Decision received", "Route the decision")
-
-    d = "$('Wait for decision').last().json.body"
-    clear = {"pending_gate": "", "gate_token": ""}
-    hist = "$('Decision received').last().json"
-    rec = lambda gate: {gate: f"={{{{ {hist}.{gate} }}}}", **clear}
-    runs_update(wf, "Log: analysing", (1440, YH - 240), {"status": "analysing", "stage": "analyse", **clear})
-    wf.link("Route the decision", "Log: analysing", 0)
-    if_node(wf, "Gate 1 approved?", (1440, YH - 60), condition(f"={{{{ {d}.decision }}}}", "string", "equals", "Approve"))
-    runs_update(wf, "Log: building", (1680, YH - 120), {
-        "status": "building", "stage": "build", "rounds_analyse": f"={{{{ {hist}.rounds_analyse }}}}",
-        **rec("gate1")})
-    runs_update(wf, "Log: analysing again", (1680, YH + 20), {"status": "analysing", "stage": "analyse", **rec("gate1")})
-    wf.link("Route the decision", "Gate 1 approved?", 1)
-    wf.link("Gate 1 approved?", "Log: building", 0)
-    wf.link("Gate 1 approved?", "Log: analysing again", 1)
-    switch(wf, "Gate 3 outcome", (1440, YH + 200), f"={{{{ {d}.outcome }}}}", ["Merged", "Changes requested"], "Closed")
-    runs_update(wf, "Log: retro", (1680, YH + 160), {"status": "retro", "stage": "retro", **rec("gate3")})
-    runs_update(wf, "Log: building again", (1680, YH + 300), {"status": "building", "stage": "build", **rec("gate3")})
-    runs_update(wf, "Log: closed at Gate 3", (1680, YH + 440), {
-        "status": "closed: not merged", "finished_at": "={{ $now.toISO() }}", **rec("gate3"),
-        "rounds_analyse": f"={{{{ {hist}.rounds_analyse }}}}", "rounds_build": f"={{{{ {hist}.rounds_build }}}}",
-        "cost_usd": f"={{{{ {hist}.cost_usd }}}}"})
-    set_node(wf, "Notice: run closed", (1920, YH + 440), {"notice": "closed"})
-    wf.link("Route the decision", "Gate 3 outcome", 2)
-    wf.link("Gate 3 outcome", "Log: retro", 0)
-    wf.link("Gate 3 outcome", "Log: building again", 1)
-    wf.link("Gate 3 outcome", "Log: closed at Gate 3", 2)
-    wf.chain("Log: closed at Gate 3", "Notice: run closed", "Compose notice")
-    wf.link("Route the decision", "Gate 5 result", 3)
-    # back to the stages (Prepare nodes read decisions from 'Wait for decision', not from $json)
-    wf.link("Log: analysing", "Prepare analyse")
-    wf.link("Log: analysing again", "Prepare analyse")
-    wf.link("Log: building", "Prepare build")
-    wf.link("Log: building again", "Prepare build")
-    wf.link("Log: retro", "Prepare retro")
-
-    history_code(wf, "Gate 5 result", (1440, YH + 600), f"""
-// Gate 5 outcome and run totals. Saving the kept lessons to the client's memory repo comes in Milestone 7.
-const retro = $('Wait for retro').last().json.body;
-const lessons = retro.memory_candidates ?? [];
-const answer = lessons.length ? ($('Wait for decision').last().json.body ?? {{}}) : {{}};
-return [{{ json: {{
-  kept: lessons.filter((l) => answer[l.id] === 'Keep').map((l) => l.id),
-  rejected: lessons.filter((l) => answer[l.id] !== 'Keep').map((l) => l.id),
-  cost_usd: totalCost(),   // Claude cost of every stage result in this run (simulated runs cost nothing)
-  rounds_analyse: roundsOf('analyse'),
-  rounds_build: roundsOf('build'),
-  gate5: lessons.length ? gateHistory('gate5') : `no lessons proposed ${{$now.toFormat('yyyy-MM-dd HH:mm')}}`,
-}} }}];
-""")
-    runs_update(wf, "Log: run done", (1680, YH + 600), {
-        "status": "done", "cost_usd": "={{ $json.cost_usd }}", "summary": f"={{{{ {wt}.summary }}}}",
-        "finished_at": "={{ $now.toISO() }}", "gate5": "={{ $json.gate5 }}", "pending_gate": "",
-        "rounds_analyse": "={{ $json.rounds_analyse }}", "rounds_build": "={{ $json.rounds_build }}",
-        "gate_token": ""})
-    set_node(wf, "Notice: run done", (1920, YH + 600), {"notice": "done"})
-    wf.chain("Gate 5 result", "Log: run done", "Notice: run done", "Compose notice")
-
-    # ---- every failure ends here
-    history_code(wf, "Run failed", (720, YN - 240), f"""
-// Every failure path ends here: a stage failed, Gate 2 failed, the runner refused the request or did not
-// answer within the wait limit, or a stage needed more rounds than ca_settings.max_rounds allows.
-const run = {RUN};
+        "limitWaitTime": True, "limitType": "afterTimeInterval",
+        "resumeAmount": "={{ $('Continue').last().json.expiry_hours }}", "resumeUnit": "hours", "options": {}},
+        (2620, YG), webhookId=nid("ca-code-run", "decision/webhook"), credentials=GATE_DECISION,
+        notes="Woken only by CA – decision or CA – GitHub events (X-Gate-Token). Past gate_expiry_hours the gate "
+              "expires and the run closes; CA – scheduler sends reminders before that.")
+    code(wf, "Decision received", (2860, YG), """
+// The answer that woke the run, or null when the gate expired.
+const step = $('Continue').last().json;
 const j = $input.first().json;
-const b = j.body;
-const fromId = String(b?.request_id ?? j.request_id ?? '').match(/-(analyse|build|review|retro)-\\d+$/)?.[1];
-const latest = ['retro', 'review', 'build', 'analyse'].find((s) => $('Prepare ' + s).isExecuted);
-const stage = b?.stage ?? j.stage ?? fromId ?? latest ?? 'unknown';
-let reason;
-let failing = [];
-if (j.over_limit && stage === 'analyse') {{
-  reason = `The technical spec was not approved after ${{run.max_rounds}} rounds, the limit set by max_rounds in ca_settings. Read the comments in the decisions below, clarify the specification, then start a new run.`;
-}} else if (j.over_limit) {{
-  reason = `The change was not accepted after ${{run.max_rounds}} ${{stage}} rounds, the limit set by max_rounds in ca_settings. Read the comments in the decisions below, then start a new run.`;
-}} else if (j.error) {{
-  reason = `The runner refused the ${{stage}} request or could not be reached: ${{j.error.message ?? JSON.stringify(j.error)}}`;
-}} else if (!b) {{
-  reason = `No result from the runner for ${{stage}} within the wait limit.`;
-}} else {{
-  reason = b.error ? b.error.message : b.summary;
-  if (stage === 'build' && b.checks) failing = Object.entries(b.checks).filter(([, c]) => !c.ok).map(([n, c]) => [n, c.summary]);
-}}
-return [{{ json: {{
-  stage,
-  status: failing.length ? 'failed: Gate 2' : `failed: ${{stage}}`,
-  reason,
-  failing,
-  // Gate 2 failed now, or it passed earlier and a later stage failed: keep that record, never blank it
-  gate2: failing.length
-    ? `failed ${{$now.toFormat('yyyy-MM-dd HH:mm')}}: ${{failing.map(([n, s]) => n + ' ' + s).join('; ')}}`
-    : ($('Log: Gate 2 passed').isExecuted ? ($('Log: Gate 2 passed').last().json.gate2 ?? '') : ''),
-  retryable: b?.error?.retryable === true,
-  rounds_analyse: roundsOf('analyse'),
-  rounds_build: roundsOf('build'),
-  cost_usd: totalCost(),
-}} }}];
+const answer = j.body && typeof j.body === 'object' && j.body.gate === step.gate ? j.body : null;
+if (j.body && !answer) throw new Error(`A decision for gate ${j.body.gate} arrived while ${step.gate} was open.`);
+return [{ json: { kind: 'decision', gate: step.gate, ctx: step.gate_ctx, answer, at: $now.toISO() } }];
 """)
-    runs_update(wf, "Log: run failed", (960, YN - 240), {
-        "status": "={{ $json.status }}", "summary": "={{ $json.reason }}", "gate2": "={{ $json.gate2 }}",
-        "rounds_analyse": "={{ $json.rounds_analyse }}", "rounds_build": "={{ $json.rounds_build }}",
-        "cost_usd": "={{ $json.cost_usd }}",
-        "finished_at": "={{ $now.toISO() }}", "pending_gate": "", "gate_token": ""})
-    set_node(wf, "Notice: run failed", (1200, YN - 240), {"notice": "failed"})
-    wf.chain("Run failed", "Log: run failed", "Notice: run failed", "Compose notice")
+    if_true(wf, "Memory decided?", (3100, YG), "={{ $json.gate === 'gate5' && !!$json.answer }}")
+    code(wf, "Memory decisions", (3340, YG - 100), """
+const d = $('Decision received').last().json;
+const run = $('New run').first().json;
+return d.answer.lessons.map((l) => ({ json: { run_id: run.run_id, client: run.client, project: run.project,
+  candidate_id: l.id, decision: l.decision === 'Keep' ? (l.edited ? 'kept, edited' : 'kept') : 'rejected',
+  statement: l.decision === 'Keep' ? l.statement : '', original_statement: l.original_statement, evidence: l.evidence,
+  suggested_level: l.suggested_level, final_level: l.decision === 'Keep' ? l.level : '', sensitive: l.sensitive,
+  curator: d.answer.actor ?? '', decided_at: d.answer.decided_at } }));
+""")
+    insert(wf, "Log memory decisions", (3580, YG - 100), "ca_memory_decisions",
+           {k: f"={{{{ $json.{k} }}}}" for k, _ in TABLES["ca_memory_decisions"]})
+    code(wf, "Back to the run", (3820, YG - 100), "return [{ json: $('Decision received').last().json }];")
+    wf.link("Route", "Compose the gate", 1)
+    wf.chain("Compose the gate", "New one-time token", "Mark the run waiting", "Email the gate",
+             "Wait for the decision", "Decision received", "Memory decided?")
+    wf.link("Memory decided?", "Memory decisions", 0)
+    wf.link("Memory decided?", "Next step", 1)
+    wf.chain("Memory decisions", "Log memory decisions", "Back to the run", "Next step")
 
-    # ---- notices (started, done, failed, closed): one template
-    code(wf, "Compose notice", (-240, YN), js=f"""
-// Information emails (no decision needed): run started, done, failed, closed.
-const run = {RUN};
-const notice = $input.first().json.notice;
-const to = [...new Set([run.approver, run.requested_by].filter(Boolean))];
-// every decision of the run, for the closing emails
-const decisions = allDecisions();
-const when = (iso) => iso ? DateTime.fromISO(iso).toFormat('d LLL HH:mm') : '';   // e.g. 18 Dec 10:14
-const cap = (t) => String(t ?? '').replace(/^./, (c) => c.toUpperCase());
-const decisionsHtml = decisions.length
-  ? `<div style="font-weight:600;margin:20px 0 8px">Decisions</div>` + dataTable(['Gate', 'Decision', 'When', 'Comment'],
-      decisions.map((d) => [esc(GATE_NAMES[d.gate] ?? d.gate).replace(/ /g, '&nbsp;'), esc(cap(d.label ?? d.decision ?? d.outcome ?? 'answered')), esc(when(d.decided_at)).replace(/ /g, '&nbsp;'),
-        esc(d.comment || d.notes || d.answers || '')]))
-  : '';
-let n;
-if (notice === 'started') {{
-  n = {{ to: [run.requested_by || run.approver], kicker: 'Run started', title: 'Your run has started',
-    intro: 'The agent is analysing the specification. The approver gets an email whenever a decision is needed; you get one when the run ends.',
-    body: factsTable([['Specification', esc(run.fs_file)], ['Technical spec', esc(run.ts_file || 'none: the agent drafts it')], ['Approver', esc(run.approver)]])
-      + `<div style="font-weight:600;margin:16px 0 8px">What happens next</div><ol style="margin:0;padding-left:22px"><li>Analyse: questions if needed, then a technical spec draft</li><li>Gate 1: the approver approves the spec</li><li>Build, then Gate 2: automated checks</li><li>Review and Gate 3: the pull request is merged</li><li>Retro and Gate 5: lessons are kept or rejected</li></ol>` }};
-}} else if (notice === 'done') {{
-  const g5 = $('Gate 5 result').last().json;
-  const pr = $('Wait for review').last().json.body.pull_request?.url;
-  n = {{ to, kicker: 'Run done', title: 'The run is complete', intro: 'All gates are passed. Summary below.',
-    body: callout('Done', C.ok, C.ok_soft) + factsTable([
-      ['Pull request', pr ? `<a href="${{esc(pr)}}" style="color:${{C.accent}}">${{esc(pr)}}</a>` : 'none'],
-      ['Lessons kept', esc(g5.kept.join(', ') || 'none')], ['Lessons rejected', esc(g5.rejected.join(', ') || 'none')],
-      ['Rounds', `analyse ${{g5.rounds_analyse}}, build ${{g5.rounds_build}}`],
-      ['Claude cost', `USD ${{g5.cost_usd.toFixed(2)}}`]]) + decisionsHtml }};
-}} else if (notice === 'closed') {{
-  n = {{ to, kicker: 'Run closed', title: 'The run was closed at Gate 3',
-    intro: 'The pull request was closed without merging, so the run ends here.',
-    body: callout(esc($('Wait for decision').last().json.body.comment || 'No comment given.'), C.warn, C.warn_soft) + decisionsHtml }};
-}} else {{
-  const f = $('Run failed').last().json;
-  n = {{ to, kicker: 'Run failed',
-    title: f.failing.length ? 'The change failed Gate 2 (automated checks)' : `The run stopped at the ${{f.stage}} stage`,
-    intro: f.retryable ? 'This may work on a second try: start a new run with the same specification.' : 'Check the reason below before starting the run again.',
-    body: callout(esc(f.reason), C.bad, C.bad_soft)
-      + (f.failing.length ? `<div style="font-weight:600;margin:16px 0 8px">Gate 2: failing checks</div>` + dataTable(['Check', 'Details'], f.failing.map(([c, s]) => [esc(c.replace(/_/g, ' ')), esc(s)])) : '') + decisionsHtml }};
-}}
-return [{{ json: {{ notice, to: n.to.join(', '), subject: `[${{run.run_id}}] ${{n.title}} · ${{run.project}}`,
-  html: emailHtml({{ preheader: n.title, kicker: n.kicker, title: n.title, intro: esc(n.intro), facts: runFacts(run),
-    body: n.body, footer: runFooter(run, run.execution_url) }}) }} }}];
-""", lib=True, history=True)
-    email_html(wf, "Email the notice", (0, YN), "={{ $json.to }}", "={{ $json.subject }}", "={{ $json.html }}")
-    switch(wf, "Run started?", (240, YN), "={{ $('Compose notice').last().json.notice }}", ["started"])
-    wf.chain("Notice: run started", "Compose notice", "Email the notice", "Run started?", "Prepare analyse")
-
-    wf.dump({"errorWorkflow": WF_ERROR, "saveManualExecutions": True,
+    return wf.done({"errorWorkflow": WF_ERROR, "saveManualExecutions": True,
              "saveDataSuccessExecution": "all", "saveDataErrorExecution": "all"})
 
 
+# ================================================================ CA – GitHub events (Workflow B)
+
+def build_github(target):
+    wf = WF("ca-github-events", WF_GITHUB, "CA – GitHub events", target)
+    repos = client_repos()
+    owner, repo = (next(iter(repos.values())) if repos else "owner/repo").split("/")
+    wf.add("GitHub", "n8n-nodes-base.githubTrigger", 1, {
+        "authentication": "accessToken",
+        "owner": {"__rl": True, "mode": "name", "value": owner},
+        "repository": {"__rl": True, "mode": "name", "value": repo},
+        "events": ["pull_request", "pull_request_review"], "options": {}}, (0, 0),
+        credentials=GITHUB_API, webhookId=nid("ca-github-events", "github/webhook"), disabled=target != "server",
+        notes="Server only. Registers a signed webhook on the client repo (n8n generates the secret and checks "
+              "X-Hub-Signature-256 on every delivery). One trigger per client repo.")
+    webhook(wf, "Replay an event (tests)", (0, 240), REPLAY_PATH, "POST", "lastNode", auth=CA_API,
+            disabled=target == "server",
+            notes="Laptop only (disabled on the server): the automated tests send GitHub's exact payloads here, "
+                  "with the X-GitHub-Event header, to test Gate 3 without a public address.")
+    read_settings(wf, "Read settings", (240, 120))
+    code(wf, "Read the event", (480, 120), f"""
+// Turns a GitHub event into a Gate 3 outcome for one run, or says why it is ignored.
+const t = $('GitHub').isExecuted ? $('GitHub').first().json : $('Replay an event (tests)').first().json;
+const s = $input.first().json;
+const h = Object.fromEntries(Object.entries(t.headers ?? {{}}).map(([k, v]) => [k.toLowerCase(), v]));
+const event = h['x-github-event'], p = t.body ?? {{}};
+const repos = Object.fromEntries(String(s.github_repos ?? '').split(/[;,\\s]+/).filter(Boolean).map((x) => x.split('=')));
+const fullName = p.repository?.full_name ?? '';
+const client = Object.keys(repos).find((k) => repos[k].toLowerCase() === fullName.toLowerCase());
+const pr = p.pull_request ?? {{}};
+const branch = pr.head?.ref ?? '';
+const m = branch.match(/^run\\/(R-[0-9]{{8}}-[0-9]+)$/);
+const out = {{ event, action: p.action, repo: fullName, client: client ?? '', branch, run_id: m?.[1] ?? '', pr_url: pr.html_url ?? '',
+  relevant: false, reason: '', outcome: '', comment: '', actor: '' }};
+if (!client) out.reason = `repository ${{fullName || '(none)'}} is not a client repo in ca_settings.github_repos`;
+else if (!out.run_id) out.reason = `branch ${{branch || '(none)'}} is not a run branch`;
+else if (event === 'pull_request' && p.action === 'closed') {{
+  out.relevant = true;
+  out.outcome = pr.merged ? 'Merged' : 'Closed without merging';
+  out.actor = (pr.merged ? pr.merged_by?.login : p.sender?.login) ?? '';
+}} else if (event === 'pull_request_review' && p.action === 'submitted' && String(p.review?.state).toLowerCase() === 'changes_requested') {{
+  out.relevant = true;
+  out.outcome = 'Changes requested';
+  out.actor = p.review?.user?.login ?? '';
+  out.comment = String(p.review?.body ?? '').slice(0, 4000) || 'Changes requested in GitHub (no comment).';
+}} else out.reason = `${{event}} ${{p.action ?? ''}} does not decide Gate 3`;
+return [{{ json: out }}];
+""")
+    if_true(wf, "Decides Gate 3?", (720, 120), "={{ $json.relevant }}")
+    runs_get(wf, "Find the run", (960, 40), "run_id", "={{ $json.run_id }}")
+    code(wf, "Check the run", (1200, 40), """
+const e = $('Read the event').first().json;
+const row = $input.first().json;
+const PAST = { Merged: 'merged', 'Changes requested': 'changes requested', 'Closed without merging': 'closed without merging' };
+let reason = '';
+if (!row?.run_id) reason = `run ${e.run_id} not found`;
+else if (row.client !== e.client) reason = `run ${e.run_id} belongs to client ${row.client}, not to ${e.client}`;
+else if (row.pending_gate !== 'gate3') reason = `run ${e.run_id} is not waiting at Gate 3 (status: ${row.status})`;
+const label = PAST[e.outcome];
+return [{ json: { ok: !reason, reason, run_id: e.run_id,
+  resume: String(row?.resume_url ?? '').replace(/^https?:\\/\\/[^/]+/, 'http://127.0.0.1:5678'),
+  answer: { gate: 'gate3', outcome: e.outcome, comment: e.comment, actor: e.actor ? `${e.actor} (GitHub)` : 'GitHub',
+    source: 'github', decided_at: $now.toISO(), label,
+    record: `${label} ${$now.toFormat('yyyy-MM-dd HH:mm')} by ${e.actor || 'unknown'} on GitHub${e.comment ? ': ' + e.comment.replace(/\\s+/g, ' ').slice(0, 300) : ''}` } } }];
+""")
+    if_true(wf, "Waiting at Gate 3?", (1440, 40), "={{ $json.ok }}")
+    wf.add("Resume the run", "n8n-nodes-base.httpRequest", 4.2, {
+        "method": "POST", "url": "={{ $json.resume }}", "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth", "sendBody": True, "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.answer) }}", "options": {"timeout": 20000}}, (1680, -40),
+        credentials=GATE_DECISION, onError="continueErrorOutput")
+    code(wf, "Resumed", (1920, -100), "return [{ json: { result: 'resumed', run_id: $('Check the run').first().json.run_id, outcome: $('Check the run').first().json.answer.outcome } }];")
+    code(wf, "Not resumed", (1920, 40), "return [{ json: { result: 'ignored', run_id: $('Check the run').first().json.run_id, reason: 'the run did not accept the event (no longer waiting)' } }];")
+    code(wf, "Ignored", (1680, 160), """
+const e = $('Read the event').first().json;
+const c = $('Check the run').isExecuted ? $('Check the run').first().json : null;
+return [{ json: { result: 'ignored', run_id: e.run_id, reason: c?.reason || e.reason } }];
+""")
+    insert(wf, "Log the ignored event", (1920, 220), "ca_run_events", {
+        "run_id": "={{ $json.run_id }}", "at": "={{ $now.toISO() }}", "kind": "github event ignored", "gate": "gate3",
+        "outcome": "={{ $('Read the event').first().json.event + ' ' + $('Read the event').first().json.action }}",
+        "actor": "GitHub", "detail": "={{ $json.reason }}"})
+    code(wf, "Reply", (2160, 220), "return [{ json: $('Ignored').first().json }];")
+    if_true(wf, "Names a run?", (1920, 120), "={{ !!$json.run_id }}")
+    wf.link("GitHub", "Read settings")
+    wf.link("Replay an event (tests)", "Read settings")
+    wf.chain("Read settings", "Read the event", "Decides Gate 3?")
+    wf.link("Decides Gate 3?", "Find the run", 0)
+    wf.link("Decides Gate 3?", "Ignored", 1)
+    wf.chain("Find the run", "Check the run", "Waiting at Gate 3?")
+    wf.link("Waiting at Gate 3?", "Resume the run", 0)
+    wf.link("Waiting at Gate 3?", "Ignored", 1)
+    wf.link("Resume the run", "Resumed", 0)
+    wf.link("Resume the run", "Not resumed", 1)
+    wf.chain("Ignored", "Names a run?")
+    wf.link("Names a run?", "Log the ignored event", 0)
+    wf.link("Names a run?", "Reply", 1)
+    wf.link("Log the ignored event", "Reply")
+    return wf.done({"errorWorkflow": WF_ERROR})
+
+
+# ================================================================ CA – scheduler (reminders)
+
+def build_scheduler(target):
+    wf = WF("ca-scheduler", WF_SCHEDULER, "CA – scheduler", target)
+    wf.add("Every 15 minutes", "n8n-nodes-base.scheduleTrigger", 1.2, {
+        "rule": {"interval": [{"field": "minutes", "minutesInterval": 15}]}}, (0, 0))
+    webhook(wf, "Run now", (0, 220), REMINDERS_PATH, "POST", "onReceived", auth=CA_API,
+            notes="Runs the same check at once. Body {\"as_of\": \"<ISO time>\"} checks as if it were that time "
+                  "(used by the automated tests).")
+    read_settings(wf, "Read settings", (240, 100))
+    wf.add("Read open runs", "n8n-nodes-base.dataTable", 1.1, {
+        "resource": "row", "operation": "get", "dataTableId": table("ca_runs"), "matchType": "allConditions",
+        "filters": {"conditions": [{"keyName": "finished_at", "condition": "isEmpty"}]}, "returnAll": True}, (480, 100), alwaysOutputData=True,
+        notes="Runs not finished yet. The next node keeps those waiting at a gate.")
+    code(wf, "Reminders due", (720, 100), f"""
+// One reminder per open gate once it has waited reminder_hours, then at most one a day, until it expires.
+const s = $('Read settings').first().json;
+const asOf = $('Run now').isExecuted ? $('Run now').first().json.body?.as_of : null;
+const now = asOf ? toDT(asOf) : $now;
+if (!now) throw new Error(`as_of is not a date: ${{asOf}}`);
+const hours = Number(s.reminder_hours) || 48;
+const out = [];
+for (const item of $input.all()) {{
+  const r = item.json;
+  if (!r?.run_id || !r.pending_gate || !r.gate_token || !r.pending_since || r.finished_at) continue;
+  if (!String(r.n8n_execution ?? '').includes('/workflow/{CODE_RUN_ID}/')) continue;   // runs of this layout only
+  const since = toDT(r.pending_since), expires = toDT(r.gate_expires_at), reminded = toDT(r.reminded_at);
+  if (!since) continue;
+  if (now.diff(since, 'hours').hours < hours) continue;
+  if (expires && now >= expires) continue;
+  if (reminded && now.diff(reminded, 'hours').hours < 24) continue;
+  const page = JSON.parse(r.gate_page || '{{}}');
+  const linkUrl = `${{String(s.n8n_url).replace(/\\/$/, '')}}/webhook/{DECISION_PATH}?run=${{encodeURIComponent(r.run_id)}}&gate=${{r.pending_gate}}&token=${{r.gate_token}}`;
+  const waited = Math.floor(now.diff(since, 'hours').hours);
+  out.push({{ json: {{ run_id: r.run_id, gate: r.pending_gate, to: page.recipient || s.approver_email, now: now.toISO(),
+    subject: `[${{r.run_id}}] Reminder · ${{page.kicker ?? r.pending_gate}}: ${{page.title ?? 'decision needed'}} · ${{r.project}}`,
+    html: emailHtml({{ preheader: `Waiting for ${{waited}} hours`, kicker: `Reminder · ${{page.kicker ?? ''}}`, title: page.title ?? 'A decision is waiting',
+      intro: `This run has waited for your decision for ${{waited}} hours.` + (expires ? ` The link expires on ${{esc(when(expires.toISO()))}}; after that the run closes.` : ''),
+      facts: runFacts(r), body: page.content_html ?? '',
+      cta: button(linkUrl, page.button ?? 'Open the decision page'), ctaNote: 'The same link as in the first email. It works once.',
+      footer: runFooter(r, r.n8n_execution) }}) }} }});
+}}
+return out;
+""", lib=True)
+    email(wf, "Email the reminder", (960, 100), "={{ $json.to }}", "={{ $json.subject }}", "={{ $json.html }}",
+          "={{ $('Read settings').first().json.sender_email }}")
+    runs_update(wf, "Note the reminder", (1200, 100), {"reminded_at": "={{ $('Reminders due').item.json.now }}"},
+                run_id="={{ $('Reminders due').item.json.run_id }}")
+    insert(wf, "Log the reminder", (1440, 100), "ca_run_events", {
+        "run_id": "={{ $('Reminders due').item.json.run_id }}", "at": "={{ $('Reminders due').item.json.now }}",
+        "kind": "reminder sent", "gate": "={{ $('Reminders due').item.json.gate }}", "actor": "n8n",
+        "detail": "={{ 'Reminder emailed to ' + $('Reminders due').item.json.to }}"})
+    wf.link("Every 15 minutes", "Read settings")
+    wf.link("Run now", "Read settings")
+    wf.chain("Read settings", "Read open runs", "Reminders due", "Email the reminder", "Note the reminder",
+             "Log the reminder")
+    return wf.done({"errorWorkflow": WF_ERROR})
+
+
+# ================================================================ CA – all-in-one (single layout)
+
+SECTIONS = [  # (builder, name prefix, offset x, offset y, title, what it does)
+    (build_code_run, "", 0, 0, "1 · Code run (Workflow A)",
+     "Intake (form or API), the state machine, stages, gates, notices. One execution per run."),
+    (build_decision, "Decision · ", -1700, 1800, "2 · Decision pages",
+     "Entry point: a person opens or submits a gate link. Checks the one-time token and wakes the waiting run."),
+    (build_github, "GitHub · ", -1700, 3050, "3 · GitHub events (Workflow B)",
+     "Entry point: GitHub reports a pull request event (server) or the tests replay one (laptop). Decides Gate 3."),
+    (build_scheduler, "Reminders · ", -1700, 3800, "4 · Reminders",
+     "Entry point: every 15 minutes (or on demand). Reminds people about gates waiting too long."),
+    (build_error, "Alert · ", -1700, 4450, "5 · Error alert",
+     "Entry point: any execution of this workflow fails. Closes the affected run and emails the team."),
+]
+
+
+def build_all_in_one(target):
+    """The same five parts on one canvas. Every entry point still starts its own execution."""
+    use_layout("single")
+    try:
+        allwf = WF("ca-all-in-one", WF_ALL_IN_ONE, "CA – all-in-one", target)
+        for builder, prefix, dx, dy, title, text in SECTIONS:
+            part = builder(target)
+            if builder is build_code_run:
+                settings = {k: v for k, v in part.settings.items() if k != "errorWorkflow"}
+            else:
+                allwf.note(f"Section {title}", (dx - 60, dy - 330), f"## {title}\n{text}", width=900, height=150)
+            allwf.absorb(part, prefix, dx, dy)
+        allwf.note("Note: all-in-one", (-2400, -520), (
+            "## CA – all-in-one\n"
+            "The whole framework on one canvas, for comparison with the five CA workflows. Same design, same "
+            "data tables, own web addresses (`ca-all/...`).\n\n"
+            "Five entry points, five sections below. Each entry point still starts its own execution: a run, a "
+            "click on a gate link, a GitHub event, the 15-minute check, a failure.\n\n"
+            "The error alert is inside this workflow (n8n runs its Error Trigger when this workflow fails).\n\n"
+            "Generated by `n8n/build_workflows.py`: change the script, not this canvas."), width=620, height=330)
+        return allwf.done(settings)
+    finally:
+        use_layout("split")
+
+
 if __name__ == "__main__":
-    build_setup()
-    build_error()
-    build_decision()
-    build_code_run()
+    for t in ("laptop", "server"):
+        for builder in (build_error, build_decision, build_code_run, build_github, build_scheduler, build_all_in_one):
+            builder(t).dump()

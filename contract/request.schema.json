@@ -14,7 +14,7 @@
     "request_id": {
       "type": "string",
       "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$",
-      "description": "Unique per stage attempt, e.g. '<n8n execution id>-build-2'. Sending the same request_id again does not start a second job (idempotency key)."
+      "description": "Unique per stage attempt: '<run_id>-<stage>-<attempt>'. Sending the same request_id again does not start a second job (idempotency key)."
     },
     "run_id": {
       "type": "string",
@@ -29,15 +29,29 @@
     "project": {
       "type": "string",
       "maxLength": 200,
-      "description": "Free-text project or ticket name, for people reading the run log."
+      "description": "The project name, for people reading the run log and for the memory repo folder."
     },
     "category": {
       "enum": ["enhancement", "report"],
       "description": "Picks the playbook. Required by the real stages; not used by ping."
     },
+    "priority": {
+      "enum": ["low", "normal", "high"],
+      "description": "From the intake form. The runner may use it to order its queue."
+    },
+    "base_branch": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$",
+      "description": "Branch of the client repo the run branch (run/<run_id>) starts from."
+    },
+    "requested_by": {
+      "type": "string",
+      "maxLength": 200,
+      "description": "Email of the person who started the run, for the pull request description and the run report."
+    },
     "stage": {
-      "enum": ["ping", "analyse", "build", "review", "retro"],
-      "description": "ping is a connection test that does not call Claude."
+      "enum": ["ping", "analyse", "build", "review", "retro", "remember"],
+      "description": "ping is a connection test that does not call Claude. remember commits the lessons kept at Gate 5 to the client's memory repo."
     },
     "resume_url": {
       "type": "string",
@@ -51,13 +65,29 @@
       "maximum": 480,
       "description": "Watchdog limit for this stage. Leave out to use the stage default (runner/README.md)."
     },
+    "documents": {
+      "type": "array",
+      "maxItems": 6,
+      "description": "The spec documents, sent with every analyse request. The runner saves them to /work/<run_id>/spec/, converts them to markdown and keeps only their metadata in its job file. Each document at most 10 MB.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["kind", "name", "content_base64"],
+        "properties": {
+          "kind": { "enum": ["FS", "TS", "BRS", "CFD"] },
+          "name": { "type": "string", "pattern": "^[^/\\\\:*?\"<>|]{1,200}$", "description": "Original file name, no path." },
+          "media_type": { "type": "string", "maxLength": 200 },
+          "content_base64": { "type": "string", "maxLength": 14000000 }
+        }
+      }
+    },
     "input": {
       "type": "object",
-      "description": "Stage input: the spec, the human's answers or review feedback. ping takes {\"delay_seconds\": 0-3600}."
+      "description": "Stage input. answers: the human's answers to the stage's questions. feedback: [{gate, outcome, comment, decided_by}] for a rejection sent back to this stage. resume_session: the session of an earlier stage to continue (build continues analyse). entries: the lessons kept at Gate 5 (remember). ping takes {\"delay_seconds\": 0-3600}."
     },
     "simulate": {
-      "enum": ["done", "needs_input", "failed"],
-      "description": "Test runs only. The runner answers with a realistic sample result of this kind within seconds, without calling Claude or touching any repository (no cost). Used to test the workflow and its gates."
+      "enum": ["done", "needs_input", "failed", "slow"],
+      "description": "Test runs only. The runner answers with a realistic sample result of this kind within seconds, without calling Claude or touching any repository (no cost). slow answers 'done' after 90 seconds, to test n8n's wait limit."
     }
   }
 }

@@ -1,21 +1,26 @@
 """
-Simulated stages, for test runs (request field "simulate": done | needs_input | failed).
+Simulated stages, for test runs (request field "simulate": done | needs_input | failed | slow).
 
 They answer within seconds with realistic sample results that follow contract/result.schema.json, so the
 whole n8n workflow (every gate, loop and failure path) can be tested without calling Claude, without
 touching any repository and at no cost. Every simulated result says so: details.simulated = true and
 "(simulated)" in the summary.
 
-The same request fields drive them as the real stages, and what the human typed earlier (answers,
-gate feedback) is echoed back, so a tester can see it travel through the loop.
+What n8n sent is echoed back (documents received, answers, gate feedback, the session continued), so a
+test can prove that each piece of information reached the stage that needs it.
 """
 import re
 
-QUESTIONS = [
-    "Which user group may override the new rule (for example Sales Manager only)?",
-    "Should existing records be corrected, or does the rule apply to new records only?",
-    "When the rule is broken, should the user see a blocking error or a warning they can confirm?",
-]
+QUESTIONS = {
+    "analyse": ["Which user group may override the new rule (for example Sales Manager only)?",
+                "Should existing records be corrected, or does the rule apply to new records only?",
+                "When the rule is broken, should the user see a blocking error or a warning they can confirm?"],
+    "build": ["The approved spec and the existing code disagree on the field name. Which one is right?"],
+    "review": ["The reviewer found a design choice that needs your decision: keep the override in the chatter?"],
+    "retro": ["Was the override group change agreed with the client in writing?"],
+    "remember": ["Lesson M1 conflicts with an existing client memory entry. Which one is right?"],
+}
+LARGE_SPEC_MARK = "[large-spec]"   # test hook: a project name containing this gets a ~200 KB spec draft
 
 
 def module_name(project):
@@ -31,44 +36,72 @@ def acceptance_criteria(project):
     ]
 
 
-def failed(message, retryable=False):
+def failed(stage, message, retryable=False):
     return {"status": "failed", "summary": f"{message} (simulated)",
             "error": {"code": "stage_error", "message": f"{message} (simulated)", "retryable": retryable}}
 
 
+def asked(stage):
+    qs = QUESTIONS[stage]
+    return {"status": "needs_input", "questions": qs,
+            "summary": f"{len(qs)} question{'s' if len(qs) > 1 else ''} must be answered before the {stage} stage "
+                       "can go on (simulated).",
+            "details": {"simulated": True}}
+
+
+def received(request):
+    """What the stage received from n8n, echoed for tests and for the person reading the result."""
+    data = request.get("input") or {}
+    lines = []
+    if data.get("answers"):
+        lines += ["", "## Answers taken into account", data["answers"]]
+    for f in data.get("feedback") or []:
+        lines += ["", f"## Feedback from {f.get('gate', '?')} ({f.get('outcome', '')})", f.get("comment", "")]
+    if data.get("resume_session"):
+        lines += ["", f"Continued session `{data['resume_session']}`."]
+    return lines
+
+
 def analyse(request, outcome):
     project = request.get("project", "")
-    data = request.get("input", {})
     if outcome == "needs_input":
-        return {"status": "needs_input", "questions": QUESTIONS,
-                "summary": f"{len(QUESTIONS)} questions must be answered before the technical spec can be written (simulated).",
-                "details": {"simulated": True}}
+        return asked("analyse")
     if outcome == "failed":
-        return failed("The analysis could not read the functional spec")
+        return failed("analyse", "The analysis could not read the functional spec")
+    docs = request.get("documents") or []
     acs = acceptance_criteria(project)
     module = module_name(project)
     lines = [f"# Technical spec draft: {project}", "",
-             f"Module: `{module}` (new, inherits the standard model; no core change).", "",
+             f"Module: `{module}` (new, inherits the standard model; no core change).",
+             f"Base branch: `{request.get('base_branch', 'main')}`.", "",
+             "## Documents read",
+             *([f"- {d['kind']}: {d['name']} ({d['bytes']} bytes, sha256 {d['sha256'][:12]})" for d in docs]
+               or ["- none"]), "",
              "## Acceptance criteria", *[f"- {ac}" for ac in acs], "",
              "## Tests", *[f"- test_ac{i}_... covers AC-{i}" for i in range(1, len(acs) + 1)]]
-    if data.get("answers"):
-        lines += ["", "## Answers taken into account", data["answers"]]
-    if data.get("gate1_feedback"):
-        lines += ["", "## Gate 1 feedback applied", data["gate1_feedback"]]
+    lines += received(request)
+    if LARGE_SPEC_MARK in project:
+        lines += ["", "## Field reference (large spec test)"] + [
+            f"- Field {i:05d}: a long description that makes this draft about two hundred kilobytes in size."
+            for i in range(2600)]
     return {"status": "done",
-            "summary": f"Technical spec draft ready: {len(acs)} acceptance criteria, 1 new module (simulated).",
+            "summary": f"Technical spec draft ready: {len(acs)} acceptance criteria, 1 new module, "
+                       f"{len(docs)} document{'s' if len(docs) != 1 else ''} read (simulated).",
+            "session_id": f"sim-{request['run_id']}-analyse",
             "details": {"simulated": True, "module": module, "ts_draft": "\n".join(lines),
-                        "acceptance_criteria": acs}}
+                        "acceptance_criteria": acs,
+                        "documents": [{k: d[k] for k in ("kind", "name", "bytes", "sha256")} for d in docs]}}
 
 
 def build(request, outcome):
     module = module_name(request.get("project", ""))
     branch = f"run/{request['run_id']}"
-    feedback = request.get("input", {}).get("review_feedback")
-    note = f" Reviewer feedback applied: {feedback}" if feedback else ""
+    if outcome == "needs_input":
+        return asked("build")
+    files = [f"{module}/__manifest__.py", f"{module}/models/sale_order.py", f"{module}/tests/test_credit_limit.py"]
     if outcome == "failed":
-        result = failed("Gate 2 checks still failing after 5 attempts")
-        result.update(branch=branch, checks={
+        result = failed("build", "Gate 2 checks still failing after 5 attempts")
+        result.update(branch=branch, files_changed=files, checks={
             "lint": {"ok": True, "summary": "0 issues"},
             "install": {"ok": True, "summary": "installed in a fresh database"},
             "tests": {"ok": False, "summary": "3 of 4 passed; test_ac2_override_by_manager failed"},
@@ -76,12 +109,12 @@ def build(request, outcome):
             "outside_module": {"ok": True, "summary": "no change outside the module"},
             "ac_tests": {"ok": True, "summary": "AC-1 to AC-3 each have a test"}})
         return result
-    if outcome == "needs_input":
-        return {"status": "needs_input", "questions": ["The approved spec and the existing code disagree on the "
-                                                       "field name. Which one is right?"],
-                "summary": "1 question before the build can go on (simulated).", "details": {"simulated": True}}
-    return {"status": "done", "branch": branch,
-            "summary": f"Built {module} on branch {branch}; all Gate 2 checks passed (simulated).{note}",
+    extra = received(request)
+    return {"status": "done", "branch": branch, "commit": "5e1c0de" + request["request_id"][-6:].replace("-", "0"),
+            "files_changed": files, "session_id": request.get("input", {}).get("resume_session")
+            or f"sim-{request['run_id']}-build",
+            "summary": f"Built {module} on branch {branch}; all Gate 2 checks passed (simulated)."
+                       + (" " + " ".join(x for x in extra if x and not x.startswith("#")) if extra else ""),
             "checks": {
                 "lint": {"ok": True, "summary": "0 issues"},
                 "install": {"ok": True, "summary": "installed in a fresh database"},
@@ -94,45 +127,57 @@ def build(request, outcome):
 
 def review(request, outcome, code_repo):
     if outcome == "failed":
-        return failed("The review could not finish: the runner lost its connection to GitHub", retryable=True)
+        return failed("review", "The review could not finish: the runner lost its connection to GitHub", retryable=True)
     if outcome == "needs_input":
-        return {"status": "needs_input", "questions": ["The reviewer found a design choice that needs your "
-                                                       "decision. Keep it?"],
-                "summary": "1 question from the reviewer (simulated).", "details": {"simulated": True}}
+        return asked("review")
     repo_page = re.sub(r"\.git$", "", code_repo)
     return {"status": "done", "branch": f"run/{request['run_id']}",
             "summary": "Review passed; 2 findings fixed; pull request opened (simulated: the link opens the "
                        "repository's pull request list).",
-            "pull_request": {"url": f"{repo_page}/pulls"},
+            "pull_request": {"url": f"{repo_page}/pulls", "number": 1},
+            "report": "## Review\n\n- Missing translation of the error message: fixed.\n- Unused import: removed.",
             "details": {"simulated": True, "findings_fixed": 2}}
 
 
 def retro(request, outcome):
     if outcome == "failed":
-        return failed("The retro could not write the as-built spec")
+        return failed("retro", "The retro could not write the as-built spec")
     if outcome == "needs_input":
-        return {"status": "needs_input", "questions": ["Was the override group change agreed with the client "
-                                                       "in writing?"],
-                "summary": "1 question before the as-built spec can be finished (simulated).",
-                "details": {"simulated": True}}
+        return asked("retro")
     module = module_name(request.get("project", ""))
     return {"status": "done",
-            "summary": "As-built spec written; 2 memory candidates proposed (simulated).",
+            "summary": "As-built spec and release notes written; 2 memory candidates proposed (simulated).",
             "memory_candidates": [
-                {"id": "M1", "level": "client",
-                 "text": f"{request['client']}: overrides of business rules are logged in the chatter.",
+                {"id": "M1", "level": "client", "sensitive": True,
+                 "statement": f"{request['client']}: overrides of business rules are logged in the chatter.",
                  "evidence": f"Asked during analysis of run {request['run_id']}; confirmed at Gate 1."},
-                {"id": "M2", "level": "global",
-                 "text": "In Odoo 20, use <list> views, not <tree>.",
-                 "evidence": "Lint flagged a <tree> view in the first build attempt."}],
+                {"id": "M2", "level": "global", "sensitive": False,
+                 "statement": "In Odoo 16, list views are still written as <tree>; <list> arrives in Odoo 18.",
+                 "evidence": "Lint flagged a <list> view in the first build attempt."}],
             "details": {"simulated": True,
                         "ts_asbuilt": f"# As-built spec: {request.get('project', '')}\n\nModule `{module}` as "
-                                      "approved at Gate 1; no deviations."}}
+                                      "approved at Gate 1; no deviations.",
+                        "release_notes": f"- New module {module}."}}
+
+
+def remember(request, outcome):
+    if outcome == "failed":
+        return failed("remember", "The memory repo could not be updated: push rejected", retryable=True)
+    if outcome == "needs_input":
+        return asked("remember")
+    entries = (request.get("input") or {}).get("entries") or []
+    return {"status": "done", "commit": "3a7e3f1" + request["run_id"][-6:].replace("-", "0"),
+            "files_changed": sorted({f"{e.get('level', 'client')}/lessons.md" for e in entries}),
+            "summary": f"{len(entries)} lesson{'s' if len(entries) != 1 else ''} committed to the memory repo "
+                       "(simulated).",
+            "details": {"simulated": True, "entries": len(entries)}}
 
 
 def run(request, code_repo):
     """Sample result for a stage. Raises KeyError for a stage that has no simulation."""
     stage, outcome = request["stage"], request["simulate"]
+    if outcome == "slow":
+        outcome = "done"
     if stage == "analyse":
         return analyse(request, outcome)
     if stage == "build":
@@ -141,4 +186,6 @@ def run(request, code_repo):
         return review(request, outcome, code_repo)
     if stage == "retro":
         return retro(request, outcome)
+    if stage == "remember":
+        return remember(request, outcome)
     raise KeyError(stage)
