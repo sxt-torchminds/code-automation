@@ -67,16 +67,23 @@ recomputed from that history. So the record cannot drift from what happened, and
 |---|---|
 | intake | analyse |
 | any stage asks questions (`needs_input`) | **Questions** gate (approver), then the same stage again with the answers |
-| analyse done | **Gate 1** (approver): Approve → build (continuing the analyse session); Reject + comment → analyse with the feedback. The approver also confirms or changes the **category** (see below) |
+| analyse done | **Gate 1** (approver), on draft v1, v2 …: **Approve** → build (continuing the analyse session); **Request changes** + comment → analyse with the feedback, which writes the next draft; **Reject** + comment → run closed as `rejected: Gate 1`, the requester and the approver get the reason, nothing is built. The approver also confirms or changes the **category** (see below). With Google Drive on, the draft is also saved in the client's Drive folder and attached as Word (see "Google Drive") |
 | build done or failed with checks | **Gate 2** (automatic): every check ok → review; otherwise the run fails with the failing checks |
 | review done | **Gate 3**: Merged → Gate 4 (or retro when Gate 4 is off); Changes requested + comment → build; Closed → run closed |
 | | Test runs: the approver records it on the decision page. Live runs: GitHub reports it (Workflow B); the page stays as a manual fallback |
+| | Live runs: a review with comments on lines of code passes those comments to the build with the review's summary |
 | Gate 3 merged | **Gate 4** (approver, `gate4_enabled`): Released → retro; UAT failed + defects + comment → build with the feedback |
 | retro done | **Gate 5** (curator): keep, edit (wording, level) or reject each lesson → `remember` with the kept ones, or done |
 | a temporary failure, or no result in time | **Retry** gate: Retry (same input, new attempt) or Stop. At most 2 retries per stage |
 | a permanent failure | run failed |
 | a gate not answered within `gate_expiry_hours` | run expired (a reminder is sent first, after `reminder_hours`) |
 | more than `max_rounds` attempts at analyse or build | run failed (retries and answered questions do not count as rounds) |
+
+**Notes for the agent.** Every page has a comment box. A comment that sends work back (Request changes,
+Changes requested, UAT failed) reaches that stage as `feedback`. A comment given with an answer that sends nothing
+back (Approve, Merged, Released, Retry, Gate 5) is a **note**: it goes with every later stage as `input.notes`
+(gate, outcome, note, who, when), including retries, so a person can tell the agent how to do something without
+rejecting the work. A Reject comment closes the run and goes to the requester instead.
 
 Each attempt has its own `request_id` (`<run_id>-<stage>-<attempt>`), so the runner never runs one twice and a late
 result of an earlier attempt is recognised and ignored.
@@ -87,7 +94,7 @@ result of an earlier attempt is recognised and ignored.
   the content to judge and one button. The button opens a decision page served by **CA – decision**.
 - Each link carries a one-time random token (160 bits) stored with the run and compared in constant time. It
   works once, for that gate only, until `gate_expires_at`. The run clears it at the next step.
-- Answers are checked on the server: required comments (Reject, Changes requested, UAT failed), the defect count,
+- Answers are checked on the server: required comments (Gate 1 Request changes and Reject, Changes requested, UAT failed), the defect count,
   and that a lesson holding client data is never kept as global. A wrong answer shows the page again with the
   problems listed and the person's input kept.
 - Only CA – decision and CA – GitHub events hold the `Gate decision` credential that the run's Wait node checks, so
@@ -100,13 +107,13 @@ result of an earlier attempt is recognised and ignored.
 | Table | One row per | Written |
 |---|---|---|
 | `ca_runs` | run | at every step (the row is recomputed from the run's history) |
-| `ca_run_events` | event: run started, stage sent, stage result, gate opened, gate decided, gate expired, reminder sent, GitHub event ignored, run finished | appended, never changed |
+| `ca_run_events` | event: run started, stage sent, stage result, gate opened, gate decided, gate expired, reminder sent, document saved / not saved (Google Drive), GitHub event ignored, run finished | appended, never changed |
 | `ca_memory_decisions` | lesson decided at Gate 5: kept / kept, edited / rejected, original and final wording, levels, curator | appended |
 | `ca_settings` | the one settings row | by people |
 | `ca_clients` | client: short name, name, code repo, memory repo, default branch, Odoo version and edition, active, who added or changed it and when | by CA – clients; by people for small edits |
 
 `ca_runs` holds the status, stage, rounds, one column per gate (every decision, oldest first, with who, when and the
-comment), the Gate 2 checks, branch, commit, pull request, agent session, cost, the open gate, and links to the n8n
+comment, and at Gate 1 the draft version it judged), the Gate 2 checks, branch, commit, pull request, agent session, cost, the open gate, the run's Google Drive folder, and links to the n8n
 execution. Together with `ca_run_events` it gives the framework's metrics: approvals at first submission, rounds,
 time to decision, UAT defects, cost per run, lessons kept.
 
@@ -123,6 +130,42 @@ time to decision, UAT defects, cost per run, lessons kept.
 | `reminder_hours` | 48 | First reminder after this, then at most one a day |
 | `gate4_enabled` | true | Gate 4 (UAT and release sign-off) on or off |
 | `admin_emails` | the approver | Who may use the Add a client form (comma-separated); they also get its confirmation emails |
+| `drive_enabled` | false | Save each Gate 1 draft in Google Drive and attach it to the email (see "Google Drive") |
+| `drive_root_folder_id` | | The Drive folder that holds one folder per client: the last part of its address in the browser |
+
+## Google Drive
+
+With `drive_enabled`, each Gate 1 draft is saved as a Google Doc and attached to the Gate 1 email as a Word file:
+
+```
+<root folder> / <client name> (<client>) / <run id> · <project> / TS draft v1 · <run id> · <project>
+                                                                 TS draft v2 · …   (after Request changes)
+```
+
+Folders are found by app properties set on them (`ca_client`, `ca_run`), not by name, so renaming one never makes a
+duplicate. The document has the run's facts, a "draft, not approved" status, the summary and the spec with real
+headings, lists and tables. People may read and comment on it in Drive; the decision is still made on the decision
+page, and its record names the draft version and the Drive revision it judged. The run's folder link is kept in
+`ca_runs.drive_folder` and each save is logged (`document saved`).
+
+If Drive fails (not connected, no access, Google down), the gate still goes out with the full draft in the email and a
+note saying why there is no copy, and the failure is logged (`document not saved`). Drive never holds up a decision.
+
+The calls go to the Drive API with n8n's **Google Drive OAuth2** credential (the Google Drive node cannot convert a
+page into a Google Doc or export it as Word). Set it up once:
+
+1. In Google Cloud Console (a project of the company's Google Workspace): enable the **Google Drive API**; set up the
+   OAuth consent screen (Internal for a Workspace); create an **OAuth client ID** of type *Web application* with the
+   redirect URI `<n8n_url>/rest/oauth2-credential/callback` (laptop: `http://localhost:5679/rest/oauth2-credential/callback`;
+   server: the public HTTPS address).
+2. In n8n: **Credentials → Google Drive** (created empty by `deploy.py`, ID `caGoogleDrive001`): paste the client ID
+   and secret, **Sign in with Google** with the account that owns the folders (a shared service mailbox is better
+   than a person's account), save.
+3. In Google Drive: make the root folder (for example *Code automation – clients*), share it with the reviewers, and
+   copy its ID from the address bar.
+4. In `ca_settings`: `drive_root_folder_id` = that ID, `drive_enabled` = true.
+5. Prove it: `CA_DRIVE_ROOT=<folder id> python n8n/tests/run_tests.py drive` (saves two drafts in a test run's folder;
+   delete the test folders afterwards).
 
 ## Intake API
 
@@ -202,6 +245,11 @@ or wrongly signed delivery is refused with `401` before anything is read; when t
 shows the failed delivery, which can be redelivered from the app's settings). A signed event decides Gate 3 only when
 its repository is a client's code repo in `ca_clients` and its branch is a run branch (`run/R-…`).
 
+GitHub's review event holds only the review's summary. When a review requests changes, CA – GitHub events asks the
+runner for the review's comments on lines of code (`POST /github/review-comments`) and passes them to the build as
+`path:line (who): comment` under the summary. If they cannot be read, the run still goes on, with a note to read them
+on the pull request.
+
 ## Environments
 
 The laptop build mirrors the server build; they differ only where they must:
@@ -250,7 +298,9 @@ record through the n8n API. The runner's GitHub App code has its own unit tests 
 | `clients` | Admin token required; every bad field listed; duplicate name or repo refused; a repo the app cannot reach refused; a new client is saved, put on the intake form, confirmed by email, and starts runs from its own branch with its own profile; deactivated, it is off the form and refused (GitHub check simulated) |
 | `category` | "Not sure": analyse suggests the category, Gate 1 shows why and preselects it, the approver changes it, the build gets the confirmed one; a chosen category is shown as the requester's |
 | `happy` | Every gate by its page, Gate 4 released, a lesson kept with edited wording; record, events, memory decisions, closing email; the FS file reaches the runner byte for byte (SHA-256) |
-| `questions_reject` | Questions loop; the answers reach analyse; Gate 1 reject needs a comment and its feedback reaches analyse; closed at Gate 3 |
+| `questions_reject` | Questions loop; the answers reach analyse; Gate 1 Request changes needs a comment, reaches analyse as feedback (not a note), the next draft is v2 and the record names v1; closed at Gate 3 |
+| `gate1_reject` | Gate 1 Reject needs a comment; the run closes as `rejected: Gate 1` without building; the page and the email give the reason |
+| `notes` | A note with Approve, Retry, Merged, Released and Gate 5 reaches every later stage (build, the retried review, retro, remember), in order, and not the attempt before it |
 | `build_loops` | Questions at build; Gate 3 changes requested; Gate 4 UAT failed with a defect count; all lessons rejected |
 | `round_limit` | A fourth spec round fails the run with the reason |
 | `gate2_fail` | Failing checks stop the run; the email lists them |
@@ -258,14 +308,16 @@ record through the n8n API. The runner's GitHub App code has its own unit tests 
 | `slow` | No result within the wait limit opens the retry gate; the late result of the first attempt is ignored |
 | `live_refused` | Live mode on a runner without real stages fails with a clear reason |
 | `security` | API token required; every bad field reported; forged, other-gate and used links refused; the resume URL alone cannot wake a run; bad answers re-shown; client data never global |
-| `github` | GitHub's ping answered; unsigned, wrongly signed and malformed deliveries refused (401); events from other repos, other branches, unknown runs and approvals ignored and logged; changes requested and merge wake the run; a late event is ignored |
+| `github` | GitHub's ping answered; unsigned, wrongly signed and malformed deliveries refused (401); events from other repos, other branches, unknown runs and approvals ignored and logged; changes requested (with the review's line comments, simulated) and merge wake the run; a late event is ignored |
 | `stopped` | A run stopped in n8n is detected by the next answer and marked stopped |
 | `large_spec` | A 240 KB technical spec draft renders in the email and on the page |
 | `reminders` | One reminder after `reminder_hours`, at most one a day, logged, link works |
 | `priority` | With the runner busy, a high-priority stage that arrived later starts before a waiting low-priority one |
 | `expiry` | An unanswered gate: the link says expired and the run closes as expired |
+| `drive` | Drive on without a folder ID, and with Google refusing: the gate still goes out, says why there is no copy, logs it, no attachment. With `CA_DRIVE_ROOT` set and the credential connected: the draft is saved, linked, attached as Word (v1, then v2), the folder is kept and the decision names the Drive revision |
 
-Not covered by these tests (check by hand): GitHub itself (a real delivery to the webhook, and the runner's checks
+Not covered by these tests (check by hand): the Drive success path until the Google credential is connected (then
+run `drive` with `CA_DRIVE_ROOT`), real line comments from GitHub (the runner's code for them is unit-tested), GitHub itself (a real delivery to the webhook, and the runner's checks
 against real repositories, once the GitHub App exists), a real SMTP server, the intake **form**'s file upload and the
 Add a client form while signed in (submit them yourself in a browser; the APIs behind them are covered), and
 CA – error alert after a real crash.

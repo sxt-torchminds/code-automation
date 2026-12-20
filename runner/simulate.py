@@ -57,6 +57,8 @@ def received(request):
         lines += ["", "## Answers taken into account", data["answers"]]
     for f in data.get("feedback") or []:
         lines += ["", f"## Feedback from {f.get('gate', '?')} ({f.get('outcome', '')})", f.get("comment", "")]
+    for n in data.get("notes") or []:
+        lines += ["", f"## Note from {n.get('gate', '?')} ({n.get('outcome', '')})", n.get("note", "")]
     if data.get("resume_session"):
         lines += ["", f"Continued session `{data['resume_session']}`."]
     return lines

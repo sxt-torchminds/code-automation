@@ -19,6 +19,7 @@ n8n calls it over HTTP inside Docker (`http://runner:8000`); no port is publishe
 | `GET /jobs/<request_id>` | yes | State and result of one job, for troubleshooting |
 | `POST /clients/check` | yes | `{code_repo, memory_repo, default_branch}`: can the app reach both repos with the permissions runs need, is the branch there? `200 {ok, problems, …}`; `503` when the app is not set up. Used by CA – clients |
 | `POST /github/verify` | yes | `{signature, body_base64}`: was this webhook delivery signed with the app's webhook secret? `200 {valid}`. Used by CA – GitHub events |
+| `POST /github/review-comments` | yes | `{repo, pull_number, review_id, simulate?}`: the review's comments on lines of code (`pull_requests: read`, at most 50). `200 {simulated, comments:[{path, line, user, body}]}`; `422` app not installed; `503` not set up; `502` GitHub error. Used by CA – GitHub events |
 
 Token = header `X-Runner-Token` with the value of `secrets/runner_token`.
 

@@ -96,7 +96,7 @@
     },
     "input": {
       "type": "object",
-      "description": "Stage input. answers: the human's answers to the stage's questions. feedback: [{gate, outcome, comment, decided_by}] for a rejection sent back to this stage. resume_session: the session of an earlier stage to continue (build continues analyse). entries: the lessons kept at Gate 5 (remember). ping takes {\"delay_seconds\": 0-3600}."
+      "description": "Stage input. answers: the human's answers to the stage's questions. feedback: [{gate, outcome, comment, decided_by}] for work sent back to this stage (Gate 1 Request changes, Gate 3 Changes requested, Gate 4 UAT failed). notes: [{gate, outcome, note, decided_by, at}] what people wrote with an answer that sent nothing back, for every later stage. resume_session: the session of an earlier stage to continue (build continues analyse). entries: the lessons kept at Gate 5 (remember). ping takes {\"delay_seconds\": 0-3600}."
     },
     "simulate": {
       "enum": ["done", "needs_input", "failed", "slow"],

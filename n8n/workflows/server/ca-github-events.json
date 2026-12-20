@@ -215,7 +215,7 @@
     },
     {
       "parameters": {
-        "jsCode": "// Turns a GitHub event into a Gate 3 outcome for one run, or says why it is ignored.\nconst d = $('Read the delivery').first().json;\nconst event = d.event, p = d.payload ?? {};\nconst repoOf = (url) => String(url ?? '').replace(/^https:\\/\\/github\\.com\\//, '').replace(/\\.git$/, '').toLowerCase();\nconst clients = $input.all().map((i) => i.json).filter((r) => r?.client);\nconst fullName = p.repository?.full_name ?? '';\nconst client = clients.find((r) => repoOf(r.code_repo) === fullName.toLowerCase())?.client;\nconst pr = p.pull_request ?? {};\nconst branch = pr.head?.ref ?? '';\nconst m = branch.match(/^run\\/(R-[0-9]{8}-[0-9]+)$/);\nconst out = { event, action: p.action ?? '', delivery: d.delivery, repo: fullName, client: client ?? '', branch, run_id: m?.[1] ?? '',\n  pr_url: pr.html_url ?? '', relevant: false, reason: '', outcome: '', comment: '', actor: '' };\nif (event === 'ping') out.reason = 'ping: GitHub checked the webhook address';\nelse if (!client) out.reason = `repository ${fullName || '(none)'} is not the code repo of a client in ca_clients`;\nelse if (!out.run_id) out.reason = `branch ${branch || '(none)'} is not a run branch`;\nelse if (event === 'pull_request' && p.action === 'closed') {\n  out.relevant = true;\n  out.outcome = pr.merged ? 'Merged' : 'Closed without merging';\n  out.actor = (pr.merged ? pr.merged_by?.login : p.sender?.login) ?? '';\n} else if (event === 'pull_request_review' && p.action === 'submitted' && String(p.review?.state).toLowerCase() === 'changes_requested') {\n  out.relevant = true;\n  out.outcome = 'Changes requested';\n  out.actor = p.review?.user?.login ?? '';\n  out.comment = String(p.review?.body ?? '').slice(0, 4000) || 'Changes requested in GitHub (no comment).';\n} else out.reason = `${event} ${p.action ?? ''} does not decide Gate 3`;\nreturn [{ json: out }];\n"
+        "jsCode": "// Turns a GitHub event into a Gate 3 outcome for one run, or says why it is ignored.\nconst d = $('Read the delivery').first().json;\nconst event = d.event, p = d.payload ?? {};\nconst repoOf = (url) => String(url ?? '').replace(/^https:\\/\\/github\\.com\\//, '').replace(/\\.git$/, '').toLowerCase();\nconst clients = $input.all().map((i) => i.json).filter((r) => r?.client);\nconst fullName = p.repository?.full_name ?? '';\nconst client = clients.find((r) => repoOf(r.code_repo) === fullName.toLowerCase())?.client;\nconst pr = p.pull_request ?? {};\nconst branch = pr.head?.ref ?? '';\nconst m = branch.match(/^run\\/(R-[0-9]{8}-[0-9]+)$/);\nconst out = { event, action: p.action ?? '', delivery: d.delivery, repo: fullName, client: client ?? '', branch, run_id: m?.[1] ?? '',\n  pr_url: pr.html_url ?? '', pull_number: Number(pr.number) || 0, review_id: Number(p.review?.id) || 0,\n  relevant: false, reason: '', outcome: '', comment: '', actor: '' };\nif (event === 'ping') out.reason = 'ping: GitHub checked the webhook address';\nelse if (!client) out.reason = `repository ${fullName || '(none)'} is not the code repo of a client in ca_clients`;\nelse if (!out.run_id) out.reason = `branch ${branch || '(none)'} is not a run branch`;\nelse if (event === 'pull_request' && p.action === 'closed') {\n  out.relevant = true;\n  out.outcome = pr.merged ? 'Merged' : 'Closed without merging';\n  out.actor = (pr.merged ? pr.merged_by?.login : p.sender?.login) ?? '';\n} else if (event === 'pull_request_review' && p.action === 'submitted' && String(p.review?.state).toLowerCase() === 'changes_requested') {\n  out.relevant = true;\n  out.outcome = 'Changes requested';\n  out.actor = p.review?.user?.login ?? '';\n  out.comment = String(p.review?.body ?? '').slice(0, 4000) || 'Changes requested in GitHub (no comment).';\n} else out.reason = `${event} ${p.action ?? ''} does not decide Gate 3`;\nreturn [{ json: out }];\n"
       },
       "id": "f6d8a9a6-27af-5da6-88bb-7c1643958ecd",
       "name": "Read the event",
@@ -295,7 +295,7 @@
     },
     {
       "parameters": {
-        "jsCode": "const e = $('Read the event').first().json;\nconst row = $input.first().json;\nconst PAST = { Merged: 'merged', 'Changes requested': 'changes requested', 'Closed without merging': 'closed without merging' };\nlet reason = '';\nif (!row?.run_id) reason = `run ${e.run_id} not found`;\nelse if (row.client !== e.client) reason = `run ${e.run_id} belongs to client ${row.client}, not to ${e.client}`;\nelse if (row.pending_gate !== 'gate3') reason = `run ${e.run_id} is not waiting at Gate 3 (status: ${row.status})`;\nconst label = PAST[e.outcome];\nreturn [{ json: { ok: !reason, reason, run_id: e.run_id,\n  resume: String(row?.resume_url ?? '').replace(/^https?:\\/\\/[^/]+/, 'http://127.0.0.1:5678'),\n  answer: { gate: 'gate3', outcome: e.outcome, comment: e.comment, actor: e.actor ? `${e.actor} (GitHub)` : 'GitHub',\n    source: 'github', decided_at: $now.toISO(), label,\n    record: `${label} ${$now.toFormat('yyyy-MM-dd HH:mm')} by ${e.actor || 'unknown'} on GitHub${e.comment ? ': ' + e.comment.replace(/\\s+/g, ' ').slice(0, 300) : ''}` } } }];\n"
+        "jsCode": "const e = $('Read the event').first().json;\nconst row = $input.first().json;\nconst PAST = { Merged: 'merged', 'Changes requested': 'changes requested', 'Closed without merging': 'closed without merging' };\nlet reason = '';\nif (!row?.run_id) reason = `run ${e.run_id} not found`;\nelse if (row.client !== e.client) reason = `run ${e.run_id} belongs to client ${row.client}, not to ${e.client}`;\nelse if (row.pending_gate !== 'gate3') reason = `run ${e.run_id} is not waiting at Gate 3 (status: ${row.status})`;\nconst label = PAST[e.outcome];\nreturn [{ json: { ok: !reason, reason, run_id: e.run_id,\n  line_comments: e.outcome === 'Changes requested' && e.pull_number > 0 && e.review_id > 0,\n  comments_request: { repo: e.repo, pull_number: e.pull_number, review_id: e.review_id, simulate: row?.mode !== 'live' },\n  resume: String(row?.resume_url ?? '').replace(/^https?:\\/\\/[^/]+/, 'http://127.0.0.1:5678'),\n  answer: { gate: 'gate3', outcome: e.outcome, comment: e.comment, actor: e.actor ? `${e.actor} (GitHub)` : 'GitHub',\n    source: 'github', decided_at: $now.toISO(), label,\n    record: `${label} ${$now.toFormat('yyyy-MM-dd HH:mm')} by ${e.actor || 'unknown'} on GitHub${e.comment ? ': ' + e.comment.replace(/\\s+/g, ' ').slice(0, 300) : ''}` } } }];\n"
       },
       "id": "1c40b4cf-2356-5668-b5fd-c01bc91c17c9",
       "name": "Check the run",
@@ -343,6 +343,87 @@
     },
     {
       "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "8d74f978-91ad-5dab-91fa-40970956cee7",
+              "leftValue": "={{ $json.line_comments }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      },
+      "id": "c4e30a58-98bd-5c75-b428-619f6bc8b304",
+      "name": "Line comments?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2400,
+        -200
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://runner:8000/github/review-comments",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.comments_request) }}",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "e5cbc847-2b09-5261-b16c-5d6f6a482a9e",
+      "name": "Read the line comments",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2640,
+        -320
+      ],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "abZknKDWb14Aa1J5",
+          "name": "Code runner"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 2000,
+      "onError": "continueErrorOutput",
+      "notes": "GitHub's review event holds only the review's summary. The comments on the lines of code are read from GitHub (by the runner, which holds the app's key) and passed to the build with it."
+    },
+    {
+      "parameters": {
+        "jsCode": "// The change request as the build receives it: the review's summary, then each comment on a line of code.\n// When GitHub cannot be asked, the run still goes on, with a note to read the comments on the pull request.\nconst c = $('Check the run').first().json;\nconst j = $input.first().json;\nconst list = Array.isArray(j.comments) ? j.comments : null;\nconst err = j.error ? (typeof j.error === 'string' ? j.error : (j.error.message ?? JSON.stringify(j.error))) : (j.message ?? 'no answer');\nlet comment = c.answer.comment, record = c.answer.record;\nif (list && list.length) {\n  comment += '\\n\\nLine comments:\\n' + list.map((x) => `- ${x.path}${x.line ? ':' + x.line : ''} (${x.user}): ${x.body}`).join('\\n');\n  record += ` (+${list.length} line comment${list.length === 1 ? '' : 's'})`;\n} else if (!list) {\n  comment += `\\n\\n(The line comments of this review could not be read: ${String(err).slice(0, 300)}. Read them on the pull request.)`;\n}\nreturn [{ json: { ...c, answer: { ...c.answer, comment: comment.slice(0, 12000), record, line_comments: list ? list.length : null } } }];\n"
+      },
+      "id": "5d2b59c2-2f92-5b3f-9f4a-3858437ae8a8",
+      "name": "Add the line comments",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2880,
+        -260
+      ]
+    },
+    {
+      "parameters": {
         "method": "POST",
         "url": "={{ $json.resume }}",
         "authentication": "genericCredentialType",
@@ -359,7 +440,7 @@
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [
-        2400,
+        3120,
         -120
       ],
       "credentials": {
@@ -379,7 +460,7 @@
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        2640,
+        3360,
         -180
       ]
     },
@@ -392,7 +473,7 @@
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        2640,
+        3360,
         -40
       ]
     },
@@ -604,7 +685,7 @@
       "type": "n8n-nodes-base.respondToWebhook",
       "typeVersion": 1.5,
       "position": [
-        3360,
+        3600,
         -40
       ]
     }
@@ -734,7 +815,7 @@
       "main": [
         [
           {
-            "node": "Resume the run",
+            "node": "Line comments?",
             "type": "main",
             "index": 0
           }
@@ -742,6 +823,53 @@
         [
           {
             "node": "Ignored",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Line comments?": {
+      "main": [
+        [
+          {
+            "node": "Read the line comments",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Resume the run",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read the line comments": {
+      "main": [
+        [
+          {
+            "node": "Add the line comments",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Add the line comments",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Add the line comments": {
+      "main": [
+        [
+          {
+            "node": "Resume the run",
             "type": "main",
             "index": 0
           }

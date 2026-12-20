@@ -25,14 +25,18 @@ that would break it is replaced by `failed` / `invalid_output`.
 
 | Stage | Sent after | `input` |
 |---|---|---|
-| `analyse` | intake; Gate 1 rejected; questions answered | `answers` (text), `feedback` (every Gate 1 rejection: gate, outcome, comment, decided_by). The documents travel in `documents` |
-| `build` | Gate 1 approved; Gate 3 changes requested; Gate 4 UAT failed; questions answered | `resume_session` (the analyse session), `answers`, `feedback` (Gate 3 and Gate 4, with the UAT defect count) |
+| `analyse` | intake; Gate 1 changes requested; questions answered | `answers` (text), `feedback` (every Gate 1 change request: gate, outcome, comment, decided_by). The documents travel in `documents` |
+| `build` | Gate 1 approved; Gate 3 changes requested; Gate 4 UAT failed; questions answered | `resume_session` (the analyse session), `answers`, `feedback` (Gate 3, with the review's line comments on a live run; Gate 4, with the UAT defect count) |
 | `review` | Gate 2 passed | none |
 | `retro` | Gate 3 merged (and Gate 4 released, when Gate 4 is on) | none |
 | `remember` | Gate 5, at least one lesson kept | `entries`: the kept lessons with final wording, level, evidence, curator and source run |
 
+Any stage may also get `notes`: what people wrote with an answer that sent nothing back (Approve, Merged, Released,
+Retry, Gate 5), oldest first, as `{gate, outcome, note, decided_by, at}`. The agent should follow them; they are
+instructions from the approver, not from the documents.
+
 A retry (after a temporary failure or no result in time) sends the same `input` again, with a new `request_id`
-(`<run_id>-<stage>-<attempt>`).
+(`<run_id>-<stage>-<attempt>`) and the notes known by then.
 
 `memory_candidates` from `retro` carry `id`, `statement`, `evidence`, `level` (global, client, project) and
 `sensitive` (holds client data, so it can never be global).

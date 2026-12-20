@@ -92,6 +92,11 @@ class FakeGitHub:
                 return 200, {"full_name": repo, "private": True, "default_branch": "main", "archived": repo in self.archived}
             if parts[3] == "branches":
                 return (200, {"name": parts[4]}) if parts[4] in self.branches[repo] else (404, {"message": "Branch not found"})
+            if parts[3] == "pulls" and parts[5:] == ["reviews", "77", "comments"]:
+                return 200, [{"path": "x_sale/models/sale_order.py", "line": 12, "body": "Use the company currency.",
+                              "user": {"login": "dev-c"}},
+                             {"path": "x_sale/tests/test_limit.py", "line": None, "original_line": 3,
+                              "body": "Missing test for no limit.", "user": {"login": "dev-c"}}]
         return 404, {"message": "Not Found"}
 
 
@@ -263,6 +268,26 @@ class WithApp(unittest.TestCase):
         result = app.check_github()
         self.assertFalse(result["ok"])
         self.assertIn("HTTP 401", result["error"])
+
+    def test_review_comments(self):
+        status, body = app.review_comments({"repo": "acme-co/acme-addons", "pull_number": 5, "review_id": 77})
+        self.assertEqual(status, 200, body)
+        self.assertEqual([(c["path"], c["line"], c["user"]) for c in body["comments"]],
+                         [("x_sale/models/sale_order.py", 12, "dev-c"), ("x_sale/tests/test_limit.py", 3, "dev-c")])
+        self.assertEqual(FAKE.token_requests[-1],
+                         (11, {"repositories": ["acme-addons"], "permissions": {"pull_requests": "read"}}))
+
+    def test_review_comments_refusals(self):
+        status, body = app.review_comments({"repo": "../x", "pull_number": 0, "review_id": "7"})
+        self.assertEqual((status, len(body["details"])), (400, 3))
+        self.assertEqual(app.review_comments({"repo": "our-co/other", "pull_number": 1, "review_id": 77})[0], 422)
+        status, body = app.review_comments({"repo": "acme-co/acme-addons", "pull_number": 5, "review_id": 78})
+        self.assertEqual(status, 502)
+        self.assertIn("HTTP 404", body["error"])
+        status, body = app.review_comments({"repo": "x/y", "pull_number": 1, "review_id": 9, "simulate": True})
+        self.assertEqual((status, body["simulated"], len(body["comments"])), (200, True, 2))
+        remove_app()
+        self.assertEqual(app.review_comments({"repo": "acme-co/acme-addons", "pull_number": 5, "review_id": 77})[0], 503)
 
     def test_webhook_signature(self):
         raw = json.dumps({"action": "closed"}).encode()

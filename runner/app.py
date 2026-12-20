@@ -403,6 +403,51 @@ def verify_webhook(body):
     return 200, {"valid": valid, "reason": "" if valid else ("no signature" if not given else "signature does not match")}
 
 
+MAX_REVIEW_COMMENTS = 50
+
+
+def review_comments(body):
+    """POST /github/review-comments: the line comments of one pull request review. GitHub's review event carries
+    only the review's summary text; reviewers write most of what must change on the lines themselves, so CA – GitHub
+    events fetches them here and passes them to the build with the summary. 'simulate' (tests) answers without
+    GitHub, with sample comments."""
+    repo, number, review = body.get("repo"), body.get("pull_number"), body.get("review_id")
+    errors = []
+    if not (isinstance(repo, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}", repo)):
+        errors.append("$.repo: must be owner/repository")
+    for name, value in (("pull_number", number), ("review_id", review)):
+        if not (isinstance(value, int) and not isinstance(value, bool) and value > 0):
+            errors.append(f"$.{name}: must be a positive whole number")
+    if body.get("simulate") not in (None, False, True):
+        errors.append("$.simulate: must be true or false")
+    if errors:
+        return 400, {"error": "request breaks the contract", "details": errors}
+    if body.get("simulate"):
+        return 200, {"simulated": True, "comments": [
+            {"path": "x_module/models/sale_order.py", "line": 42, "user": "dev-c",
+             "body": f"Use the company currency here, not the order currency (simulated, review {review})."},
+            {"path": "x_module/tests/test_credit_limit.py", "line": 7, "user": "dev-c",
+             "body": "Add a test for a customer without a credit limit (simulated)."}]}
+    try:
+        installation = installation_for(repo)
+        if installation is None:
+            return 422, {"error": f"The GitHub App is not installed on {repo}."}
+        token = installation_token(installation, [repo.split("/")[1]], {"pull_requests": "read"})
+        status, data = github("GET", f"/repos/{repo}/pulls/{number}/reviews/{review}/comments?per_page=100", auth=token)
+    except GitHubNotSetUp as e:
+        return 503, {"error": str(e)}
+    except GitHubError as e:
+        return 502, {"error": str(e)}
+    if status != 200 or not isinstance(data, list):
+        return 502, {"error": f"GitHub answered HTTP {status} for the review comments: "
+                              f"{(data.get('message', '') if isinstance(data, dict) else '')[:200]}"}
+    comments = [{"path": str(c.get("path") or ""), "line": c.get("line") or c.get("original_line"),
+                 "user": str((c.get("user") or {}).get("login") or ""), "body": str(c.get("body") or "")[:2000]}
+                for c in data[:MAX_REVIEW_COMMENTS]]
+    log("review_comments_read", repo=repo, pull_number=number, review_id=review, comments=len(comments))
+    return 200, {"simulated": False, "comments": comments}
+
+
 # ---------------------------------------------------------------- self-test
 
 def check_claude():
@@ -870,13 +915,15 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, selftest())
         if path == "/stage":
             return self.post_stage()
-        if path in ("/clients/check", "/github/verify"):
+        handlers = {"/clients/check": check_client, "/github/verify": verify_webhook,
+                    "/github/review-comments": review_comments}
+        if path in handlers:
             body = self.read_json(MAX_WEBHOOK_BYTES)
             if body is None:
                 return
             if not isinstance(body, dict):
                 return self.reply(400, {"error": "body must be a JSON object"})
-            return self.reply(*(check_client(body) if path == "/clients/check" else verify_webhook(body)))
+            return self.reply(*handlers[path](body))
         self.reply(404, {"error": "not found"})
 
     def read_json(self, limit):

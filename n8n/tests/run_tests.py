@@ -214,6 +214,14 @@ def decide(run_id, gate, fields, nth=-1, expect=200):
     return link, page
 
 
+def attachments(msg):
+    return json.loads(http("GET", f"{MAILPIT}/api/v1/message/{msg['ID']}")[1]).get("Attachments") or []
+
+
+def notes_of(request_id):
+    return [(n["gate"], n["outcome"], n["note"]) for n in runner_request(request_id)["input"].get("notes", [])]
+
+
 def strip(page):
     return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", page))).replace("\xa0", " ")
 
@@ -242,7 +250,8 @@ def pr_payload(run_id, action, merged=False, repo=REPO, branch=None):
 
 def review_payload(run_id, state, body):
     p = pr_payload(run_id, "submitted")
-    p["review"] = {"state": state, "body": body, "user": {"login": "dev-c"}}
+    p["pull_request"]["number"] = 1
+    p["review"] = {"id": 9001, "state": state, "body": body, "user": {"login": "dev-c"}}
     return p
 
 
@@ -282,7 +291,11 @@ def t_happy():
     started = mails(run, "Your run has started")
     check(started, "no 'run started' email")
     wait_for(run, "waiting: Gate 1")
-    decide(run, "gate1", {"decision": "Approve", "comment": "Looks right."})
+    msg, link = decision_link(run, "gate1")
+    check("%%DRIVE%%" not in mail_html(msg) and "%%DRIVE%%" not in http("GET", link)[1], "Drive placeholder left in Gate 1")
+    check(not attachments(msg), "a Gate 1 email without Drive carries an attachment")
+    check("draft v1" in strip(mail_html(msg)), "Gate 1 does not name the draft version")
+    decide(run, "gate1", {"decision": "Approve", "comment": ""})
     wait_for(run, "waiting: Gate 3")
     _, page = decide(run, "gate3", {"outcome": "Merged", "comment": ""})
     check("Thank you" in page, "no confirmation page")
@@ -319,17 +332,117 @@ def t_questions_reject():
     wait_for(run, "waiting: Gate 1")
     msg, _ = decision_link(run, "gate1")
     check("Answers taken into account" in strip(mail_html(msg)), "answers not echoed in the spec draft")
-    decide(run, "gate1", {"decision": "Reject", "comment": ""}, expect=400)          # comment required
-    decide(run, "gate1", {"decision": "Reject", "comment": "Add a test for zero limits."})
+    decide(run, "gate1", {"decision": "Request changes", "comment": ""}, expect=400)          # comment required
+    decide(run, "gate1", {"decision": "Request changes", "comment": "Add a test for zero limits."})
     wait_for(run, lambda r: r["status"] == "waiting: Gate 1" and r["rounds_analyse"] == 2, what="Gate 1, round 2")
     msg, _ = decision_link(run, "gate1")
     check("Add a test for zero limits." in strip(mail_html(msg)), "Gate 1 feedback not sent to analyse")
+    check("draft v2" in strip(mail_html(msg)), "the second draft is not called v2")
+    second = runner_request(f"{run}-analyse-3")["input"]           # analyse-2 answered the questions
+    check(second.get("feedback", [{}])[0].get("outcome") == "Request changes" and "notes" not in second,
+          f"a change request must reach analyse as feedback, not as a note: {second}")
+    check("changes requested" in run_row(run)["gate1"] and "(TS draft v1)" in run_row(run)["gate1"],
+          f"Gate 1 record: {run_row(run)['gate1']}")
     decide(run, "gate1", {"decision": "Approve", "comment": ""})
     wait_for(run, "waiting: Gate 3")
     decide(run, "gate3", {"outcome": "Closed without merging", "comment": "Superseded."})
     row = wait_for(run, "closed: not merged")
     check(row["rounds_analyse"] == 2 and row["gate1"].count("|") == 1, f"rounds/gate1: {row['rounds_analyse']} {row['gate1']}")
     check(mails(run, "closed at Gate 3"), "no closed email")
+
+
+def t_gate1_reject():
+    """Gate 1 reject: a comment is required; the run closes without building, and the requester is told why."""
+    run = start("sim-pass", "Gate 1 reject")
+    wait_for(run, "waiting: Gate 1")
+    decide(run, "gate1", {"decision": "Reject", "comment": ""}, expect=400)
+    _, page = decide(run, "gate1", {"decision": "Reject", "comment": "Duplicate of the credit check delivered last month."})
+    check("The run is closed" in strip(page), "the confirmation page does not say the run is closed")
+    row = wait_for(run, "rejected: Gate 1")
+    check(row["finished_at"] and not row["gate_token"], "a rejected run still has an open gate")
+    check("Duplicate of the credit check" in row["summary"] and row["gate1"].startswith("rejected"), f"record: {row}")
+    check(not any(k[0] == "stage sent" and k[1] == "build" for k in kinds(run)), "a rejected spec was built")
+    body = strip(mail_html(mails(run, "rejected at Gate 1")[-1]))
+    check("Duplicate of the credit check" in body, "the rejection email lacks the reason")
+
+
+def t_notes():
+    """A note given with an answer that sends nothing back reaches every later stage: Gate 1 approve, retry, Gate 3
+    merged, Gate 4 released, Gate 5."""
+    run = start("sim-review-retry", "Notes for the agent")
+    wait_for(run, "waiting: Gate 1")
+    decide(run, "gate1", {"decision": "Approve", "comment": "Use the parent company's credit limit."})
+    g1 = ("gate1", "Approve", "Use the parent company's credit limit.")
+    wait_for(run, "waiting: Retry")
+    check(notes_of(f"{run}-build-1") == [g1], f"build notes: {notes_of(f'{run}-build-1')}")
+    decide(run, "retry", {"decision": "Retry", "comment": "GitHub was down; it is back."})
+    rt = ("retry", "Retry", "GitHub was down; it is back.")
+    wait_for(run, "waiting: Gate 3")
+    check(notes_of(f"{run}-review-2") == [g1, rt], f"retried review notes: {notes_of(f'{run}-review-2')}")
+    check(notes_of(f"{run}-review-1") == [g1], "the first review attempt changed")
+    decide(run, "gate3", {"outcome": "Merged", "comment": "Remember: the client reviews on Fridays."})
+    wait_for(run, "waiting: Gate 4")
+    decide(run, "gate4", {"outcome": "Released", "defects": "0", "comment": "Client asked for the same check on invoices."})
+    wait_for(run, "waiting: Gate 5")
+    retro = notes_of(f"{run}-retro-1")
+    check([n[0] for n in retro] == ["gate1", "retry", "gate3", "gate4"], f"retro notes: {retro}")
+    decide(run, "gate5", {"M1__decision": "Reject", "M1__level": "client", "M1__statement": "x",
+                          "M2__decision": "Keep", "M2__level": "global", "M2__statement": "In Odoo 16 use <tree>.",
+                          "comment": "Also remember the Friday reviews."})
+    wait_for(run, "done")
+    remember = runner_request(f"{run}-remember-1")["input"]
+    check(remember["notes"][-1]["note"] == "Also remember the Friday reviews." and len(remember["entries"]) == 1,
+          f"remember input: {remember}")
+
+
+DRIVE_ROOT = os.environ.get("CA_DRIVE_ROOT", "")   # a real Drive folder ID: tests the Drive copy against Google
+
+
+def t_drive():
+    """Gate 1 with Google Drive: without a folder ID, and with Google refusing (credential not connected), the gate
+    still goes out, says why there is no copy and logs it. With CA_DRIVE_ROOT set (Drive connected), the draft is
+    saved, linked, attached as Word, and the decision names its Drive revision."""
+    old = {k: settings().get(k) for k in ("drive_enabled", "drive_root_folder_id")}
+    try:
+        set_settings(drive_enabled=True, drive_root_folder_id="")
+        no_root = start("sim-pass", "Drive: no folder ID")
+        set_settings(drive_root_folder_id=DRIVE_ROOT or "TESTnotARealFolder0000")
+        other = start("sim-pass", "Drive: real folder" if DRIVE_ROOT else "Drive: Google refuses")
+    finally:
+        set_settings(drive_enabled=bool(old["drive_enabled"]), drive_root_folder_id=old["drive_root_folder_id"] or "")
+    wait_for(no_root, "waiting: Gate 1")
+    msg, link = decision_link(no_root, "gate1")
+    check("could not be saved" in strip(mail_html(msg)) and "no Drive folder is set" in strip(mail_html(msg)),
+          "the email does not say why there is no Drive copy")
+    reason = [e for e in events(no_root) if e["kind"] == "document not saved"][0]["detail"]
+    check("drive_root_folder_id" in reason, f"the run log does not give the technical reason: {reason}")
+    check("could not be saved" in strip(http("GET", link)[1]), "the decision page does not say why there is no Drive copy")
+    check(("document not saved", "analyse", "gate1", "TS draft v1") in kinds(no_root), f"not logged: {kinds(no_root)}")
+    close(no_root)
+    wait_for(other, "waiting: Gate 1", timeout=180)
+    msg, link = decision_link(other, "gate1")
+    if not DRIVE_ROOT:
+        check("not connected to the automation yet" in strip(mail_html(msg)) and not attachments(msg), "Google's refusal is not reported")
+        check(any(k[0] == "document not saved" for k in kinds(other)), "Google's refusal is not logged")
+        close(other)
+        with PRINT:
+            print("       drive: the success path needs a connected Google Drive credential: "
+                  "set CA_DRIVE_ROOT=<folder id> and run this scenario again", flush=True)
+        return
+    body = strip(mail_html(msg))
+    check("saved in the client's Google Drive folder" in body, "the email does not link the Drive copy")
+    files = attachments(msg)
+    check(len(files) == 1 and files[0]["FileName"] == f"{other} TS draft v1.docx" and files[0]["Size"] > 2000,
+          f"Word attachment: {files}")
+    check(re.search(r'href="https://docs\.google\.com/document/', mail_html(msg)), "no link to the Google Doc")
+    check(run_row(other)["drive_folder"].startswith("https://drive.google.com/"), "ca_runs.drive_folder not set")
+    check(any(k[0] == "document saved" for k in kinds(other)), "the saved document is not logged")
+    decide(other, "gate1", {"decision": "Request changes", "comment": "Second draft for the Drive test."})
+    wait_for(other, lambda r: r["status"] == "waiting: Gate 1" and r["rounds_analyse"] == 2, what="Gate 1, draft 2")
+    msg2, _ = decision_link(other, "gate1")
+    check([a["FileName"] for a in attachments(msg2)] == [f"{other} TS draft v2.docx"], "draft 2 is not attached as v2")
+    check("Drive revision" in run_row(other)["gate1"], f"the decision does not name the Drive revision: {run_row(other)['gate1']}")
+    close(other)
 
 
 def t_build_loops():
@@ -363,7 +476,7 @@ def t_round_limit():
     run = start("sim-pass", "Round limit")
     for i in range(3):
         wait_for(run, lambda r, i=i: r["status"] == "waiting: Gate 1" and r["rounds_analyse"] == i + 1, what=f"Gate 1 round {i + 1}")
-        decide(run, "gate1", {"decision": "Reject", "comment": f"Round {i + 1}: not yet."})
+        decide(run, "gate1", {"decision": "Request changes", "comment": f"Round {i + 1}: not yet."})
     row = wait_for(run, "failed: analyse")
     check("after 3 rounds" in row["summary"], row["summary"])
     check(mails(run, "stopped at the analyse stage"), "no failure email")
@@ -490,6 +603,9 @@ def t_github():
     check(code == 200 and "resumed" in text, f"changes requested: {code} {text[:200]}")
     wait_for(run, lambda r: r["status"] == "waiting: Gate 3" and r["rounds_build"] == 2, what="Gate 3 again")
     check("Please add a docstring." in run_row(run)["gate3"], "GitHub comment not recorded")
+    check("(+2 line comments)" in run_row(run)["gate3"], f"line comments not counted: {run_row(run)['gate3']}")
+    fb = runner_request(f"{run}-build-2")["input"]["feedback"][-1]["comment"]
+    check("Please add a docstring." in fb and "Line comments:" in fb and "x_module/models/sale_order.py:42" in fb, f"the build did not get the review's line comments: {fb[:400]}")
     code, text = github("pull_request", pr_payload(run, "closed", True))
     check("resumed" in text, f"merge: {text[:200]}")
     wait_for(run, "waiting: Gate 4")
@@ -744,11 +860,12 @@ def t_priority():
     close(high)
 
 
-SCENARIOS = {f.__name__[2:]: f for f in [t_form, t_clients, t_category, t_happy, t_questions_reject, t_build_loops, t_round_limit, t_gate2_fail,
+SCENARIOS = {f.__name__[2:]: f for f in [t_form, t_clients, t_category, t_happy, t_questions_reject, t_gate1_reject,
+                                         t_notes, t_build_loops, t_round_limit, t_gate2_fail,
                                          t_retry, t_slow, t_live_refused, t_security, t_github, t_stopped,
-                                         t_large_spec, t_reminders, t_priority, t_expiry]}
-ALONE = {"priority", "expiry", "clients"}  # priority needs the runner to itself; expiry changes a setting;
-                                           # clients republishes the intake workflow (its webhooks blink)
+                                         t_large_spec, t_reminders, t_priority, t_expiry, t_drive]}
+ALONE = {"priority", "expiry", "clients", "drive"}  # priority needs the runner to itself; expiry and drive change
+                                                    # settings; clients republishes the intake workflow (webhooks blink)
 
 
 def run_one(name):

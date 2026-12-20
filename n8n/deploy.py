@@ -41,7 +41,8 @@ ORDER = [("ca-error-alert", B.WF_ERROR), ("ca-code-run", B.WF_CODE_RUN), ("ca-de
          ("ca-github-events", B.WF_GITHUB), ("ca-clients", B.WF_CLIENTS), ("ca-scheduler", B.WF_SCHEDULER)]
 RETIRED = ["caSetup000000001"]  # replaced by this script
 SINGLE = [("ca-all-in-one", B.WF_ALL_IN_ONE)]  # --layout single: one workflow, its own Error Trigger inside
-SETTING_DEFAULTS = {"max_rounds": 3, "gate_expiry_hours": 336, "reminder_hours": 48, "gate4_enabled": True}
+SETTING_DEFAULTS = {"max_rounds": 3, "gate_expiry_hours": 336, "reminder_hours": 48, "gate4_enabled": True,
+                    "drive_enabled": False}
 
 
 class Api:
@@ -202,6 +203,17 @@ def credentials(api, container, target, check):
     wanted = [(B.CODE_RUNNER, None, False), (B.GATE_MAIL, None, False), (B.GATE_DECISION, None, False),
               (B.CA_API, "ca_api_token", True), (B.CA_ADMIN, "ca_admin_token", True), (B.N8N_API, "n8n_api_key", False)]
     todo = []
+    # OAuth credentials cannot be filled from a file: a person enters the client ID and secret and signs in, in n8n.
+    # They are created empty (with their fixed IDs) so the workflows that use them can be published.
+    oauth = []
+    for cred in (B.GOOGLE_DRIVE,):
+        (ctype, c), = cred.items()
+        if c["id"] in have:
+            print(f"  {c['name']}: present")
+        else:
+            print(f"  {c['name']}: create empty (id {c['id']}); then in n8n: Credentials > {c['name']}: "
+                  "client ID, client secret, Sign in with Google (n8n/README.md, 'Google Drive')")
+            oauth.append({"id": c["id"], "name": c["name"], "type": ctype, "data": {"clientId": "", "clientSecret": ""}})
     for cred, secret_file, create in wanted:
         (ctype, c), = cred.items()
         if c["id"] in have:
@@ -211,9 +223,9 @@ def credentials(api, container, target, check):
             raise SystemExit(f"  {c['name']} (id {c['id']}) is missing: create it as described in n8n/README.md")
         print(f"  {c['name']}: create (id {c['id']}, header {B.HEADERS[c['name']]}, value from secrets/{secret_file})")
         todo.append((ctype, c, secret_file, create))
-    if check or not todo:
+    if check or not (todo or oauth):
         return
-    payload = []
+    payload = list(oauth)
     for ctype, c, secret_file, create in todo:
         value = read_secret(secret_file, create=create)
         if not value:

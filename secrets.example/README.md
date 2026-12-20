@@ -13,6 +13,9 @@ On the server, make them readable only by root and the container user (see the s
 | `secrets/ca_api_token` | The Intake API token (header `X-CA-Token`), random, created by `deploy.py`. |
 | `secrets/ca_admin_token` | The clients API token (header `X-CA-Admin-Token`), random, created by `deploy.py`. |
 
+The Google Drive sign-in is not a file: its OAuth client ID and secret are entered in n8n (Credentials > Google
+Drive) and kept there, encrypted. See n8n/README.md, "Google Drive".
+
 There are no per-client secrets: clients are registered in n8n (`ca_clients`) and reached through the GitHub App.
 
 Each machine (laptop, server) has its own values: revoke one without breaking the other.
