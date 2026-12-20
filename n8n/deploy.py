@@ -42,7 +42,7 @@ ORDER = [("ca-error-alert", B.WF_ERROR), ("ca-code-run", B.WF_CODE_RUN), ("ca-de
 RETIRED = ["caSetup000000001"]  # replaced by this script
 SINGLE = [("ca-all-in-one", B.WF_ALL_IN_ONE)]  # --layout single: one workflow, its own Error Trigger inside
 SETTING_DEFAULTS = {"max_rounds": 3, "gate_expiry_hours": 336, "reminder_hours": 48, "gate4_enabled": True,
-                    "drive_enabled": False}
+                    "drive_enabled": False, "max_run_cost_usd": 250}
 
 
 class Api:

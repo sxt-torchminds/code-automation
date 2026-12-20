@@ -78,6 +78,7 @@ recomputed from that history. So the record cannot drift from what happened, and
 | a permanent failure | run failed |
 | a gate not answered within `gate_expiry_hours` | run expired (a reminder is sent first, after `reminder_hours`) |
 | more than `max_rounds` attempts at analyse or build | run failed (retries and answered questions do not count as rounds) |
+| the run's agent cost has reached its limit (`max_run_cost_usd`) when a stage is due | **Cost limit** gate (approver): Continue with a higher limit for this run (more than already spent) → that stage; Stop → `failed: cost limit` |
 
 **Notes for the agent.** Every page has a comment box. A comment that sends work back (Request changes,
 Changes requested, UAT failed) reaches that stage as `feedback`. A comment given with an answer that sends nothing
@@ -94,7 +95,7 @@ result of an earlier attempt is recognised and ignored.
   the content to judge and one button. The button opens a decision page served by **CA – decision**.
 - Each link carries a one-time random token (160 bits) stored with the run and compared in constant time. It
   works once, for that gate only, until `gate_expires_at`. The run clears it at the next step.
-- Answers are checked on the server: required comments (Gate 1 Request changes and Reject, Changes requested, UAT failed), the defect count,
+- Answers are checked on the server: required comments (Gate 1 Request changes and Reject, Changes requested, UAT failed), the defect count, a new cost limit above what was spent,
   and that a lesson holding client data is never kept as global. A wrong answer shows the page again with the
   problems listed and the person's input kept.
 - Only CA – decision and CA – GitHub events hold the `Gate decision` credential that the run's Wait node checks, so
@@ -107,13 +108,13 @@ result of an earlier attempt is recognised and ignored.
 | Table | One row per | Written |
 |---|---|---|
 | `ca_runs` | run | at every step (the row is recomputed from the run's history) |
-| `ca_run_events` | event: run started, stage sent, stage result, gate opened, gate decided, gate expired, reminder sent, document saved / not saved (Google Drive), GitHub event ignored, run finished | appended, never changed |
+| `ca_run_events` | event: run started, stage sent, stage result, gate opened, gate decided, gate expired, reminder sent, cost limit raised, document saved / not saved (Google Drive), GitHub event ignored / caught up / check failed, run finished | appended, never changed |
 | `ca_memory_decisions` | lesson decided at Gate 5: kept / kept, edited / rejected, original and final wording, levels, curator | appended |
 | `ca_settings` | the one settings row | by people |
 | `ca_clients` | client: short name, name, code repo, memory repo, default branch, Odoo version and edition, active, who added or changed it and when | by CA – clients; by people for small edits |
 
 `ca_runs` holds the status, stage, rounds, one column per gate (every decision, oldest first, with who, when and the
-comment, and at Gate 1 the draft version it judged), the Gate 2 checks, branch, commit, pull request, agent session, cost, the open gate, the run's Google Drive folder, and links to the n8n
+comment, and at Gate 1 the draft version it judged), the Gate 2 checks, branch, commit, pull request, files changed, agent session, cost (total, per stage, the run's limit), agent minutes, the open gate, the run's Google Drive folder, and links to the n8n
 execution. Together with `ca_run_events` it gives the framework's metrics: approvals at first submission, rounds,
 time to decision, UAT defects, cost per run, lessons kept.
 
@@ -130,16 +131,19 @@ time to decision, UAT defects, cost per run, lessons kept.
 | `reminder_hours` | 48 | First reminder after this, then at most one a day |
 | `gate4_enabled` | true | Gate 4 (UAT and release sign-off) on or off |
 | `admin_emails` | the approver | Who may use the Add a client form (comma-separated); they also get its confirmation emails |
+| `max_run_cost_usd` | 250 | Agent cost limit per run, in USD (0: none). When a run has reached it, the next stage waits at the Cost limit gate. Each stage also has the runner's own cap (`--max-budget-usd`), so one stage cannot run away either |
 | `drive_enabled` | false | Save each Gate 1 draft in Google Drive and attach it to the email (see "Google Drive") |
 | `drive_root_folder_id` | | The Drive folder that holds one folder per client: the last part of its address in the browser |
 
 ## Google Drive
 
-With `drive_enabled`, each Gate 1 draft is saved as a Google Doc and attached to the Gate 1 email as a Word file:
+With `drive_enabled`, each Gate 1 draft is saved as a Google Doc and attached to the Gate 1 email as a Word file,
+and so is the run report when the run ends:
 
 ```
 <root folder> / <client name> (<client>) / <run id> · <project> / TS draft v1 · <run id> · <project>
                                                                  TS draft v2 · …   (after Request changes)
+                                                                 Run report · <run id> · <project>
 ```
 
 Folders are found by app properties set on them (`ca_client`, `ca_run`), not by name, so renaming one never makes a
@@ -236,6 +240,16 @@ the admins get a confirmation email. The intake form's list is also rewritten fr
 Upgrading from `config/clients.json`: the first deploy copies its clients into `ca_clients` (repositories only; the
 GitHub App replaces their tokens, so revoke those once the app is installed).
 
+## Run report
+
+Every run that ends (done, rejected, closed, expired, failed) gets a run report, as the framework asks: what changed,
+the decisions made, time and token cost. The closing email carries a summary (files changed, release notes, time and
+cost by stage, every decision) and the full report as an attachment: a web page, or a Word copy with a Google Doc link
+when Google Drive is on. The report holds the run's facts and outcome, lead time and agent time, the files changed and
+the Gate 2 checks, every decision with its comment, attempts, time and cost per stage, the Gate 5 lessons, the review
+findings, the release notes and the as-built spec. `ca_runs` keeps the figures (`cost_usd`, `cost_by_stage`,
+`agent_minutes`, `files_changed`) for the metrics. On test runs the costs are sample figures and say so.
+
 ## GitHub events
 
 GitHub sends the pull request events of every repository the app is installed on to one address,
@@ -250,15 +264,61 @@ runner for the review's comments on lines of code (`POST /github/review-comments
 `path:line (who): comment` under the summary. If they cannot be read, the run still goes on, with a note to read them
 on the pull request.
 
+**Missed deliveries.** GitHub does not resend a delivery that failed (n8n or the tunnel down). Every 10 minutes
+CA – GitHub events compares each live run that has waited at Gate 3 for more than 10 minutes with GitHub itself
+(runner `POST /github/pr-status`): merged, closed, or a review that requested changes after the gate opened (and was
+not followed by an approval) decides Gate 3 as the webhook would have, with the line comments, and the run log says
+`github event caught up`. When GitHub cannot be asked, `github check failed` is logged at most every 6 hours per run
+and the run keeps waiting (the Gate 3 reminders still go out).
+
 ## Environments
 
 The laptop build mirrors the server build; they differ only where they must:
 
 | | Laptop | Server |
 |---|---|---|
-| GitHub App webhook `ca/github` | the same; GitHub reaches it only through a tunnel, so the tests send signed deliveries | the public HTTPS address |
+| GitHub App webhook `ca/github` | the same; GitHub reaches it only through a tunnel (A real run, step 5), so the tests send signed deliveries | the public HTTPS address |
 | Intake form run mode | a field, defaulting to a test mode | no field: every form run is live |
 | Email | Mailpit, http://localhost:8025 | the real SMTP server (`Gate mail` credential) |
+
+## A real run
+
+A live run uses the real Claude (it costs money) and the client's real GitHub repositories. The first one, step by
+step:
+
+1. **Start everything**, from the repository folder: `docker compose -f docker-compose.yml -f docker-compose.local.yml up -d --build`
+   (server: without the local file). It starts the runner, the Gate 2 sandbox (`odoo-check`), the test database
+   (`odoo-test-db`) and the egress proxy.
+2. **Self-test**: `docker exec code-automation-runner-1 python3 /runner/app.py selftest`. Every part must say
+   `"ok": true`: `claude` (a tiny real call, under USD 0.01), `github` (the app and where it is installed), `egress`
+   (a site off the allowlist is refused), `test_db`, `gate2_sandbox`.
+3. **The client**: registered in `ca_clients` (the Add a client form checks it), the GitHub App installed on its
+   code repository and its memory repository, the Odoo version `20.0` (the runner tests on Odoo 20). For the first
+   run use `test-client` (`test-client-addons`, `memory-test-client`), not a real client.
+4. **The cost limit**: `max_run_cost_usd` in `ca_settings` (USD 250). Each stage also has its own cap (runner
+   README, Stages). When the run reaches the limit, the next stage waits for a Cost limit decision.
+5. **Gate 3 from GitHub** (pick one):
+   - **No tunnel (simplest):** nothing to set up. The missed-delivery check asks GitHub every 10 minutes, so a merge
+     or a change request on the pull request decides Gate 3 within about 10 to 20 minutes.
+   - **Webhook (instant):** GitHub needs a public https address. On the laptop, a temporary Cloudflare tunnel:
+     `winget install --id Cloudflare.cloudflared`, then `cloudflared tunnel --url http://localhost:5679` (it prints
+     `https://<random>.trycloudflare.com`), then
+     `python scripts/github_app_setup.py webhook --url https://<random>.trycloudflare.com/webhook/ca/github`.
+     On GitHub, the app's settings: General, tick **Active** under Webhook; Permissions & events, subscribe to
+     **Pull request** and **Pull request review**. The app's Advanced tab lists every delivery and its answer.
+     While the tunnel runs, the whole n8n is reachable on that address (its sign-in page and every webhook,
+     each with its own credential); stop it (Ctrl+C) after the test. The address changes at every start, so set the
+     webhook again each time. On the server, use its own https address instead.
+6. **Start the run**: the intake form (`/form/ca-new-run`; all-in-one: `/form/ca-all-new-run`), Run mode
+   **Live: the real agent (costs money)**, client `test-client`, a short functional spec (Word, PDF or Markdown).
+7. **Follow it** in Mailpit (http://localhost:8025): the run started, questions (if the agent has any), Gate 1 with
+   the technical spec draft, then the pull request on GitHub after Gate 2 and the AI review. Review it on GitHub:
+   **Request changes** (with comments on lines) sends it back to the build; **Merge** goes on to the retro and Gate 5.
+   The closing email has the run report with the real costs per stage.
+
+What to watch: `docker compose logs -f runner odoo-check` (`agent_started`, `agent_finished` with the cost of each
+stage, `check_finished`). The run's workspace is `/work/<run-id>/` in the runner (spec, repo, report with the
+drafts and the Gate 2 logs). A stage that fails says why in the email and in `ca_runs.summary`; Retry sends it again.
 
 ## Deploy
 
@@ -297,24 +357,26 @@ record through the n8n API. The runner's GitHub App code has its own unit tests 
 | `form` | The generated forms: no base branch field, run mode on the laptop form only, "Project name"; the Add a client form needs a login and asks for no secret; the deployed intake form lists exactly the active clients; the API's own base branch is used |
 | `clients` | Admin token required; every bad field listed; duplicate name or repo refused; a repo the app cannot reach refused; a new client is saved, put on the intake form, confirmed by email, and starts runs from its own branch with its own profile; deactivated, it is off the form and refused (GitHub check simulated) |
 | `category` | "Not sure": analyse suggests the category, Gate 1 shows why and preselects it, the approver changes it, the build gets the confirmed one; a chosen category is shown as the requester's |
-| `happy` | Every gate by its page, Gate 4 released, a lesson kept with edited wording; record, events, memory decisions, closing email; the FS file reaches the runner byte for byte (SHA-256) |
+| `happy` | Every gate by its page, Gate 4 released, a lesson kept with edited wording; record, events, memory decisions, closing email with the run report summary and the full report attached (every section), cost per stage in the record; the FS file reaches the runner byte for byte (SHA-256) |
 | `questions_reject` | Questions loop; the answers reach analyse; Gate 1 Request changes needs a comment, reaches analyse as feedback (not a note), the next draft is v2 and the record names v1; closed at Gate 3 |
 | `gate1_reject` | Gate 1 Reject needs a comment; the run closes as `rejected: Gate 1` without building; the page and the email give the reason |
 | `notes` | A note with Approve, Retry, Merged, Released and Gate 5 reaches every later stage (build, the retried review, retro, remember), in order, and not the attempt before it |
 | `build_loops` | Questions at build; Gate 3 changes requested; Gate 4 UAT failed with a defect count; all lessons rejected |
 | `round_limit` | A fourth spec round fails the run with the reason |
-| `gate2_fail` | Failing checks stop the run; the email lists them |
+| `gate2_fail` | Failing checks stop the run; the email lists them, with the cost by stage and a run report showing the failed checks |
 | `retry` | A temporary review failure: Retry continues with a new attempt; Stop fails the run |
 | `slow` | No result within the wait limit opens the retry gate; the late result of the first attempt is ignored |
-| `live_refused` | Live mode on a runner without real stages fails with a clear reason |
+| `live_preflight` | Live mode reaches the real runner stages: for a client whose repository the GitHub App cannot reach, analyse stops before Claude is called (nothing spent) and the run fails with the plain reason |
 | `security` | API token required; every bad field reported; forged, other-gate and used links refused; the resume URL alone cannot wake a run; bad answers re-shown; client data never global |
+| `github_missed` | Missed deliveries: a gate opened moments ago and an open pull request are left alone; a change request found on GitHub (with its line comment) and then a merge decide Gate 3, recorded as found by the check and logged as caught up |
+| `cost_limit` | The limit reached before review opens the Cost limit gate (review not sent); a limit at or below the amount spent, or none, is refused; Continue goes on with the new limit (logged, the comment reaches the agent); Stop ends as `failed: cost limit` with an email |
 | `github` | GitHub's ping answered; unsigned, wrongly signed and malformed deliveries refused (401); events from other repos, other branches, unknown runs and approvals ignored and logged; changes requested (with the review's line comments, simulated) and merge wake the run; a late event is ignored |
 | `stopped` | A run stopped in n8n is detected by the next answer and marked stopped |
 | `large_spec` | A 240 KB technical spec draft renders in the email and on the page |
 | `reminders` | One reminder after `reminder_hours`, at most one a day, logged, link works |
 | `priority` | With the runner busy, a high-priority stage that arrived later starts before a waiting low-priority one |
 | `expiry` | An unanswered gate: the link says expired and the run closes as expired |
-| `drive` | Drive on without a folder ID, and with Google refusing: the gate still goes out, says why there is no copy, logs it, no attachment. With `CA_DRIVE_ROOT` set and the credential connected: the draft is saved, linked, attached as Word (v1, then v2), the folder is kept and the decision names the Drive revision |
+| `drive` | Drive on without a folder ID, and with Google refusing: the gate still goes out, says why there is no copy, logs it, no attachment; the closing email says the same for the run report and attaches it as a web page. With `CA_DRIVE_ROOT` set and the credential connected: the draft is saved, linked, attached as Word (v1, then v2), the folder is kept and the decision names the Drive revision |
 
 Not covered by these tests (check by hand): the Drive success path until the Google credential is connected (then
 run `drive` with `CA_DRIVE_ROOT`), real line comments from GitHub (the runner's code for them is unit-tested), GitHub itself (a real delivery to the webhook, and the runner's checks

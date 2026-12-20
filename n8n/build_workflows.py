@@ -42,6 +42,7 @@ N8N_API = {"httpHeaderAuth": {"id": "caN8nApiKey00001", "name": "n8n API"}}
 GOOGLE_DRIVE = {"googleDriveOAuth2Api": {"id": "caGoogleDrive001", "name": "Google Drive"}}
 DRIVE_API = "https://www.googleapis.com"
 DOCX = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+ATTACH_ALL = "={{ Object.keys($binary ?? {}).join(',') }}"   # the email node attaches every file on its input item
 # Header each httpHeaderAuth credential sends (deploy.py creates them with these names)
 HEADERS = {"CA API": "X-CA-Token", "CA admin API": "X-CA-Admin-Token", "n8n API": "X-N8N-API-KEY",
            "Code runner": "X-Runner-Token", "Gate decision": "X-Gate-Token"}
@@ -63,7 +64,7 @@ LAYOUTS = {
 def use_layout(name):
     """Points the path and ID globals the builders read at the given layout."""
     global DECISION_PATH, INTAKE_PATH, INTAKE_API_PATH, GITHUB_PATH, REMINDERS_PATH, CODE_RUN_ID
-    global ADD_CLIENT_PATH, CLIENTS_API_PATH
+    global ADD_CLIENT_PATH, CLIENTS_API_PATH, GITHUB_CHECK_PATH
     L = LAYOUTS[name]
     DECISION_PATH = f"{L['prefix']}/decision"
     INTAKE_PATH = L["intake"]
@@ -72,6 +73,7 @@ def use_layout(name):
     ADD_CLIENT_PATH = L["add_client"]
     CLIENTS_API_PATH = f"{L['prefix']}/clients"
     REMINDERS_PATH = f"{L['prefix']}/admin/reminders"
+    GITHUB_CHECK_PATH = f"{L['prefix']}/admin/github-check"
     CODE_RUN_ID = L["code_run"]
 
 
@@ -104,7 +106,8 @@ TABLES = {
         ("rounds_analyse", "number"), ("rounds_build", "number"),
         ("gate1", "string"), ("gate2", "string"), ("gate3", "string"), ("gate4", "string"), ("gate5", "string"),
         ("branch", "string"), ("pr_url", "string"), ("commit", "string"), ("session_id", "string"),
-        ("summary", "string"), ("cost_usd", "number"),
+        ("summary", "string"), ("cost_usd", "number"), ("cost_limit_usd", "number"), ("cost_by_stage", "string"),
+        ("agent_minutes", "number"), ("files_changed", "string"),
         ("pending_gate", "string"), ("gate_token", "string"), ("gate_page", "string"), ("resume_url", "string"),
         ("pending_since", "date"), ("gate_expires_at", "date"), ("reminded_at", "date"),
         ("drive_folder", "string"), ("n8n_execution", "string"), ("execution_id", "string"), ("started_at", "date"), ("finished_at", "date"),
@@ -126,6 +129,8 @@ TABLES = {
         ("gate4_enabled", "boolean"), ("admin_emails", "string"),
         # Google Drive copies of the documents people review (n8n/README.md, "Google Drive"); off until set up
         ("drive_enabled", "boolean"), ("drive_root_folder_id", "string"),
+        # Agent cost limit per run in USD (0: none). Reaching it opens the Cost limit gate before the next stage.
+        ("max_run_cost_usd", "number"),
     ],
     # The client register: one row per client, written by CA – clients ("Add a client"). No secret in it: GitHub
     # access comes from the GitHub App installed on the client's repositories.
@@ -139,7 +144,8 @@ TABLES = {
 COLTYPE = {t: dict(cols) for t, cols in TABLES.items()}
 # ca_runs columns the state machine recomputes at every step (the row is a projection of the run's history)
 STATE_COLUMNS = ["status", "stage", "category", "rounds_analyse", "rounds_build", "gate1", "gate2", "gate3", "gate4",
-                 "gate5", "branch", "pr_url", "commit", "session_id", "summary", "cost_usd", "pending_gate",
+                 "gate5", "branch", "pr_url", "commit", "session_id", "summary", "cost_usd", "cost_limit_usd",
+                 "cost_by_stage", "agent_minutes", "files_changed", "pending_gate",
                  "gate_token", "gate_page", "resume_url", "pending_since", "gate_expires_at", "reminded_at",
                  "finished_at"]
 
@@ -270,7 +276,59 @@ ${cta ? `<tr><td style="padding:8px 28px 4px">${cta}</td></tr><tr><td style="pad
 }
 const runFooter = (r, executionUrl) => `Run ${esc(r.run_id)} · sent by the code-automation framework`
   + (executionUrl ? ` · <a href="${esc(executionUrl)}" style="color:${C.muted}">open in n8n</a>` : '');
-const GATE_NAMES = { questions: 'Questions', gate1: 'Gate 1', gate2: 'Gate 2', gate3: 'Gate 3', gate4: 'Gate 4', gate5: 'Gate 5', retry: 'Retry' };
+const GATE_NAMES = { questions: 'Questions', gate1: 'Gate 1', gate2: 'Gate 2', gate3: 'Gate 3', gate4: 'Gate 4', gate5: 'Gate 5', retry: 'Retry', budget: 'Cost limit' };
+const errText = (e) => typeof e === 'string' ? e : (e?.message || e?.description || JSON.stringify(e ?? {}));
+// A duration for people: seconds under a minute, minutes under 90 minutes, hours after that.
+const dur = (sec) => { const x = Math.max(0, Number(sec) || 0); return x < 60 ? `${Math.round(x)} s` : x < 5400 ? `${Math.round(x / 60)} min` : `${(x / 3600).toFixed(1)} hours`; };
+const usdText = (n, mode) => `USD ${(Number(n) || 0).toFixed(2)}${mode && mode !== 'live' ? ' (sample figures: nothing was charged)' : ''}`;
+// Why a Google Drive copy could not be saved, in plain words for the reader (the run log keeps Google's message).
+function drivePlain(reason, notSetUp) {
+  const r = String(reason ?? '').toLowerCase();
+  if (notSetUp) return 'Google Drive is switched on, but no Drive folder is set for the client folders.';
+  if (/access token|credential|unauthori[sz]ed|invalid_grant|401/.test(r)) return 'Google Drive is not connected to the automation yet, or its sign-in has expired.';
+  if (/404|not found|file ?not ?found/.test(r)) return 'The Drive folder for the client folders was not found, or the automation has no access to it.';
+  if (/403|permission|insufficient|forbidden/.test(r)) return 'The automation is not allowed to write to the Drive folder.';
+  return 'Google Drive did not answer as expected.';
+}
+// Documents (Google Docs, the run report): plain semantic HTML, which Drive turns into its own headings, lists and
+// tables, and which also reads well in a browser. shift: how many levels the text's own # headings move down.
+function docMd(text, shift = 1) {
+  const inline = (s) => s.replace(/`([^`]+)`/g, '<code style="font-family:Consolas,monospace">$1</code>').replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>');
+  let out = '', list = null, para = [];
+  const endPara = () => { if (para.length) { out += `<p>${inline(para.join(' '))}</p>`; para = []; } };
+  const endList = () => { if (list) { out += `</${list}>`; list = null; } };
+  for (const raw of esc(text).split('\n')) {
+    const line = raw.trimEnd();
+    let m;
+    if (!line.trim()) { endPara(); endList(); continue; }
+    if ((m = line.match(/^(#{1,4})\s+(.*)$/))) { endPara(); endList(); const h = Math.min(4, m[1].length + shift); out += `<h${h}>${inline(m[2])}</h${h}>`; continue; }
+    if ((m = line.match(/^\s*(?:[-*]|\d+[.)])\s+(.*)$/))) {
+      endPara();
+      const kind = /^\s*\d/.test(line) ? 'ol' : 'ul';
+      if (list !== kind) { endList(); out += `<${kind}>`; list = kind; }
+      out += `<li>${inline(m[1])}</li>`;
+      continue;
+    }
+    endList();
+    para.push(line.trim());
+  }
+  endPara(); endList();
+  return out;
+}
+const docTable = (head, rows) => `<table style="border-collapse:collapse;width:100%;font-size:10pt;margin:6px 0 12px">`
+  + `<tr>${head.map((h) => `<th style="text-align:left;border-bottom:2px solid #d1d5db;padding:5px 8px">${esc(h)}</th>`).join('')}</tr>`
+  + rows.map((r) => `<tr>${r.map((c) => `<td style="border-bottom:1px solid #e5e7eb;padding:5px 8px;vertical-align:top">${c}</td>`).join('')}</tr>`).join('') + '</table>';
+function docHtml({ kicker, title, rows, note, body }) {
+  const row = ([k, v]) => `<tr><td style="padding:3px 14px 3px 0;color:#6b7280;width:170px;vertical-align:top">${esc(k)}</td><td style="padding:3px 0">${v}</td></tr>`;
+  return `<!DOCTYPE html><html><head><meta charset="utf-8"><title>${esc(title)}</title></head>
+<body style="font-family:Arial,Helvetica,sans-serif;font-size:11pt;line-height:1.45;color:#111827;max-width:820px;margin:32px auto;padding:0 20px">
+<p style="color:#1d4ed8;font-size:9pt;font-weight:bold;letter-spacing:.04em">CODE AUTOMATION · ${esc(kicker).toUpperCase()}</p>
+<h1 style="margin:4px 0 14px">${esc(title)}</h1>
+<table style="border-collapse:collapse;font-size:10pt">${rows.map(row).join('')}</table>
+${note ? `<p style="color:#6b7280;font-size:9pt">${esc(note)}</p>` : ''}
+${body}
+</body></html>`;
+}
 """.replace("__PALETTE__", json.dumps(C))
 
 # Every run of a node in this execution, oldest first. Used by the state machine and the notices.
@@ -283,6 +341,20 @@ function runsOf(name) {
     let items;
     try { items = $(name).all(0, r); } catch (e) { break; }   // throws past the last run
     if (items && items.length) out.push(items[0].json);
+  }
+  return out;
+}
+// Per stage, in the order the stages first ran: attempts, agent minutes and agent cost.
+function stageFigures(results) {
+  const out = [];
+  for (const r of results) {
+    if (!r.stage) continue;
+    let s = out.find((x) => x.stage === r.stage);
+    if (!s) out.push(s = { stage: r.stage, attempts: 0, seconds: 0, minutes: 0, cost_usd: 0 });
+    s.attempts += 1;
+    s.seconds = Math.round(s.seconds + (Number(r.body?.duration_seconds) || 0));
+    s.minutes = Math.round(s.seconds / 6) / 10;
+    s.cost_usd = Math.round((s.cost_usd + (Number(r.body?.cost_usd) || 0)) * 100) / 100;
   }
   return out;
 }
@@ -728,6 +800,7 @@ for (const f of gatePage.fields) {
   if (needed && !v) errors.push(`${f.label} is required${f.required_if && !f.required ? ' for this choice' : ''}.`);
   if (f.options && v && !f.options.includes(v)) errors.push(`${f.label}: choose one of the options.`);
   if (f.type === 'number' && v && !/^\d{1,5}$/.test(v)) errors.push(`${f.label}: enter a whole number.`);
+  else if (f.type === 'number' && v && f.min_exclusive != null && needed && Number(v) <= f.min_exclusive) errors.push(`${f.label}: must be more than ${f.min_exclusive}.`);
   answer[f.name] = f.type === 'number' ? (v === '' ? null : Number(v)) : v;
 }
 if (errors.length) {
@@ -739,13 +812,13 @@ if (lessons.length) answer.lessons = lessons;
 const main = answer.decision ?? answer.outcome ?? '';
 const kept = lessons.filter((l) => l.decision === 'Keep');
 const PAST = { Approve: 'approved', 'Request changes': 'changes requested', Reject: 'rejected', Merged: 'merged', 'Changes requested': 'changes requested',
-  'Closed without merging': 'closed without merging', Released: 'released', 'UAT failed': 'UAT failed', Retry: 'retry', Stop: 'stopped' };
+  'Closed without merging': 'closed without merging', Released: 'released', 'UAT failed': 'UAT failed', Retry: 'retry', Stop: 'stopped', Continue: 'limit raised' };
 answer.label = PAST[main] ?? (lessons.length ? `${kept.length} of ${lessons.length} kept` : 'answered');
 const comment = answer.comment || answer.answers || '';
 // The decision names the document it judged (Gate 1: the draft's version, and its Drive copy when there is one).
 if (gatePage.document) answer.document = gatePage.document;
 const doc = gatePage.document ? ` (${gatePage.document.kind} v${gatePage.document.version}${gatePage.document.drive_revision ? `, Drive revision ${gatePage.document.drive_revision}` : ''})` : '';
-answer.record = `${answer.label} ${$now.toFormat('yyyy-MM-dd HH:mm')} by ${gatePage.recipient} (decision page)${doc}${answer.category ? ` (category: ${answer.category})` : ''}${answer.defects != null ? ` (UAT defects: ${answer.defects})` : ''}${comment ? ': ' + comment.replace(/\s+/g, ' ').slice(0, 300) : ''}`;
+answer.record = `${answer.label} ${$now.toFormat('yyyy-MM-dd HH:mm')} by ${gatePage.recipient} (decision page)${doc}${answer.category ? ` (category: ${answer.category})` : ''}${answer.defects != null ? ` (UAT defects: ${answer.defects})` : ''}${answer.new_limit != null && main === 'Continue' ? ` (new limit: USD ${answer.new_limit})` : ''}${comment ? ': ' + comment.replace(/\s+/g, ' ').slice(0, 300) : ''}`;
 const closes = (b.gate === 'gate1' && main === 'Reject') || main === 'Closed without merging' || main === 'Stop';
 // n8n calls itself: same container, internal port (the stored URL carries the public host)
 const resume = String(row.resume_url).replace(/^https?:\/\/[^/]+/, 'http://127.0.0.1:5678');
@@ -846,6 +919,14 @@ const ev = (kind, f = {}) => events.push({ run_id: run.run_id, at: now, kind, st
   detail: String(f.detail ?? '').slice(0, 4000) });
 const sendsOf = (stage, all = steps) => all.filter((s) => s.action === 'stage' && s.stage === stage);
 const doneOf = (stage) => results.filter((r) => r.stage === stage && r.body?.status === 'done').at(-1)?.body;
+// Agent cost so far, and the run's cost limit: ca_settings.max_run_cost_usd when the run started (0: none), or the
+// higher limit the approver set at the Cost limit gate.
+const usd = (n) => Math.round((Number(n) || 0) * 100) / 100;
+const spent = () => usd(results.reduce((sum, r) => sum + (Number(r.body?.cost_usd) || 0), 0));
+const limitNow = () => Number(decisions.filter((d) => d.gate === 'budget' && d.answer?.decision === 'Continue').at(-1)?.answer.new_limit)
+  || run.max_run_cost_usd || 0;
+// Per stage: attempts, agent minutes and cost, in the order the stages ran (the run report and the Cost limit gate).
+const byStage = () => stageFigures(results);
 // The category picks the playbook. The requester chooses it or leaves it to the agent ('auto'); analyse reports
 // what it thinks (details.category); the Gate 1 approver confirms or changes it. The latest of these counts.
 function categoryNow() {
@@ -908,6 +989,13 @@ function toStage(stage, cause, extra) {
     return toFinish('failed', { stage, over_limit: true, reason: stage === 'analyse'
       ? `The technical spec was not approved after ${run.max_rounds} rounds (max_rounds in ca_settings). Read the comments in the decisions below, clarify the specification, then start a new run.`
       : `The ${stage} stage needed more than ${run.max_rounds} rounds (max_rounds in ca_settings). Read the comments in the decisions below, then start a new run.` });
+  }
+  // The cost limit is checked before each stage is sent: a stage already running is never cut off (the runner
+  // caps each stage on its own), but no new one starts once the run has reached its limit.
+  const limit = limitNow();
+  if (limit > 0 && spent() >= limit) {
+    return toGate('budget', { stage, cause, extra: extra ?? null, spent: spent(), limit, by_stage: byStage(),
+      summary: `The run has spent USD ${spent().toFixed(2)} of its USD ${limit.toFixed(2)} cost limit, so the ${stage} stage was not started.` });
   }
   const request = { contract_version: '1', request_id: `${run.run_id}-${stage}-${attempt}`, run_id: run.run_id,
     client: run.client, project: run.project, category: categoryNow().value, priority: run.priority,
@@ -982,6 +1070,8 @@ if (inp.kind === 'start') {
     ev('gate expired', { gate: g, stage: inp.ctx?.stage ?? '', detail: `No answer within ${run.expiry_hours} hours.` });
     next = g === 'retry'
       ? toFinish('failed', { stage: inp.ctx.stage, reason: `${inp.ctx.reason} Nobody asked for a retry before the link expired.` })
+      : g === 'budget'
+      ? toFinish('failed', { stage: inp.ctx.stage, cost_limit: true, reason: `${inp.ctx.summary} Nobody raised the limit before the link expired.` })
       : toFinish('expired', { gate: g, reason: `${GATE_NAMES[g] ?? g} was not answered within ${run.expiry_hours} hours, so the run was closed.` });
   } else {
     ev('gate decided', { gate: g, stage: inp.ctx?.stage ?? '', outcome: a.label, actor: a.actor ?? '', detail: a.comment || a.answers || '' });
@@ -1005,6 +1095,13 @@ if (inp.kind === 'start') {
         ? toStage('remember', 'Gate 5', { entries: kept.map((l) => ({ id: l.id, statement: l.statement, level: l.level,
             evidence: l.evidence, sensitive: l.sensitive, edited: l.edited, curator: a.actor, source_run: run.run_id })) })
         : toFinish('done', { reason: 'Every proposed lesson was rejected at Gate 5.' });
+    } else if (g === 'budget') {
+      if (a.decision === 'Continue') {
+        ev('cost limit raised', { gate: g, stage: inp.ctx.stage, actor: a.actor ?? '', outcome: `USD ${Number(a.new_limit).toFixed(2)}`,
+          detail: `From USD ${Number(inp.ctx.limit).toFixed(2)}; USD ${Number(inp.ctx.spent).toFixed(2)} spent.` });
+        next = toStage(inp.ctx.stage, inp.ctx.cause, inp.ctx.extra ?? undefined);
+      } else next = toFinish('failed', { stage: inp.ctx.stage, cost_limit: true,
+        reason: `${inp.ctx.summary} Stopped at the cost limit by ${a.actor ?? 'the approver'}${a.comment ? ': ' + a.comment : '.'}` });
     } else if (g === 'retry') next = a.decision === 'Retry' ? toStage(inp.ctx.stage, 'retry')
       : toFinish('failed', { stage: inp.ctx.stage, reason: `${inp.ctx.reason} Stopped at the retry gate by ${a.actor}.` });
     else throw new Error(`Unknown gate ${g}`);
@@ -1024,7 +1121,7 @@ const latest = (f) => results.map((r) => r.body?.[f]).filter(Boolean).at(-1) ?? 
 const reviewDone = doneOf('review');
 const finishStatus = { done: 'done', closed: 'closed: not merged', expired: `expired: ${GATE_NAMES[next.gate] ?? ''}`,
   gate1_rejected: 'rejected: Gate 1',
-  failed: next.gate2_failed ? 'failed: Gate 2' : `failed: ${next.stage}` }[next.finish];
+  failed: next.gate2_failed ? 'failed: Gate 2' : next.cost_limit ? 'failed: cost limit' : `failed: ${next.stage}` }[next.finish];
 const row = {
   status: next.action === 'stage' ? STATUS[next.stage] : next.action === 'gate' ? `waiting: ${GATE_NAMES[next.gate]}` : finishStatus,
   stage: all.filter((s) => s.action === 'stage').at(-1)?.stage ?? 'analyse',
@@ -1035,7 +1132,11 @@ const row = {
   branch: latest('branch'), pr_url: reviewDone?.pull_request?.url ?? '', commit: doneOf('build')?.commit ?? '',
   session_id: latest('session_id'),
   summary: String(next.reason ?? next.gate_ctx?.summary ?? results.at(-1)?.body?.summary ?? '').slice(0, 4000),
-  cost_usd: Math.round(results.reduce((sum, r) => sum + (Number(r.body?.cost_usd) || 0), 0) * 100) / 100,
+  cost_usd: spent(), cost_limit_usd: limitNow(),
+  cost_by_stage: byStage().map((x) => `${x.stage} ${x.cost_usd.toFixed(2)}`).join(' · '),
+  agent_minutes: Math.round(byStage().reduce((m, x) => m + x.minutes, 0) * 10) / 10,
+  // what the run changed in the code repo (build), newest build first; the memory repo's files are in the remember result
+  files_changed: [...new Set(results.filter((r) => r.stage === 'build' && r.body?.status === 'done').flatMap((r) => r.body.files_changed ?? []))].join('\n').slice(0, 8000),
   pending_gate: '', gate_token: '', gate_page: '', resume_url: '', pending_since: null, gate_expires_at: null, reminded_at: null,
   finished_at: next.action === 'finish' ? now : null,
 };
@@ -1122,6 +1223,23 @@ if (gate === 'questions') {
       { name: 'comment', type: 'textarea', label: 'Note for the agent (optional)', placeholder: 'For example what was fixed before this retry',
         hint: 'With Retry, sent with the retried stage.' }],
     submit: 'Submit the decision', button: 'Retry or stop' };
+} else if (gate === 'budget') {
+  const sample = run.mode !== 'live';
+  const suggested = Math.ceil(Math.max(ctx.limit * 1.5, ctx.spent + 10));
+  page = { kicker: 'Cost limit', title: 'The run has reached its cost limit',
+    intro: `The agent has spent <strong>USD ${Number(ctx.spent).toFixed(2)}</strong> on this run, and its limit is USD ${Number(ctx.limit).toFixed(2)}. The <strong>${esc(ctx.stage)}</strong> stage has not started. Raise the limit for this run to go on, or stop the run.`,
+    content_html: (sample ? callout('Test run: these are sample figures. Nothing was charged.', C.warn, C.warn_soft) : '')
+      + dataTable(['Stage', 'Attempts', 'Agent time', 'Cost'], (ctx.by_stage ?? []).map((x) => [esc(cap(x.stage)), String(x.attempts),
+          dur(x.seconds), `USD ${Number(x.cost_usd).toFixed(2)}`]).concat([['<strong>Total</strong>', '', '', `<strong>USD ${Number(ctx.spent).toFixed(2)}</strong>`]]))
+      + factsTable([['Next stage', esc(cap(ctx.stage))], ['Limit now', `USD ${Number(ctx.limit).toFixed(2)}`],
+          ['Usual limit', run.max_run_cost_usd ? `USD ${Number(run.max_run_cost_usd).toFixed(2)} (max_run_cost_usd in ca_settings)` : 'none']]),
+    fields: [{ name: 'decision', type: 'radio', label: 'Decision', options: ['Continue', 'Stop'], required: true },
+      { name: 'new_limit', type: 'number', label: 'New cost limit for this run (USD)', value: String(suggested),
+        required_if: { field: 'decision', values: ['Continue'] }, min_exclusive: Number(ctx.spent),
+        hint: `Whole US dollars, more than the USD ${Number(ctx.spent).toFixed(2)} already spent. Applies to this run only.` },
+      { name: 'comment', type: 'textarea', label: 'Comment (optional)', placeholder: 'For example why the run costs more than usual',
+        hint: 'With Continue, also sent to the agent as a note.' }],
+    submit: 'Submit the decision', button: 'Raise the limit or stop' };
 } else {
   throw new Error(`Unknown gate ${gate}`);
 }
@@ -1175,6 +1293,50 @@ const decisionsHtml = entries.length
   : '';
 const cost = Math.round(results.reduce((s, r) => s + (Number(r.body?.cost_usd) || 0), 0) * 100) / 100;
 const pr = results.filter((r) => r.stage === 'review' && r.body?.status === 'done').at(-1)?.body?.pull_request?.url;
+// ---- the run report (framework: what changed, decisions made, time and token cost), for every run that ends
+const finishing = !['started', 'rejected'].includes(notice);
+const row = $('Next step').isExecuted ? $('Next step').last().json.row : null;
+const figures = stageFigures(results);
+const doneBody = (stage) => results.filter((r) => r.stage === stage && r.body?.status === 'done').at(-1)?.body;
+const build = doneBody('build'), review = doneBody('review'), retroB = doneBody('retro'), rememberB = doneBody('remember');
+// the latest build attempt that reported checks (a failed one too: its report shows what failed)
+const lastBuild = results.filter((r) => r.stage === 'build' && r.body?.checks).at(-1)?.body;
+const doneFiles = results.filter((r) => r.stage === 'build' && r.body?.status === 'done').flatMap((r) => r.body.files_changed ?? []);
+const files = [...new Set(doneFiles.length ? doneFiles : (lastBuild?.files_changed ?? []))];
+const lead = run.started_at ? dur(DateTime.fromISO($now.toISO()).diff(DateTime.fromISO(run.started_at), 'seconds').seconds) : '';
+const agentTime = dur(figures.reduce((m, x) => m + x.seconds, 0));
+const stageRows = figures.map((x) => [esc(cap(x.stage)), String(x.attempts), dur(x.seconds), `USD ${x.cost_usd.toFixed(2)}`]);
+const stageTotal = ['<strong>Total</strong>', String(figures.reduce((a, x) => a + x.attempts, 0)), `<strong>${agentTime}</strong>`, `<strong>USD ${cost.toFixed(2)}</strong>`];
+const costHtml = figures.length
+  ? `<div style="font-weight:600;margin:20px 0 8px">Time and agent cost by stage</div>` + dataTable(['Stage', 'Attempts', 'Agent time', 'Cost'], [...stageRows, stageTotal])
+    + (run.mode !== 'live' ? `<div style="font-size:12px;color:${C.muted};margin-top:6px">Test run: sample figures, nothing was charged.</div>` : '')
+  : '';
+const STATUS_WORDS = { done: 'Done', gate1_rejected: 'Rejected at Gate 1', closed: 'Closed at Gate 3 without merging', expired: 'Expired', failed: 'Failed' };
+let report = null;
+if (finishing) {
+  const g5 = decisions.filter((d) => d.gate === 'gate5' && d.answer).at(-1)?.answer;
+  const lessons = g5?.lessons ?? [];
+  const checks = Object.entries(lastBuild?.checks ?? {});
+  const docBody = `<h2>Summary</h2><p>${esc(j.reason || 'Done.')}</p>`
+    + `<h2>What changed</h2>` + (files.length ? `<ul>${files.map((f) => `<li><code style="font-family:Consolas,monospace">${esc(f)}</code></li>`).join('')}</ul>` : '<p>No code was changed.</p>')
+    + (checks.length ? `<h3>Gate 2: automated checks</h3>` + docTable(['Check', 'Result', 'Details'], checks.map(([k, c]) => [esc(k.replace(/_/g, ' ')), c.ok ? 'Passed' : '<b>Failed</b>', esc(c.summary)])) : '')
+    + `<h2>Decisions</h2>` + (entries.length ? docTable(['Gate', 'Decision', 'When', 'By', 'Comment'], entries.map((e) => [esc(GATE_NAMES[e.gate] ?? e.gate), esc(cap(e.label)), esc(when(e.at)), esc(e.by), esc(String(e.comment).slice(0, 1500))])) : '<p>None.</p>')
+    + `<h2>Time and agent cost</h2>` + (figures.length ? docTable(['Stage', 'Attempts', 'Agent time', 'Cost'], [...stageRows, stageTotal]) : '<p>No stage ran.</p>')
+    + (run.mode !== 'live' ? '<p style="color:#6b7280;font-size:9pt">Test run: sample results and sample cost figures, nothing was charged.</p>' : '')
+    + (lessons.length ? `<h2>Lessons (Gate 5)</h2>` + docTable(['Lesson', 'Decision', 'Level', 'Statement'], lessons.map((l) => [esc(l.id), l.decision === 'Keep' ? (l.edited ? 'Kept, edited' : 'Kept') : 'Rejected', esc(l.decision === 'Keep' ? l.level : ''), esc(l.statement)])) : '')
+    + (review?.report ? `<h2>Review findings</h2>` + docMd(review.report, 2) : '')
+    + (retroB?.details?.release_notes ? `<h2>Release notes</h2>` + docMd(retroB.details.release_notes, 2) : '')
+    + (retroB?.details?.ts_asbuilt ? `<h2>As-built technical specification</h2>` + docMd(retroB.details.ts_asbuilt, 2) : '');
+  report = { html: docHtml({ kicker: 'Run report', title: run.project, rows: [
+      ['Run', esc(run.run_id)], ['Client', esc(`${run.client_name ?? run.client} (${run.client})`)], ['Category', esc(catLabel(row?.category ?? run.category))],
+      ['Outcome', `<b>${esc(STATUS_WORDS[notice] ?? row?.status ?? notice)}</b>`], ['Requested by', esc(run.requested_by)], ['Approver', esc(run.approver)],
+      ['Started', esc(when(run.started_at))], ['Finished', esc(when($now.toISO()))], ['Lead time', esc(lead)], ['Agent time', agentTime],
+      ['Agent cost', esc(usdText(cost, run.mode))], ['Pull request', pr ? `<a href="${esc(pr)}">${esc(pr)}</a>` : 'none'],
+      ['Branch', esc(row?.branch || 'none')], ['Commit', esc(row?.commit || 'none')], ['Memory commit', esc(rememberB?.commit ?? 'none')],
+      ['Rounds', row ? `analyse ${row.rounds_analyse}, build ${row.rounds_build}` : '']],
+    note: run.mode !== 'live' ? 'Test run: the agent was simulated.' : '', body: docBody }) };
+}
+const reportNote = finishing ? `<div style="font-size:13px;color:${C.muted};margin-top:16px">The full run report (what changed, the checks, every decision, time and cost${retroB?.details?.ts_asbuilt ? ', the as-built spec' : ''}${review?.report ? ', the review findings' : ''}) is attached.</div>` : '';
 const docsTable = dataTable(['Kind', 'File', 'Size'], run.documents.map((d) => [esc(d.kind), esc(d.name), `${Math.max(1, Math.round(d.bytes / 1024))} KB`]));
 let n;
 if (notice === 'started') {
@@ -1193,90 +1355,70 @@ if (notice === 'started') {
   n = { to: ends, kicker: 'Run done', title: 'The run is complete', intro: 'Every gate is passed. Summary below.',
     body: callout(esc(j.reason || 'Done.'), C.ok, C.ok_soft) + factsTable([
       ['Pull request', pr ? link(pr) : 'none'],
+      ['Files changed', files.length ? `${files.length}: ${files.slice(0, 6).map((f) => `<code>${esc(f)}</code>`).join(', ')}${files.length > 6 ? ' …' : ''}` : 'none'],
       ['Lessons kept', esc(kept.map((l) => `${l.id} (${l.level}${l.edited ? ', edited' : ''})`).join(', ') || 'none')],
       ['Memory commit', esc(remembered?.commit ?? 'none')],
       ['Rounds', `analyse ${$('Next step').last().json.row.rounds_analyse}, build ${$('Next step').last().json.row.rounds_build}`],
-      ['Agent cost', `USD ${cost.toFixed(2)}`]]) + decisionsHtml };
+      ['Lead time', esc(lead)],
+      ['Agent cost', esc(usdText(cost, run.mode))]])
+      + (retroB?.details?.release_notes ? `<div style="font-weight:600;margin:20px 0 8px">Release notes</div>` + md(retroB.details.release_notes) : '')
+      + costHtml + decisionsHtml };
 } else if (notice === 'gate1_rejected') {
   n = { to: ends, kicker: 'Run rejected', title: 'The specification was rejected at Gate 1',
     intro: 'The approver rejected the request, so nothing was built. The reason is below. Start a new run if the change is still needed in another form.',
-    body: callout(esc(j.reason), C.bad, C.bad_soft) + decisionsHtml };
+    body: callout(esc(j.reason), C.bad, C.bad_soft) + costHtml + decisionsHtml };
 } else if (notice === 'closed') {
   n = { to: ends, kicker: 'Run closed', title: 'The run was closed at Gate 3',
     intro: 'The pull request was closed without merging, so the run ends here.',
-    body: callout(esc(j.reason), C.warn, C.warn_soft) + decisionsHtml };
+    body: callout(esc(j.reason), C.warn, C.warn_soft) + costHtml + decisionsHtml };
 } else if (notice === 'expired') {
   n = { to: ends, kicker: 'Run expired', title: `Nobody answered ${GATE_NAMES[j.gate] ?? 'the gate'} in time`,
     intro: 'The decision link expired, so the run was closed. Start a new run if the change is still needed.',
-    body: callout(esc(j.reason), C.warn, C.warn_soft) + decisionsHtml };
+    body: callout(esc(j.reason), C.warn, C.warn_soft) + costHtml + decisionsHtml };
 } else {
   const failing = j.failing ?? [];
   n = { to: ends, kicker: 'Run failed',
-    title: j.gate2_failed ? 'The change failed Gate 2 (automated checks)' : `The run stopped at the ${j.stage} stage`,
+    title: j.gate2_failed ? 'The change failed Gate 2 (automated checks)' : j.cost_limit ? 'The run stopped at its cost limit' : `The run stopped at the ${j.stage} stage`,
     intro: 'Read the reason below before starting the run again.',
     body: callout(esc(j.reason), C.bad, C.bad_soft)
-      + (failing.length ? `<div style="font-weight:600;margin:16px 0 8px">Gate 2: failing checks</div>` + dataTable(['Check', 'Details'], failing.map(([c, s]) => [esc(c.replace(/_/g, ' ')), esc(s)])) : '') + decisionsHtml };
+      + (failing.length ? `<div style="font-weight:600;margin:16px 0 8px">Gate 2: failing checks</div>` + dataTable(['Check', 'Details'], failing.map(([c, s]) => [esc(c.replace(/_/g, ' ')), esc(s)])) : '') + costHtml + decisionsHtml };
 }
-return [{ json: { notice, to: n.to.join(', '), subject: `[${run.run_id}] ${n.title} · ${run.project}`,
+return [{ json: { notice, to: n.to.join(', '), subject: `[${run.run_id}] ${n.title} · ${run.project}`, report,
   html: emailHtml({ preheader: n.title, kicker: n.kicker, title: n.title, intro: esc(n.intro),
     facts: runFacts({ ...run, category: $('Next step').isExecuted ? $('Next step').last().json.row.category : run.category }),
-    body: n.body, footer: runFooter(run, run.execution_url) }) } }];
+    body: n.body + (finishing ? '%%REPORT%%' + reportNote : ''), footer: runFooter(run, run.execution_url) }) } }];
 """
 
 
-DRIVE_DOC_JS = r"""
-// The technical spec draft as a document for Google Drive: an HTML page that Drive converts into a Google Doc
-// (real headings, lists and tables, so people can read, comment on and print it), sent as one multipart upload.
-const g = $('Compose the gate').last().json;
-const run = $('New run').first().json;
+DRIVE_MULTIPART_JS = r"""
+// The document for Google Drive as one multipart upload: its metadata (name, folder, app properties) and its HTML
+// page, which Drive converts into a Google Doc with real headings, lists and tables.
+const job = $('__JOB__').last().json;
 const j = $input.first().json;
 const run_folder = j.files ? j.files[0] : { id: j.id, name: j.name, webViewLink: j.webViewLink };
-const v = g.drive.version;
-const name = `TS draft v${v} · ${run.run_id} · ${run.project}`.slice(0, 250);
-// Markdown subset to semantic HTML (Google Docs turns h1-h4 into its own heading styles)
-function docMd(text) {
-  const inline = (s) => s.replace(/`([^`]+)`/g, '<code style="font-family:Consolas,monospace">$1</code>').replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>');
-  let out = '', list = null, para = [];
-  const endPara = () => { if (para.length) { out += `<p>${inline(para.join(' '))}</p>`; para = []; } };
-  const endList = () => { if (list) { out += `</${list}>`; list = null; } };
-  for (const raw of esc(text).split('\n')) {
-    const line = raw.trimEnd();
-    let m;
-    if (!line.trim()) { endPara(); endList(); continue; }
-    if ((m = line.match(/^(#{1,4})\s+(.*)$/))) { endPara(); endList(); const h = Math.min(4, m[1].length + 1); out += `<h${h}>${inline(m[2])}</h${h}>`; continue; }
-    if ((m = line.match(/^\s*(?:[-*]|\d+[.)])\s+(.*)$/))) {
-      endPara();
-      const kind = /^\s*\d/.test(line) ? 'ol' : 'ul';
-      if (list !== kind) { endList(); out += `<${kind}>`; list = kind; }
-      out += `<li>${inline(m[1])}</li>`;
-      continue;
-    }
-    endList();
-    para.push(line.trim());
-  }
-  endPara(); endList();
-  return out;
-}
-const row = (k, val) => `<tr><td style="padding:4px 12px 4px 0;color:#6b7280;width:160px">${esc(k)}</td><td style="padding:4px 0">${val}</td></tr>`;
-const html = `<!DOCTYPE html><html><head><meta charset="utf-8"><title>${esc(name)}</title></head>
-<body style="font-family:Arial,Helvetica,sans-serif;font-size:11pt;color:#111827">
-<p style="color:#1d4ed8;font-size:9pt;font-weight:bold">CODE AUTOMATION · TECHNICAL SPECIFICATION DRAFT</p>
-<h1>${esc(run.project)}</h1>
-<table style="border-collapse:collapse;font-size:10pt">
-${row('Run', esc(run.run_id))}${row('Client', esc(`${run.client_name} (${run.client})`))}${row('Category', esc(catLabel(g.drive.category ?? run.category)))}
-${row('Draft', `Version ${v}`)}${row('Status', 'Draft for Gate 1: not approved yet')}${row('Written', esc(when($now.toISO())))}${row('Requested by', esc(run.requested_by))}
-</table>
-<p style="color:#6b7280;font-size:9pt">Written by the code-automation agent from the specification documents. The approver decides on the Gate 1 decision page; that decision names this version. Comments in this document are not read by the agent: put what must change in the decision's comment.</p>
-<h2>Summary</h2><p>${esc(g.drive.summary)}</p>
-${docMd(g.drive.ts_draft)}
-</body></html>`;
-const boundary = `ca-${run.run_id}-${$now.toMillis()}`;
-const meta = { name, mimeType: 'application/vnd.google-apps.document', parents: [run_folder.id],
-  description: `Technical spec draft v${v} of run ${run.run_id} (${run.project}), written by the code-automation agent for Gate 1.`,
-  appProperties: { ca_run: run.run_id, ca_document: 'ts_draft', ca_version: String(v) } };
+const boundary = `ca-${job.run_id}-${$now.toMillis()}`;
+const meta = { name: job.doc.name.slice(0, 250), mimeType: 'application/vnd.google-apps.document', parents: [run_folder.id],
+  description: job.doc.description, appProperties: job.doc.app };
 const multipart = `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(meta)}\r\n`
-  + `--${boundary}\r\nContent-Type: text/html; charset=UTF-8\r\n\r\n${html}\r\n--${boundary}--\r\n`;
-return [{ json: { run_folder, client_folder: $('Client folder').last().json.client_folder, boundary, multipart } }];
+  + `--${boundary}\r\nContent-Type: text/html; charset=UTF-8\r\n\r\n${job.doc.html}\r\n--${boundary}--\r\n`;
+return [{ json: { run_folder, client_folder: $('__TAG__: client folder').last().json.client_folder, boundary, multipart } }];
+"""
+
+DRAFT_DOC_JS = r"""
+// Gate 1's technical spec draft as a Google Drive document job (see the Drive nodes after this one).
+const g = $('Compose the gate').last().json;
+const run = $('New run').first().json;
+const v = g.drive.version;
+const body = `<h2>Summary</h2><p>${esc(g.drive.summary)}</p>` + docMd(g.drive.ts_draft);
+const html = docHtml({ kicker: 'Technical specification draft', title: run.project, rows: [
+    ['Run', esc(run.run_id)], ['Client', esc(`${run.client_name} (${run.client})`)], ['Category', esc(catLabel(g.drive.category ?? run.category))],
+    ['Draft', `Version ${v}`], ['Status', 'Draft for Gate 1: not approved yet'], ['Written', esc(when($now.toISO()))], ['Requested by', esc(run.requested_by)]],
+  note: 'Written by the code-automation agent from the specification documents. The approver decides on the Gate 1 decision page; that decision names this version. Comments in this document are not read by the agent: put what must change in the decision\'s comment.',
+  body });
+return [{ json: { root: g.drive.root, run_id: run.run_id, project: run.project, client: run.client, client_name: run.client_name,
+  doc: { name: `TS draft v${v} · ${run.run_id} · ${run.project}`, html,
+    description: `Technical spec draft v${v} of run ${run.run_id} (${run.project}), written by the code-automation agent for Gate 1.`,
+    app: { ca_run: run.run_id, ca_document: 'ts_draft', ca_version: String(v) } } } }];
 """
 
 GATE_DOC_JS = r"""
@@ -1288,32 +1430,23 @@ const g = $('Compose the gate').last().json;
 const run = $('New run').first().json;
 const item = $input.first();
 const j = item.json ?? {};
-const errText = (e) => typeof e === 'string' ? e : (e?.message || e?.description || JSON.stringify(e ?? {}));
 const { ts_draft, summary, ...about } = g.drive ?? {};
 const drive = { ...about, status: 'off' };
 let binary;
 let pageBlock = '', mailBlock = '';
 if (g.drive?.problem || g.drive?.wanted) {
-  const docx = item.binary?.ts_docx;
+  const docx = item.binary?.docx;
   if (g.drive.problem || j.error || !docx) {
     drive.status = 'failed';
     drive.reason = String(g.drive.problem || (j.error ? errText(j.error) : 'Google Drive returned no Word file.')).slice(0, 500);
-    // People get the reason in plain words; the run log keeps Google's own message.
-    const r = drive.reason.toLowerCase();
-    const plain = g.drive.problem ? "Google Drive is switched on, but no Drive folder is set for the client folders."
-      : /access token|credential|unauthori[sz]ed|invalid_grant|401/.test(r) ? 'Google Drive is not connected to the automation yet, or its sign-in has expired.'
-      : /404|not found|file ?not ?found/.test(r) ? 'The Drive folder for the client folders was not found, or the automation has no access to it.'
-      : /403|permission|insufficient|forbidden/.test(r) ? 'The automation is not allowed to write to the Drive folder.'
-      : 'Google Drive did not answer as expected.';
-    const note = callout(`<strong>The Google Drive copy of this draft could not be saved.</strong> ${plain} The full draft is below, and the automation team can see the details in the run log.`, C.warn, C.warn_soft);
-    pageBlock = mailBlock = note;
+    pageBlock = mailBlock = callout(`<strong>The Google Drive copy of this draft could not be saved.</strong> ${drivePlain(drive.reason, !!g.drive.problem)} The full draft is below, and the automation team can see the details in the run log.`, C.warn, C.warn_soft);
   } else {
-    const doc = $('Drive: save the draft').last().json;
-    const folder = $('Run folder').last().json;
+    const doc = $('Drive: save the document').last().json;
+    const folder = $('Drive: run folder').last().json;
     Object.assign(drive, { status: 'saved', file_id: doc.id, url: doc.webViewLink, revision: String(doc.version ?? ''),
       folder_url: folder.run_folder.webViewLink, client_folder_url: folder.client_folder.webViewLink,
       file_name: `${run.run_id} TS draft v${g.drive.version}.docx` });
-    binary = { ts_docx: { ...docx, fileName: drive.file_name, fileExtension: 'docx', mimeType: '__DOCX__' } };
+    binary = { docx: { ...docx, fileName: drive.file_name, fileExtension: 'docx', mimeType: '__DOCX__' } };
     const links = `${link(drive.url, 'Open the document')} · ${link(drive.folder_url, 'Open the run folder')}`;
     mailBlock = callout(`<strong>Draft v${g.drive.version} is saved in the client's Google Drive folder.</strong> ${links}<br>A Word copy is attached to this email. Read and comment there if you like; record your decision on the decision page, which names this version.`, C.accent, C.accent_soft);
     pageBlock = callout(`<strong>Draft v${g.drive.version} is saved in the client's Google Drive folder.</strong> ${links}<br>A Word copy was attached to the email.`, C.accent, C.accent_soft);
@@ -1325,6 +1458,46 @@ if (page.document && drive.status === 'saved') Object.assign(page.document, { dr
 const out = { json: { ...g, drive, html: String(g.html).replace('%%DRIVE%%', mailBlock), gate_page: JSON.stringify(page) } };
 if (binary) out.binary = binary;
 return [out];
+""".replace("__DOCX__", DOCX)
+
+REPORT_DOC_JS = r"""
+// The run report as a Google Drive document job, saved in the run's folder next to its spec drafts.
+const n = $('Compose notice').last().json;
+const run = $('New run').first().json;
+return [{ json: { root: run.drive_root_folder_id, run_id: run.run_id, project: run.project, client: run.client, client_name: run.client_name,
+  doc: { name: `Run report · ${run.run_id} · ${run.project}`, html: n.report.html,
+    description: `Run report of ${run.run_id} (${run.project}): outcome, decisions, what changed, time and agent cost.`,
+    app: { ca_run: run.run_id, ca_document: 'run_report' } } } }];
+"""
+
+NOTICE_DOC_JS = r"""
+// The closing email with its run report: a Word copy and a link when the report is saved in Google Drive,
+// otherwise the report as a web page attachment. A Drive failure is said in plain words; the email still goes.
+const n = $('Compose notice').last().json;
+const run = $('New run').first().json;
+const item = $input.first();
+const j = item.json ?? {};
+if (!n.report) return [{ json: { ...n, drive: { status: 'off' } } }];
+const drive = { status: 'off' };
+let block = '', binary;
+if (run.drive_enabled) {
+  const problem = /^[A-Za-z0-9_-]{10,200}$/.test(run.drive_root_folder_id ?? '') ? ''
+    : "drive_root_folder_id in ca_settings is not set to a Google Drive folder ID (the last part of the folder's address in the browser).";
+  const docx = item.binary?.docx;
+  if (problem || j.error || !docx) {
+    drive.status = 'failed';
+    drive.reason = String(problem || (j.error ? errText(j.error) : 'Google Drive returned no Word file.')).slice(0, 500);
+    block = callout(`<strong>The run report could not be saved in Google Drive.</strong> ${drivePlain(drive.reason, !!problem)} It is attached to this email as a web page.`, C.warn, C.warn_soft);
+  } else {
+    const doc = $('Report to Drive: save the document').last().json;
+    const folder = $('Report to Drive: run folder').last().json;
+    Object.assign(drive, { status: 'saved', url: doc.webViewLink, revision: String(doc.version ?? ''), folder_url: folder.run_folder.webViewLink });
+    binary = { docx: { ...docx, fileName: `${run.run_id} run report.docx`, fileExtension: 'docx', mimeType: '__DOCX__' } };
+    block = callout(`<strong>The run report is saved in the client's Google Drive folder.</strong> ${link(drive.url, 'Open the report')} · ${link(drive.folder_url, 'Open the run folder')}<br>A Word copy is attached to this email.`, C.accent, C.accent_soft);
+  }
+}
+if (!binary) binary = { report: await this.helpers.prepareBinaryData(Buffer.from(n.report.html, 'utf8'), `${run.run_id} run report.html`, 'text/html') };
+return [{ json: { ...n, drive, html: String(n.html).replace('%%REPORT%%', block) }, binary }];
 """.replace("__DOCX__", DOCX)
 
 
@@ -1345,6 +1518,64 @@ def drive_call(wf, name, pos, method, url, query, body=None, raw=None, file_fiel
     return wf.add(name, "n8n-nodes-base.httpRequest", 4.2, params, pos, credentials=GOOGLE_DRIVE,
                   onError="continueErrorOutput", retryOnFail=True, maxTries=2, waitBetweenTries=3000,
                   **({"notes": notes} if notes else {}))
+
+
+def drive_chain(wf, tag, x, y, job, then):
+    """Saves the document a job node describes ({root, run_id, project, client, client_name, doc: {name, html,
+    description, app}}) in Google Drive as  <root> / <client name> (<client>) / <run id> · <project> / <doc name>,
+    then downloads it as Word (binary 'docx') and goes on to `then`. Folders are found by the app properties set on
+    them (ca_client, ca_run), so renaming one never makes a duplicate. Any failure also goes on to `then`, with the
+    error, so a Drive problem never stops the run."""
+    J = f"$('{job}').last().json"
+    folder_q = ("'{parent}' in parents and mimeType = 'application/vnd.google-apps.folder' and trashed = false "
+                "and appProperties has {{ key='{key}' and value='{value}' }}")
+    search = [("fields", "files(id,name,webViewLink)"), ("supportsAllDrives", "true"),
+              ("includeItemsFromAllDrives", "true"), ("pageSize", "10")]
+    created = [("fields", "id,name,webViewLink"), ("supportsAllDrives", "true")]
+    n = lambda s: f"{tag}: {s}"
+    drive_call(wf, n("find the client folder"), (x, y), "GET", f"{DRIVE_API}/drive/v3/files",
+               [("q", "={{ `" + folder_q.format(parent="${" + J + ".root}", key="ca_client", value="${" + J + ".client}") + "` }}")] + search)
+    if_true(wf, n("client folder there?"), (x + 240, y), "={{ ($json.files ?? []).length > 0 }}")
+    drive_call(wf, n("create the client folder"), (x + 480, y + 140), "POST", f"{DRIVE_API}/drive/v3/files", created,
+               body="={{ JSON.stringify({ name: `${" + J + ".client_name} (${" + J + ".client})`, "
+                    "mimeType: 'application/vnd.google-apps.folder', parents: [" + J + ".root], "
+                    "appProperties: { ca_client: " + J + ".client }, "
+                    "description: 'Code automation: the documents of this client\\\\'s runs, one folder per run.' }) }}")
+    code(wf, n("client folder"), (x + 720, y), """
+const j = $input.first().json;
+return [{ json: { client_folder: j.files ? j.files[0] : { id: j.id, name: j.name, webViewLink: j.webViewLink } } }];
+""")
+    drive_call(wf, n("find the run folder"), (x + 960, y), "GET", f"{DRIVE_API}/drive/v3/files",
+               [("q", "={{ `" + folder_q.format(parent="${$json.client_folder.id}", key="ca_run", value="${" + J + ".run_id}") + "` }}")] + search)
+    if_true(wf, n("run folder there?"), (x + 1200, y), "={{ ($json.files ?? []).length > 0 }}")
+    drive_call(wf, n("create the run folder"), (x + 1440, y + 140), "POST", f"{DRIVE_API}/drive/v3/files", created,
+               body="={{ JSON.stringify({ name: `${" + J + ".run_id} · ${" + J + ".project}`.slice(0, 250), "
+                    "mimeType: 'application/vnd.google-apps.folder', parents: [$('" + n("client folder") + "').last().json.client_folder.id], "
+                    "appProperties: { ca_run: " + J + ".run_id } }) }}")
+    code(wf, n("run folder"), (x + 1680, y), DRIVE_MULTIPART_JS.replace("__JOB__", job).replace("__TAG__", tag))
+    drive_call(wf, n("save the document"), (x + 1920, y), "POST", f"{DRIVE_API}/upload/drive/v3/files",
+               [("uploadType", "multipart"), ("supportsAllDrives", "true"), ("fields", "id,name,webViewLink,version")],
+               raw=("={{ 'multipart/related; boundary=' + $json.boundary }}", "={{ $json.multipart }}"),
+               notes="Uploads the document as HTML; Drive converts it into a Google Doc in the run folder.")
+    drive_call(wf, n("download as Word"), (x + 2160, y), "GET",
+               f"={DRIVE_API}/drive/v3/files/{{{{ $json.id }}}}/export", [("mimeType", DOCX)], file_field="docx",
+               notes="The same document as a Word file, attached to the email.")
+    wf.link(job, n("find the client folder"))
+    wf.link(n("find the client folder"), n("client folder there?"), 0)
+    wf.link(n("client folder there?"), n("client folder"), 0)
+    wf.link(n("client folder there?"), n("create the client folder"), 1)
+    wf.link(n("create the client folder"), n("client folder"), 0)
+    wf.link(n("client folder"), n("find the run folder"), 0)
+    wf.link(n("find the run folder"), n("run folder there?"), 0)
+    wf.link(n("run folder there?"), n("run folder"), 0)
+    wf.link(n("run folder there?"), n("create the run folder"), 1)
+    wf.link(n("create the run folder"), n("run folder"), 0)
+    wf.chain(n("run folder"), n("save the document"))
+    wf.link(n("save the document"), n("download as Word"), 0)
+    wf.link(n("download as Word"), then, 0)
+    for failing in ("find the client folder", "create the client folder", "find the run folder",
+                    "create the run folder", "save the document", "download as Word"):
+        wf.link(n(failing), then, 1)
 
 
 CATEGORY_AUTO_LABEL = "Not sure, let the AI suggest"   # category "auto": analyse suggests, Gate 1 confirms
@@ -1509,6 +1740,7 @@ return [{{ json: {{
   max_rounds: Number(s.max_rounds) || 3,
   expiry_hours: Number(s.gate_expiry_hours) || 336,
   gate4_enabled: s.gate4_enabled !== false,
+  max_run_cost_usd: Math.max(0, Number(s.max_run_cost_usd) || 0),
   drive_enabled: s.drive_enabled === true,
   drive_root_folder_id: String(s.drive_root_folder_id ?? '').trim(),
   client_name: c.client_name,
@@ -1542,14 +1774,37 @@ return [{{ json: {{
     # ---- notices (started, rejected, and the end of a run): one template
     YN = 1100
     code(wf, "Compose notice", (460, YN), NOTICE_JS, lib=True, history=True)
-    email(wf, "Email the notice", (700, YN), "={{ $json.to }}", "={{ $json.subject }}", "={{ $json.html }}",
-          f"={{{{ {RUN}.sender }}}}")
-    if_true(wf, "Run starting?", (940, YN), "={{ $('Compose notice').last().json.notice === 'started' }}")
-    code(wf, "Start", (1180, YN - 80), "return [{ json: { kind: 'start' } }];")
+    if_true(wf, "Report to Drive?", (700, YN),
+            "={{ !!$json.report && " + RUN + ".drive_enabled && /^[A-Za-z0-9_-]{10,200}$/.test(" + RUN + ".drive_root_folder_id ?? '') }}",
+            notes="A run that ends gets a run report. With Google Drive on, it is also saved in the run's Drive folder.")
+    code(wf, "Report document", (700, YN + 380), REPORT_DOC_JS)
+    drive_chain(wf, "Report to Drive", 940, YN + 380, "Report document", "Notice with document")
+    code(wf, "Notice with document", (940, YN), NOTICE_DOC_JS, lib=True)
+    email(wf, "Email the notice", (1180, YN), "={{ $json.to }}", "={{ $json.subject }}", "={{ $json.html }}",
+          f"={{{{ {RUN}.sender }}}}", attachments=ATTACH_ALL)
+    if_true(wf, "Run starting?", (1420, YN), "={{ $('Compose notice').last().json.notice === 'started' }}")
+    code(wf, "Start", (1660, YN - 80), "return [{ json: { kind: 'start' } }];")
+    nd = "$('Notice with document').last().json.drive"
+    if_true(wf, "Report in Drive?", (1660, YN + 100), f"={{{{ {nd}.status !== 'off' }}}}")
+    insert(wf, "Log the report", (1900, YN + 100), "ca_run_events", {
+        "run_id": f"={{{{ {RUN}.run_id }}}}", "at": "={{ $now.toISO() }}",
+        "kind": f"={{{{ {nd}.status === 'saved' ? 'document saved' : 'document not saved' }}}}",
+        "outcome": "Run report", "actor": "Google Drive",
+        "detail": f"={{{{ {nd}.status === 'saved' ? {nd}.url + ' (Drive revision ' + {nd}.revision + ')' : {nd}.reason }}}}",
+        "execution_id": f"={{{{ {RUN}.execution_id }}}}"})
+    if_true(wf, "Report saved?", (2140, YN + 100), f"={{{{ {nd}.status === 'saved' }}}}")
+    runs_update(wf, "Save the report folder", (2380, YN + 60), {"drive_folder": f"={{{{ {nd}.folder_url }}}}"})
     wf.link("Notice: started", "Compose notice")
     wf.link("Notice: rejected", "Compose notice")
-    wf.chain("Compose notice", "Email the notice", "Run starting?")
+    wf.chain("Compose notice", "Report to Drive?")
+    wf.link("Report to Drive?", "Report document", 0)
+    wf.link("Report to Drive?", "Notice with document", 1)
+    wf.chain("Notice with document", "Email the notice", "Run starting?")
     wf.link("Run starting?", "Start", 0)
+    wf.link("Run starting?", "Report in Drive?", 1)
+    wf.link("Report in Drive?", "Log the report", 0)
+    wf.chain("Log the report", "Report saved?")
+    wf.link("Report saved?", "Save the report folder", 0)
 
     # ---- the state machine
     Y = 500
@@ -1620,44 +1875,8 @@ return [{ json: out }];
     if_true(wf, "Draft to Drive?", (1900, YG), "={{ $json.drive.wanted === true }}",
             notes="Gate 1 with ca_settings.drive_enabled: the draft goes to the client's Google Drive folder first.")
 
-    # Google Drive: <root> / <client name (key)> / <run id · project> / TS draft v<n>. Folders are found by the
-    # app properties the framework sets on them (ca_client, ca_run), so renaming a folder never creates a duplicate.
-    YD = 1150
-    run = "$('New run').first().json"
-    folder_q = ("'{parent}' in parents and mimeType = 'application/vnd.google-apps.folder' and trashed = false "
-                "and appProperties has {{ key='{key}' and value='{value}' }}")
-    search = [("fields", "files(id,name,webViewLink)"), ("supportsAllDrives", "true"),
-              ("includeItemsFromAllDrives", "true"), ("pageSize", "10")]
-    created = [("fields", "id,name,webViewLink"), ("supportsAllDrives", "true")]
-    drive_call(wf, "Drive: find the client folder", (1900, YD), "GET", f"{DRIVE_API}/drive/v3/files",
-               [("q", "={{ `" + folder_q.format(parent="${$json.drive.root}", key="ca_client",
-                                                 value="${" + run + ".client}") + "` }}")] + search)
-    if_true(wf, "Client folder there?", (2140, YD), "={{ ($json.files ?? []).length > 0 }}")
-    drive_call(wf, "Drive: create the client folder", (2380, YD + 140), "POST", f"{DRIVE_API}/drive/v3/files", created,
-               body="={{ JSON.stringify({ name: `${" + run + ".client_name} (${" + run + ".client})`, "
-                    "mimeType: 'application/vnd.google-apps.folder', parents: [$('Compose the gate').last().json.drive.root], "
-                    "appProperties: { ca_client: " + run + ".client }, "
-                    "description: 'Code automation: the documents of this client\\'s runs, one folder per run.' }) }}")
-    code(wf, "Client folder", (2620, YD), """
-const j = $input.first().json;
-return [{ json: { client_folder: j.files ? j.files[0] : { id: j.id, name: j.name, webViewLink: j.webViewLink } } }];
-""")
-    drive_call(wf, "Drive: find the run folder", (2860, YD), "GET", f"{DRIVE_API}/drive/v3/files",
-               [("q", "={{ `" + folder_q.format(parent="${$json.client_folder.id}", key="ca_run",
-                                                 value="${" + run + ".run_id}") + "` }}")] + search)
-    if_true(wf, "Run folder there?", (3100, YD), "={{ ($json.files ?? []).length > 0 }}")
-    drive_call(wf, "Drive: create the run folder", (3340, YD + 140), "POST", f"{DRIVE_API}/drive/v3/files", created,
-               body="={{ JSON.stringify({ name: `${" + run + ".run_id} · ${" + run + ".project}`.slice(0, 250), "
-                    "mimeType: 'application/vnd.google-apps.folder', parents: [$('Client folder').last().json.client_folder.id], "
-                    "appProperties: { ca_run: " + run + ".run_id } }) }}")
-    code(wf, "Run folder", (3580, YD), DRIVE_DOC_JS, lib=True)
-    drive_call(wf, "Drive: save the draft", (3820, YD), "POST", f"{DRIVE_API}/upload/drive/v3/files",
-               [("uploadType", "multipart"), ("supportsAllDrives", "true"), ("fields", "id,name,webViewLink,version")],
-               raw=("={{ 'multipart/related; boundary=' + $json.boundary }}", "={{ $json.multipart }}"),
-               notes="Uploads the draft as HTML; Drive converts it into a Google Doc in the run folder.")
-    drive_call(wf, "Drive: download as Word", (4060, YD), "GET",
-               f"={DRIVE_API}/drive/v3/files/{{{{ $json.id }}}}/export", [("mimeType", DOCX)], file_field="ts_docx",
-               notes="The same document as a Word file, attached to the Gate 1 email.")
+    code(wf, "Draft document", (1900, 1900), DRAFT_DOC_JS, lib=True)
+    drive_chain(wf, "Drive", 2140, 1900, "Draft document", "Gate with document")
     code(wf, "Gate with document", (2140, YG), GATE_DOC_JS, lib=True,
          notes="Every gate passes here. Gate 1 with Drive: the link and the Word file are added; when Drive failed, "
                "the gate still goes out and says why.")
@@ -1674,13 +1893,13 @@ return [{ json: { client_folder: j.files ? j.files[0] : { id: j.id, name: j.name
     code(wf, "Add the attachment", (2860, YG), """
 // The email node attaches files from its input item: the gate, with the Word copy of the draft when there is one.
 const doc = $('Gate with document').last();
-return [{ json: $('New one-time token').last().json, ...(doc.binary?.ts_docx ? { binary: { ts_docx: doc.binary.ts_docx } } : {}) }];
+return [{ json: $('New one-time token').last().json, ...(doc.binary?.docx ? { binary: { docx: doc.binary.docx } } : {}) }];
 """)
     link_expr = (f"{RUN}.n8n_url + '/webhook/{DECISION_PATH}?run=' + encodeURIComponent({RUN}.run_id) + '&gate=' + "
                  f"{g}.gate + '&token=' + {g}.token")
     email(wf, "Email the gate", (3100, YG), f"={{{{ {g}.to }}}}", f"={{{{ {g}.subject }}}}",
           f"={{{{ {g}.html.replace('%%DRIVE%%', '').replace('%%DECISION_LINK%%', {link_expr}) }}}}", f"={{{{ {RUN}.sender }}}}",
-          attachments="={{ $binary?.ts_docx ? 'ts_docx' : '' }}")
+          attachments=ATTACH_ALL)
     d = "$('Gate with document').last().json.drive"
     if_true(wf, "Drive used?", (3340, YG), f"={{{{ {d}.status !== 'off' }}}}")
     insert(wf, "Log the document", (3580, YG - 120), "ca_run_events", {
@@ -1722,23 +1941,8 @@ return d.answer.lessons.map((l) => ({ json: { run_id: run.run_id, client: run.cl
     code(wf, "Back to the run", (5500, YG - 100), "return [{ json: $('Decision received').last().json }];")
     wf.link("Route", "Compose the gate", 1)
     wf.chain("Compose the gate", "Draft to Drive?")
-    wf.link("Draft to Drive?", "Drive: find the client folder", 0)
+    wf.link("Draft to Drive?", "Draft document", 0)
     wf.link("Draft to Drive?", "Gate with document", 1)
-    wf.link("Drive: find the client folder", "Client folder there?", 0)
-    wf.link("Client folder there?", "Client folder", 0)
-    wf.link("Client folder there?", "Drive: create the client folder", 1)
-    wf.link("Drive: create the client folder", "Client folder", 0)
-    wf.link("Client folder", "Drive: find the run folder", 0)
-    wf.link("Drive: find the run folder", "Run folder there?", 0)
-    wf.link("Run folder there?", "Run folder", 0)
-    wf.link("Run folder there?", "Drive: create the run folder", 1)
-    wf.link("Drive: create the run folder", "Run folder", 0)
-    wf.chain("Run folder", "Drive: save the draft")
-    wf.link("Drive: save the draft", "Drive: download as Word", 0)
-    wf.link("Drive: download as Word", "Gate with document", 0)
-    for failing in ("Drive: find the client folder", "Drive: create the client folder", "Drive: find the run folder",
-                    "Drive: create the run folder", "Drive: save the draft", "Drive: download as Word"):
-        wf.link(failing, "Gate with document", 1)
     wf.chain("Gate with document", "New one-time token", "Mark the run waiting", "Add the attachment", "Email the gate",
              "Drive used?")
     wf.link("Drive used?", "Log the document", 0)
@@ -1914,6 +2118,124 @@ return [{ json: { result: 'ignored', run_id: e.run_id, reason: c?.reason || e.re
     wf.link("Log the ignored event", "Reply")
     for end in ("Resumed", "Not resumed", "Reply"):
         wf.link(end, "Answer GitHub")
+
+    # ---- the safety net: a delivery GitHub sent while n8n (or the tunnel) was down never arrives, and GitHub does
+    # not resend it on its own. Every 10 minutes the runs waiting at Gate 3 are compared with GitHub itself.
+    YC = 700
+    wf.note("Note: missed events", (0, YC - 330), (
+        "## Missed GitHub events\n"
+        "Every 10 minutes: each live run waiting at Gate 3 for more than 10 minutes is checked against GitHub "
+        "(through the runner). A pull request that was merged or closed, or a review that requested changes after "
+        "the gate opened, decides Gate 3 as the webhook would have, and the run log says the event was caught up.\n\n"
+        "A check GitHub cannot answer is logged at most once every 6 hours per run; the run keeps waiting, and the "
+        "Gate 3 reminders still go out."), width=640, height=260)
+    wf.add("Every 10 minutes", "n8n-nodes-base.scheduleTrigger", 1.2, {
+        "rule": {"interval": [{"field": "minutes", "minutesInterval": 10}]}}, (0, YC))
+    webhook(wf, "Check now", (0, YC + 220), GITHUB_CHECK_PATH, "POST", "onReceived", auth=CA_API,
+            notes="The same check at once. Body (tests): {\"grace_minutes\": 0, \"simulate\": {\"<run id>\": "
+                  "\"merged\"|\"closed\"|\"changes_requested\"|\"open\"}}; simulate applies to test runs only.")
+    wf.add("Runs at Gate 3", "n8n-nodes-base.dataTable", 1.1, {
+        "resource": "row", "operation": "get", "dataTableId": table("ca_runs"), "matchType": "allConditions",
+        "filters": {"conditions": [{"keyName": "pending_gate", "condition": "eq", "keyValue": "gate3"},
+                                   {"keyName": "finished_at", "condition": "isEmpty"}]}, "returnAll": True},
+        (240, YC + 100), alwaysOutputData=True)
+    code(wf, "Pull requests to check", (480, YC + 100), rf"""
+// Runs whose Gate 3 GitHub decides (live runs, and the GitHub test mode) and that have waited long enough for the
+// webhook to have arrived. Test runs are checked only when the check names their simulated answer.
+const body = $('Check now').isExecuted ? ($('Check now').first().json.body ?? {{}}) : {{}};
+const grace = body.grace_minutes != null ? Number(body.grace_minutes) : 10;
+const sim = body.simulate ?? {{}};
+const out = [];
+for (const item of $input.all()) {{
+  const r = item.json;
+  if (!r?.run_id || r.pending_gate !== 'gate3' || !r.resume_url || r.finished_at) continue;
+  if (!String(r.n8n_execution ?? '').includes('/workflow/{CODE_RUN_ID}/')) continue;   // runs of this layout only
+  if (r.mode !== 'live' && r.mode !== 'sim-github') continue;
+  if (r.mode !== 'live' && !sim[r.run_id]) continue;
+  const since = DateTime.fromISO(String(r.pending_since));
+  if (!since.isValid || $now.diff(since, 'minutes').minutes < grace) continue;
+  const repo = String(r.code_repo ?? '').replace(/^https:\/\/github\.com\//, '').replace(/\.git$/, '');
+  const number = Number(String(r.pr_url ?? '').match(/\/pull\/(\d+)/)?.[1]) || (r.mode === 'live' ? 0 : 1);
+  if (!repo || !number) continue;
+  out.push({{ json: {{ run_id: r.run_id, client: r.client, mode: r.mode, pr_url: r.pr_url,
+    resume: String(r.resume_url).replace(/^https?:\/\/[^/]+/, 'http://127.0.0.1:5678'),
+    ask: {{ repo, pull_number: number, branch: `run/${{r.run_id}}`, since: since.toUTC().toISO(),
+      ...(r.mode === 'live' ? {{}} : {{ simulate: sim[r.run_id] }}) }} }} }});
+}}
+return out;
+""")
+    wf.add("Ask GitHub", "n8n-nodes-base.httpRequest", 4.2, {
+        "method": "POST", "url": f"{RUNNER}/github/pr-status", "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth", "sendBody": True, "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.ask) }}", "options": {"timeout": 30000}}, (720, YC + 100),
+        credentials=CODE_RUNNER, onError="continueRegularOutput",
+        notes="The runner reads the pull request and its reviews with the GitHub App (pull_requests: read).")
+    code(wf, "Decided on GitHub?", (960, YC + 100), r"""
+// GitHub's answer for each run, as the Gate 3 decision the webhook would have brought, or a failure to log.
+const asked = $('Pull requests to check').all().map((i) => i.json);
+const memo = $getWorkflowStaticData('global');
+memo.failed_at = memo.failed_at ?? {};
+const PAST = { Merged: 'merged', 'Changes requested': 'changes requested', 'Closed without merging': 'closed without merging' };
+const out = [];
+$input.all().forEach((item, i) => {
+  const a = asked[i], g = item.json ?? {};
+  if (!a) return;
+  if (g.error || !g.state) {
+    const last = memo.failed_at[a.run_id];
+    if (last && $now.diff(DateTime.fromISO(last), 'hours').hours < 6) return;
+    memo.failed_at[a.run_id] = $now.toISO();
+    const why = typeof g.error === 'string' ? g.error : (g.error?.message ?? g.message ?? 'no answer');
+    out.push({ json: { kind: 'log', run_id: a.run_id, event: { kind: 'github check failed', outcome: '', actor: 'n8n',
+      detail: `GitHub could not be asked about the pull request: ${String(why).slice(0, 500)}. The run keeps waiting at Gate 3.` } } });
+    return;
+  }
+  delete memo.failed_at[a.run_id];
+  let outcome = '', actor = g.by || '', comment = '', lines = 0;
+  if (g.state === 'merged') outcome = 'Merged';
+  else if (g.state === 'closed') outcome = 'Closed without merging';
+  else if (g.review) {
+    outcome = 'Changes requested';
+    actor = g.review.user || '';
+    const list = g.review.comments ?? [];
+    lines = list.length;
+    comment = (String(g.review.body ?? '').trim() || 'Changes requested in GitHub (no comment).')
+      + (list.length ? '\n\nLine comments:\n' + list.map((x) => `- ${x.path}${x.line ? ':' + x.line : ''} (${x.user}): ${x.body}`).join('\n') : '');
+  }
+  if (!outcome) return;
+  const label = PAST[outcome];
+  out.push({ json: { kind: 'resume', run_id: a.run_id, resume: a.resume, outcome,
+    answer: { gate: 'gate3', outcome, comment: comment.slice(0, 12000), actor: actor ? `${actor} (GitHub)` : 'GitHub',
+      source: 'github (caught up)', decided_at: $now.toISO(), label, line_comments: g.review ? lines : null,
+      record: `${label} ${$now.toFormat('yyyy-MM-dd HH:mm')} by ${actor || 'unknown'} on GitHub, found by the 10-minute check (the webhook delivery did not arrive)`
+        + (lines ? ` (+${lines} line comment${lines === 1 ? '' : 's'})` : '') + (comment ? ': ' + comment.split('\n')[0].slice(0, 300) : '') } } });
+});
+return out;
+""")
+    if_true(wf, "Resume?", (1200, YC + 100), "={{ $json.kind === 'resume' }}")
+    wf.add("Resume the waiting run", "n8n-nodes-base.httpRequest", 4.2, {
+        "method": "POST", "url": "={{ $json.resume }}", "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth", "sendBody": True, "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.answer) }}", "options": {"timeout": 20000}}, (1440, YC),
+        credentials=GATE_DECISION, onError="continueRegularOutput")
+    code(wf, "Caught up", (1680, YC), """
+// One run log entry per run: caught up, or already decided meanwhile (the webhook arrived after all).
+const sent = $('Resume?').all().map((i) => i.json).filter((x) => x.kind === 'resume');
+return $input.all().map((item, i) => {
+  const d = sent[i], ok = !item.json?.error;
+  return { json: { run_id: d.run_id, event: { kind: ok ? 'github event caught up' : 'github event not applied', outcome: d.outcome,
+    actor: d.answer.actor, detail: ok ? 'The webhook delivery did not arrive; the 10-minute check found it on GitHub and decided Gate 3.'
+      : 'Found on GitHub, but the run no longer waited at Gate 3 (already decided).' } } };
+});
+""")
+    insert(wf, "Log the check", (1920, YC + 100), "ca_run_events", {
+        "run_id": "={{ $json.run_id }}", "at": "={{ $now.toISO() }}", "kind": "={{ $json.event.kind }}", "gate": "gate3",
+        "outcome": "={{ $json.event.outcome }}", "actor": "={{ $json.event.actor }}", "detail": "={{ $json.event.detail }}"})
+    wf.link("Every 10 minutes", "Runs at Gate 3")
+    wf.link("Check now", "Runs at Gate 3")
+    wf.chain("Runs at Gate 3", "Pull requests to check", "Ask GitHub", "Decided on GitHub?", "Resume?")
+    wf.link("Resume?", "Resume the waiting run", 0)
+    wf.link("Resume?", "Log the check", 1)
+    wf.chain("Resume the waiting run", "Caught up", "Log the check")
     return wf.done({"errorWorkflow": WF_ERROR})
 
 

@@ -1,0 +1,21 @@
+# Stage: build
+
+Build the module described in report/ts_approved.md (the technical spec approved at Gate 1) in repo/, on the run
+branch that is already checked out. Work tests first:
+
+1. Write the tests for every acceptance criterion in <module>/tests/ (test_ac1_..., with the AC ID in the test
+   name or docstring), and import them in tests/__init__.py.
+2. Write the module: __manifest__.py (version starting with the Odoo series from CLAUDE.md, a licence, the
+   dependencies, every data file listed), models, views, security (ir.model.access.csv for every new model).
+3. Run the Gate 2 checks (command in CLAUDE.md) and fix what fails. Use the quick form (--skip-install) while
+   you write, and the full form to finish. Stop after five full runs that still fail.
+
+Change files inside the module folder only. Do not commit: the runner commits and pushes your work, and runs the
+checks once more for Gate 2.
+
+Return status "done" when the full checks pass, "failed" when they still fail after your attempts (say what fails
+and why), or "needs_input" when the spec cannot be built as written (questions). In report, list what you built
+and any decision you had to take that the spec did not settle.
+
+When a change request is given below (from code review or UAT), change the existing module on the branch to
+meet it; keep everything else as it is.

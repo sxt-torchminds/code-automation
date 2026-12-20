@@ -1,0 +1,17 @@
+# Built-in stage prompts
+
+The runner's default instructions for each stage. They are used only where the playbook has no file of its own:
+for a run of category `<category>`, the runner reads `playbooks/<category>/system.md` and
+`playbooks/<category>/stages/<stage>.md` first, and falls back to the file of the same name here.
+
+| File | Used for |
+|---|---|
+| `system.md` | Rules added to the agent's system prompt in every stage |
+| `analyse.md` | Read the spec documents and the client's memory; ask questions or write the technical spec draft |
+| `build.md` | Tests first, then the module, until the Gate 2 checks pass |
+| `review.md` | A second agent reviews the change against the spec and fixes what it finds |
+| `retro.md` | As-built spec, release notes and lessons for the client's memory |
+
+The runner adds the run's facts (`CLAUDE.md` in the run's workspace), the answers, the feedback of change requests
+and the notes people wrote at the gates. The `remember` stage needs no agent: the runner writes the lessons kept at
+Gate 5 to the memory repository itself.

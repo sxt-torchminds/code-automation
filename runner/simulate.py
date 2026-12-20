@@ -184,19 +184,27 @@ def remember(request, outcome):
             "details": {"simulated": True, "entries": len(entries)}}
 
 
+# What a stage of this size typically costs with Claude, so tests can show the run report and reach the cost limit.
+# Nothing is charged: n8n labels these as sample figures on test runs.
+SAMPLE_COST_USD = {"analyse": 0.84, "build": 2.37, "review": 0.61, "retro": 0.33, "remember": 0.08}
+
+
 def run(request, code_repo):
     """Sample result for a stage. Raises KeyError for a stage that has no simulation."""
     stage, outcome = request["stage"], request["simulate"]
     if outcome == "slow":
         outcome = "done"
     if stage == "analyse":
-        return analyse(request, outcome)
-    if stage == "build":
-        return build(request, outcome)
-    if stage == "review":
-        return review(request, outcome, code_repo)
-    if stage == "retro":
-        return retro(request, outcome)
-    if stage == "remember":
-        return remember(request, outcome)
-    raise KeyError(stage)
+        result = analyse(request, outcome)
+    elif stage == "build":
+        result = build(request, outcome)
+    elif stage == "review":
+        result = review(request, outcome, code_repo)
+    elif stage == "retro":
+        result = retro(request, outcome)
+    elif stage == "remember":
+        result = remember(request, outcome)
+    else:
+        raise KeyError(stage)
+    result.setdefault("cost_usd", SAMPLE_COST_USD[stage])
+    return result

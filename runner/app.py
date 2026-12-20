@@ -2,8 +2,9 @@
 runner: the service that runs Claude Code for the code-automation framework.
 
 Health check, self-test, and stage jobs with call-back to n8n. The 'ping' stage is a connection test
-that does not call Claude. analyse, build, review, retro and remember exist only as simulations
-(request field "simulate", see simulate.py) until their playbooks are built.
+that does not call Claude. analyse, build, review, retro and remember run for real (stages.py: Claude Code on the
+client's repository, Gate 2 checks, pull request, memory repo); a request with "simulate" gets a sample result
+instead (simulate.py: no Claude, no repository, no cost).
 Spec documents arrive base64-encoded in analyse requests; they are saved to /work/<run_id>/spec/ and
 the job file keeps only their metadata.
 
@@ -13,6 +14,7 @@ the job file keeps only their metadata.
   GET  /jobs/<id>       state and result of one job (for troubleshooting)
   POST /clients/check   can the GitHub App reach a new client's code and memory repos? (CA – clients)
   POST /github/verify   is a GitHub webhook delivery signed with the app's webhook secret? (CA – GitHub events)
+  POST /github/review-comments, /github/pr-status   read a pull request's review comments / state (CA – GitHub events)
   Every path but /health needs the header  X-Runner-Token: <secrets/runner_token>
 
 How a stage job runs:
@@ -37,6 +39,7 @@ Secrets are files. They are never taken from a request or from the container env
 written to a log:
   /run/secrets/claude_credential   an Anthropic API key (sk-ant-api...) or a Claude subscription token (sk-ant-oat...)
   /run/secrets/runner_token        shared with the n8n credential "Code runner"
+  /run/secrets/odoo_test_db_password   the Gate 2 test database (odoo-test-db)
   /run/github-app/                 the GitHub App (written by scripts/github_app_setup.py):
       app.json          app id, slug and owner (not secret)
       private-key.pem   signs the app's short-lived JSON Web Tokens
@@ -53,6 +56,7 @@ import hmac
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -65,6 +69,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import simulate
+import stages
 
 SECRETS_DIR = os.environ.get("SECRETS_DIR", "/run/secrets")
 CONTRACT_DIR = os.environ.get("CONTRACT_DIR", "/runner/contract")
@@ -79,7 +84,8 @@ MAX_PARALLEL_JOBS = int(os.environ.get("MAX_PARALLEL_JOBS", "1"))
 MAX_QUEUED_JOBS = int(os.environ.get("MAX_QUEUED_JOBS", "20"))
 PRIORITY_AGING_MINUTES = int(os.environ.get("PRIORITY_AGING_MINUTES", "60"))
 PRIORITY_RANK = {"high": 0, "normal": 1, "low": 2}
-JOB_RETENTION_DAYS = int(os.environ.get("JOB_RETENTION_DAYS", "30"))
+JOB_RETENTION_DAYS = int(os.environ.get("JOB_RETENTION_DAYS", "30"))   # job files and run workspaces
+RUN_FOLDER = re.compile(r"^R-\d{8}-\d{1,6}$")
 
 CONTRACT_VERSION = "1"
 MAX_BODY_BYTES = 40_000_000                    # spec documents travel base64-encoded in analyse requests
@@ -433,19 +439,99 @@ def review_comments(body):
         if installation is None:
             return 422, {"error": f"The GitHub App is not installed on {repo}."}
         token = installation_token(installation, [repo.split("/")[1]], {"pull_requests": "read"})
-        status, data = github("GET", f"/repos/{repo}/pulls/{number}/reviews/{review}/comments?per_page=100", auth=token)
+        comments = read_review_comments(repo, number, review, token)
     except GitHubNotSetUp as e:
         return 503, {"error": str(e)}
     except GitHubError as e:
         return 502, {"error": str(e)}
-    if status != 200 or not isinstance(data, list):
-        return 502, {"error": f"GitHub answered HTTP {status} for the review comments: "
-                              f"{(data.get('message', '') if isinstance(data, dict) else '')[:200]}"}
-    comments = [{"path": str(c.get("path") or ""), "line": c.get("line") or c.get("original_line"),
-                 "user": str((c.get("user") or {}).get("login") or ""), "body": str(c.get("body") or "")[:2000]}
-                for c in data[:MAX_REVIEW_COMMENTS]]
     log("review_comments_read", repo=repo, pull_number=number, review_id=review, comments=len(comments))
     return 200, {"simulated": False, "comments": comments}
+
+
+def read_review_comments(repo, number, review, token):
+    status, data = github("GET", f"/repos/{repo}/pulls/{number}/reviews/{review}/comments?per_page=100", auth=token)
+    if status != 200 or not isinstance(data, list):
+        raise GitHubError(f"GitHub answered HTTP {status} for the review comments: "
+                          f"{(data.get('message', '') if isinstance(data, dict) else '')[:200]}")
+    return [{"path": str(c.get("path") or ""), "line": c.get("line") or c.get("original_line"),
+             "user": str((c.get("user") or {}).get("login") or ""), "body": str(c.get("body") or "")[:2000]}
+            for c in data[:MAX_REVIEW_COMMENTS]]
+
+
+PR_STATES = ("open", "merged", "closed", "changes_requested")
+
+
+def pr_status(body):
+    """POST /github/pr-status: where a run's pull request stands on GitHub now. CA – GitHub events asks this for
+    every run waiting at Gate 3, so a webhook delivery that never arrived (n8n or the tunnel down, a GitHub outage)
+    does not leave the run waiting until its gate expires. 'since' is when the gate opened: only a review submitted
+    after it counts. The pull request must be on the run's branch. 'simulate' (tests) names the answer."""
+    repo, number, branch, since = body.get("repo"), body.get("pull_number"), body.get("branch"), body.get("since")
+    errors = []
+    if not (isinstance(repo, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}", repo)):
+        errors.append("$.repo: must be owner/repository")
+    if not (isinstance(number, int) and not isinstance(number, bool) and number > 0):
+        errors.append("$.pull_number: must be a positive whole number")
+    if not (isinstance(branch, str) and re.fullmatch(r"run/R-[0-9]{8}-[0-9]+", branch)):
+        errors.append("$.branch: must be a run branch (run/R-...)")
+    try:
+        since_at = datetime.fromisoformat(str(since).replace("Z", "+00:00"))
+        if since_at.tzinfo is None:
+            raise ValueError
+    except ValueError:
+        errors.append("$.since: must be an ISO 8601 time with a time zone")
+    simulate = body.get("simulate")
+    if simulate not in (None, False) and simulate not in PR_STATES:
+        errors.append(f"$.simulate: must be one of {', '.join(PR_STATES)}")
+    if errors:
+        return 400, {"error": "request breaks the contract", "details": errors}
+    if simulate:
+        answer = {"simulated": True, "state": "merged" if simulate == "merged" else "closed" if simulate == "closed" else "open",
+                  "by": "dev-c" if simulate in ("merged", "closed", "changes_requested") else "", "review": None}
+        if simulate == "changes_requested":
+            answer["review"] = {"id": 9002, "user": "dev-c", "submitted_at": now_iso(),
+                                "body": "Please handle a customer without a credit limit (simulated, found by the check).",
+                                "comments": [{"path": "x_module/models/sale_order.py", "line": 18, "user": "dev-c",
+                                              "body": "A missing limit means no limit, not zero (simulated)."}]}
+        return 200, answer
+    try:
+        installation = installation_for(repo)
+        if installation is None:
+            return 422, {"error": f"The GitHub App is not installed on {repo}."}
+        token = installation_token(installation, [repo.split("/")[1]], {"pull_requests": "read"})
+        status, pr = github("GET", f"/repos/{repo}/pulls/{number}", auth=token)
+        if status != 200 or not isinstance(pr, dict):
+            return 502, {"error": f"GitHub answered HTTP {status} for pull request {number}"}
+        if (pr.get("head") or {}).get("ref") != branch:
+            return 409, {"error": f"Pull request {number} is on branch {(pr.get('head') or {}).get('ref')}, not {branch}."}
+        answer = {"simulated": False, "state": "open", "by": "", "review": None}
+        if pr.get("merged"):
+            answer.update(state="merged", by=str((pr.get("merged_by") or {}).get("login") or ""), at=pr.get("merged_at"))
+        elif pr.get("state") == "closed":
+            answer.update(state="closed", at=pr.get("closed_at"))
+        else:
+            status, reviews = github("GET", f"/repos/{repo}/pulls/{number}/reviews?per_page=100", auth=token)
+            if status != 200 or not isinstance(reviews, list):
+                return 502, {"error": f"GitHub answered HTTP {status} for the reviews of pull request {number}"}
+            def submitted(r):
+                try:
+                    return datetime.fromisoformat(str(r.get("submitted_at")).replace("Z", "+00:00"))
+                except ValueError:
+                    return None
+            later = [r for r in reviews if submitted(r) and submitted(r) > since_at
+                     and str(r.get("state")).upper() in ("CHANGES_REQUESTED", "APPROVED")]
+            last = max(later, key=submitted) if later else None
+            if last and str(last.get("state")).upper() == "CHANGES_REQUESTED":
+                answer["review"] = {"id": last.get("id"), "user": str((last.get("user") or {}).get("login") or ""),
+                                    "submitted_at": last.get("submitted_at"), "body": str(last.get("body") or "")[:4000],
+                                    "comments": read_review_comments(repo, number, last.get("id"), token)}
+    except GitHubNotSetUp as e:
+        return 503, {"error": str(e)}
+    except GitHubError as e:
+        return 502, {"error": str(e)}
+    log("pr_status_read", repo=repo, pull_number=number, state=answer["state"],
+        changes_requested=bool(answer["review"]))
+    return 200, answer
 
 
 # ---------------------------------------------------------------- self-test
@@ -485,6 +571,42 @@ def check_github():
         return {"ok": False, "error": str(e)}
 
 
+def db_password():
+    try:
+        return read_secret("odoo_test_db_password")
+    except OSError:
+        return ""
+
+
+def check_database():
+    """The Gate 2 test database answers (every build is installed into a fresh database there)."""
+    try:
+        import psycopg2
+        conn = psycopg2.connect(dbname="postgres", host=os.environ.get("ODOO_TEST_DB_HOST", "odoo-test-db"),
+                                user=os.environ.get("ODOO_TEST_DB_USER", "odoo"), password=db_password() or None,
+                                connect_timeout=10)
+        with conn.cursor() as cur:
+            cur.execute("SHOW server_version")
+            version = cur.fetchone()[0]
+        conn.close()
+        return {"ok": True, "server": f"PostgreSQL {version}"}
+    except Exception as e:
+        return {"ok": False, "error": f"the Gate 2 test database cannot be reached: {str(e).strip()[:200]}"}
+
+
+def check_sandbox():
+    """The Gate 2 sandbox (odoo-check) answers: builds are installed and tested there, never in the runner."""
+    url = os.environ.get("ODOO_CHECK_URL")
+    if not url:
+        return {"ok": False, "error": "ODOO_CHECK_URL is not set: Gate 2 would run agent-written code in the runner"}
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(url.rstrip("/") + "/health", timeout=10) as resp:
+            return {"ok": json.loads(resp.read()).get("ok") is True, "url": url}
+    except Exception as e:
+        return {"ok": False, "error": f"the Gate 2 sandbox ({url}) cannot be reached: {str(e)[:200]}"}
+
+
 def check_egress():
     """A site that is not on the allowlist must be refused (HTTP 403) by the egress proxy."""
     try:
@@ -497,7 +619,8 @@ def check_egress():
 
 
 def selftest():
-    checks = {"claude": check_claude(), "github": check_github(), "egress": check_egress()}
+    checks = {"claude": check_claude(), "github": check_github(), "egress": check_egress(), "test_db": check_database(),
+              "gate2_sandbox": check_sandbox()}
     result = {"ok": all(c["ok"] for c in checks.values()), "version": VERSION, **checks}
     log("selftest", ok=result["ok"], **{name: c["ok"] for name, c in checks.items()})
     return result
@@ -663,9 +786,10 @@ def store_documents(request):
     return []
 
 
-# stage -> (input check, run). Stages not listed are part of the contract but not built yet;
-# with "simulate" in the request they are answered by run_simulated.
+# stage -> (input check, run): ping here, the real stages from stages.py (filled in at the end of this file, once
+# every helper they use is defined). A request with "simulate" for one of SIMULATED_STAGES gets run_simulated.
 STAGES = {"ping": (ping_input_errors, run_ping)}
+SIMULATED_STAGES = ("analyse", "build", "review", "retro", "remember")
 
 
 # ---------------------------------------------------------------- job life cycle
@@ -712,7 +836,7 @@ def finish(job, fields):
 def run_job(job):
     request = job["request"]
     set_state(job, "running", started_at=now_iso())
-    simulated = bool(request.get("simulate")) and request["stage"] not in STAGES
+    simulated = bool(request.get("simulate")) and request["stage"] in SIMULATED_STAGES
     log("job_started", request_id=request["request_id"], run_id=request["run_id"], stage=request["stage"],
         client=request["client"], timeout_minutes=stage_timeout_seconds(request) // 60, simulated=simulated)
     try:
@@ -801,10 +925,27 @@ def deliver(job, retry_delays=CALLBACK_RETRY_DELAYS, timeout=30):
     return False
 
 
+def prune_workspaces(cutoff):
+    """Deletes run workspaces (client code, memory, spec documents) untouched since the cutoff. Every stage
+    rewrites the workspace's CLAUDE.md, so its age is the time since the run's last stage."""
+    if not os.path.isdir(WORK_DIR):
+        return
+    for name in os.listdir(WORK_DIR):
+        ws = os.path.join(WORK_DIR, name)
+        if not (RUN_FOLDER.match(name) and os.path.isdir(ws)):
+            continue
+        last = max(os.path.getmtime(p) for p in (ws, os.path.join(ws, "CLAUDE.md"), os.path.join(ws, "run.json"))
+                   if os.path.exists(p))
+        if datetime.fromtimestamp(last, timezone.utc) < cutoff:
+            shutil.rmtree(ws, ignore_errors=True)
+            log("workspace_deleted", run_id=name, days=JOB_RETENTION_DAYS)
+
+
 def recover():
     """At start-up, finish what the previous runner process left behind (restart, crash or power loss)."""
     os.makedirs(JOBS_DIR, exist_ok=True)
     cutoff = datetime.now(timezone.utc) - timedelta(days=JOB_RETENTION_DAYS)
+    prune_workspaces(cutoff)
     to_deliver, to_queue = [], []
     for name in sorted(os.listdir(JOBS_DIR)):
         path = os.path.join(JOBS_DIR, name)
@@ -916,7 +1057,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/stage":
             return self.post_stage()
         handlers = {"/clients/check": check_client, "/github/verify": verify_webhook,
-                    "/github/review-comments": review_comments}
+                    "/github/review-comments": review_comments,
+                    "/github/pr-status": pr_status}
         if path in handlers:
             body = self.read_json(MAX_WEBHOOK_BYTES)
             if body is None:
@@ -946,10 +1088,10 @@ class Handler(BaseHTTPRequestHandler):
         if errors:
             return self.reply(400, {"error": "request breaks the contract", "details": errors})
         stage = request["stage"]
-        if stage not in STAGES and not request.get("simulate"):
-            return self.reply(501, {"error": f"stage '{stage}' is not available in runner {VERSION} yet "
-                                             "(only as a simulation: add \"simulate\")"})
-        errors = STAGES[stage][0](request.get("input", {})) if stage in STAGES else []
+        simulated = bool(request.get("simulate")) and stage in SIMULATED_STAGES
+        if stage not in STAGES and not simulated:
+            return self.reply(501, {"error": f"stage '{stage}' is not available in runner {VERSION}"})
+        errors = [] if simulated else STAGES[stage][0](request.get("input", {}))
         if stage != "ping" and not request.get("client_profile"):
             errors.append("$.client_profile: required for every stage but ping (n8n sends it from ca_clients)")
         if callback_url(request["resume_url"]) is None:
@@ -1010,6 +1152,12 @@ def startup_check():
         sys.exit(1)
 
 
+STAGES.update(stages.make(type("RunnerHelpers", (), {k: staticmethod(v) if callable(v) and not isinstance(v, type) else v
+    for k, v in {"WORK_DIR": WORK_DIR, "GIT_CREDENTIAL_HELPER": GIT_CREDENTIAL_HELPER, "StageError": StageError,
+                 "GitHubError": GitHubError, "GitHubNotSetUp": GitHubNotSetUp, "log": log, "failure": failure,
+                 "github": github, "installation_for": installation_for, "installation_token": installation_token,
+                 "repo_name": repo_name, "run_process": run_process, "base_env": base_env, "claude_auth": claude_auth,
+                 "stage_timeout_seconds": stage_timeout_seconds, "db_password": db_password}.items()})))
 REQUEST_SCHEMA = load_schema("request.schema.json")
 RESULT_SCHEMA = load_schema("result.schema.json")
 

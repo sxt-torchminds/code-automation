@@ -38,21 +38,82 @@ services:
       http_proxy: http://egress:3128
       NO_PROXY: localhost,127.0.0.1,n8n,odoo-test-db
       no_proxy: localhost,127.0.0.1,n8n,odoo-test-db
-    secrets: [claude_credential, runner_token]
+      # Gate 2 runs in the sandbox (odoo-check): installing a build executes code the agent wrote
+      ODOO_CHECK_URL: http://odoo-check:8070
+      ODOO_TEST_DB_HOST: odoo-test-db
+      ODOO_TEST_DB_USER: odoo
+    secrets: [claude_credential, runner_token, odoo_test_db_password]
     volumes:
       - work_data:/work                        # jobs/ (job state, kept 30 days) + one workspace per run
       - claude_data:/home/runner/.claude       # Claude sessions, so --resume works between stages
       # The GitHub App (app.json, private-key.pem, webhook-secret), read-only. A folder rather than three
       # secrets, so the runner starts (simulations only) before the app is set up.
       - ./secrets/github-app:/run/github-app:ro
-    networks: [code-runner]                    # internal only: no direct internet
+    networks: [code-runner, runner-db]         # internal only: no direct internet
     depends_on:
       egress: { condition: service_started }
+      odoo-test-db: { condition: service_healthy }
+      odoo-check: { condition: service_healthy }
     security_opt: ["no-new-privileges:true"]
     cap_drop: [ALL]
     mem_limit: 6g
     cpus: 3
     pids_limit: 1024
+    logging: *logging
+
+  # The Gate 2 sandbox: installs each build and runs its tests (runner/check_server.py). Installing a module
+  # executes code the agent wrote, so this container gets nothing that code could misuse: no GitHub App key, no
+  # Claude credential, no runner token, no internet (runner-db is internal). Same image as the runner.
+  odoo-check:
+    image: code-automation/runner:${FRAMEWORK_VERSION}
+    restart: unless-stopped
+    command: ["python3", "/runner/check_server.py"]
+    environment:
+      TZ: ${GENERIC_TIMEZONE}
+      ODOO_TEST_DB_HOST: odoo-test-db
+      ODOO_TEST_DB_USER: odoo
+      MAX_PARALLEL_CHECKS: "2"
+    secrets: [odoo_test_db_password]
+    volumes:
+      - work_data:/work                        # the run workspaces (reads the code, writes the check logs)
+    networks: [runner-db]
+    depends_on:
+      odoo-test-db: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8070/health', timeout=5)"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    mem_limit: 3g
+    cpus: 2
+    pids_limit: 512
+    logging: *logging
+
+  # PostgreSQL for the Gate 2 checks: every build is installed and tested in its own database, dropped afterwards.
+  # Reached only by the runner and the sandbox (runner-db network); holds no client data beyond a test install.
+  odoo-test-db:
+    image: postgres:16-bookworm@sha256:13549a9e842d6c688c77087e518976f54fa998fb961eeb642e9f86ff0af27caa
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: odoo
+      POSTGRES_DB: postgres
+      POSTGRES_PASSWORD_FILE: /run/secrets/odoo_test_db_password
+    secrets: [odoo_test_db_password]
+    volumes:
+      - odoo_test_db:/var/lib/postgresql/data
+    networks: [runner-db]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U odoo -d postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]   # the image's entrypoint switches to the postgres user
+    shm_size: 256m
+    mem_limit: 1g
     logging: *logging
 
   # The runner's only way to the internet: allows the hosts in egress/allowlist.txt, refuses the rest.
@@ -69,13 +130,17 @@ services:
 secrets:
   claude_credential: { file: ./secrets/claude_credential }
   runner_token:      { file: ./secrets/runner_token }
+  odoo_test_db_password: { file: ./secrets/odoo_test_db_password }
 
 volumes:
   work_data:
   claude_data:
+  odoo_test_db:
 
 networks:
   code-runner:            # shared with n8n, created once per host (see top of file)
     external: true
     name: code-runner
   internet: {}            # only the egress proxy is on a network with internet access
+  runner-db:              # the runner and its test database only
+    internal: true

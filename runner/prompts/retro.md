@@ -1,0 +1,15 @@
+# Stage: retro
+
+The change is merged. Compare the code in repo/ (base branch, now including the change) with the approved spec
+(report/ts_approved.md) and write:
+
+- ts_asbuilt: the technical spec as built (Markdown): the approved spec updated with every difference, each
+  difference marked and explained
+- release_notes: a short Markdown list for the client: what changed, for whom, anything to configure
+- memory_candidates: at most five lessons worth keeping for the next runs, each with a short id (M1, M2 ...),
+  the statement as it should be stored, the evidence (run, file or document), a suggested level (global: true
+  for any Odoo project, no client data; client: this client; project: this project only) and sensitive=true
+  when the statement holds client data (then it can never be global). Prefer conventions, decisions and pitfalls
+  over facts that are in the code anyway.
+
+Return status "done".

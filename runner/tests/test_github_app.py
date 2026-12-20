@@ -41,6 +41,15 @@ class FakeGitHub:
                         22: {"contents": "write", "metadata": "read"}}
         self.branches = {"acme-co/acme-addons": {"main", "develop"}, "our-co/memory-acme": {"main"}}
         self.archived = set()
+        # pull requests: number -> (head branch, state, merged, merged_by); reviews of pull request 5
+        self.pulls = {5: ("run/R-20261220-7", "open", False, None), 6: ("run/R-20261220-8", "closed", True, "dev-d"),
+                      7: ("run/R-20261220-9", "closed", False, None), 8: ("feature/x", "open", False, None)}
+        self.reviews = [{"id": 70, "state": "CHANGES_REQUESTED", "submitted_at": "2026-12-01T09:00:00Z", "body": "old",
+                         "user": {"login": "dev-c"}},
+                        {"id": 77, "state": "CHANGES_REQUESTED", "submitted_at": "2026-12-20T10:00:00Z",
+                         "body": "Please fix the currency.", "user": {"login": "dev-c"}},
+                        {"id": 78, "state": "COMMENTED", "submitted_at": "2026-12-20T11:00:00Z", "body": "nit",
+                         "user": {"login": "dev-e"}}]
         self.tokens = {}                  # token -> (installation id, repo names)
         self.token_requests = []
         self.jwt_seen = []
@@ -92,6 +101,13 @@ class FakeGitHub:
                 return 200, {"full_name": repo, "private": True, "default_branch": "main", "archived": repo in self.archived}
             if parts[3] == "branches":
                 return (200, {"name": parts[4]}) if parts[4] in self.branches[repo] else (404, {"message": "Branch not found"})
+            if parts[3] == "pulls" and len(parts) == 5 and int(parts[4]) in self.pulls:
+                ref, state, merged, by = self.pulls[int(parts[4])]
+                return 200, {"number": int(parts[4]), "head": {"ref": ref}, "state": state, "merged": merged,
+                             "merged_by": {"login": by} if by else None, "merged_at": "2026-12-20T12:00:00Z" if merged else None,
+                             "closed_at": "2026-12-20T12:00:00Z" if state == "closed" else None}
+            if parts[3] == "pulls" and parts[5:] == ["reviews"] and parts[4] == "5":
+                return 200, self.reviews
             if parts[3] == "pulls" and parts[5:] == ["reviews", "77", "comments"]:
                 return 200, [{"path": "x_sale/models/sale_order.py", "line": 12, "body": "Use the company currency.",
                               "user": {"login": "dev-c"}},
@@ -288,6 +304,39 @@ class WithApp(unittest.TestCase):
         self.assertEqual((status, body["simulated"], len(body["comments"])), (200, True, 2))
         remove_app()
         self.assertEqual(app.review_comments({"repo": "acme-co/acme-addons", "pull_number": 5, "review_id": 77})[0], 503)
+
+    def test_pr_status(self):
+        ask = lambda n, branch, since="2026-12-20T08:00:00+00:00", **k: app.pr_status(
+            {"repo": "acme-co/acme-addons", "pull_number": n, "branch": branch, "since": since, **k})
+        status, body = ask(5, "run/R-20261220-7")
+        self.assertEqual((status, body["state"], body["review"]["id"], body["review"]["user"]), (200, "open", 77, "dev-c"))
+        self.assertEqual([c["line"] for c in body["review"]["comments"]], [12, 3])
+        # a change request from before the gate opened does not count; a later approval cancels one
+        self.assertIsNone(ask(5, "run/R-20261220-7", since="2026-12-20T10:30:00Z")[1]["review"])
+        FAKE.reviews.append({"id": 79, "state": "APPROVED", "submitted_at": "2026-12-20T11:30:00Z", "body": "",
+                             "user": {"login": "dev-c"}})
+        self.assertIsNone(ask(5, "run/R-20261220-7")[1]["review"])
+        FAKE.reviews.pop()
+        self.assertEqual(ask(6, "run/R-20261220-8")[1] | {"at": None},
+                         {"simulated": False, "state": "merged", "by": "dev-d", "review": None, "at": None})
+        self.assertEqual(ask(7, "run/R-20261220-9")[1]["state"], "closed")
+        status, body = ask(8, "run/R-20261220-7")
+        self.assertEqual(status, 409)
+        self.assertIn("feature/x", body["error"])
+        self.assertEqual(FAKE.token_requests[-1][1]["permissions"], {"pull_requests": "read"})
+
+    def test_pr_status_refusals(self):
+        status, body = app.pr_status({"repo": "x", "pull_number": -1, "branch": "main", "since": "yesterday", "simulate": "maybe"})
+        self.assertEqual((status, len(body["details"])), (400, 5))
+        good = {"repo": "acme-co/acme-addons", "pull_number": 5, "branch": "run/R-20261220-7", "since": "2026-12-20T08:00:00Z"}
+        self.assertEqual(app.pr_status({**good, "since": "2026-12-20T08:00:00"})[0], 400)       # no time zone
+        self.assertEqual(app.pr_status({**good, "repo": "our-co/other"})[0], 422)
+        self.assertEqual(app.pr_status({**good, "pull_number": 99})[0], 502)
+        for state, review in (("open", False), ("merged", False), ("closed", False), ("changes_requested", True)):
+            status, body = app.pr_status({**good, "repo": "x/y", "simulate": state})
+            self.assertEqual((status, body["simulated"], bool(body["review"])), (200, True, review))
+        remove_app()
+        self.assertEqual(app.pr_status(good)[0], 503)
 
     def test_webhook_signature(self):
         raw = json.dumps({"action": "closed"}).encode()

@@ -1,0 +1,15 @@
+# Stage: review
+
+You are the second agent: review the change on the run branch in repo/ against the approved spec
+(report/ts_approved.md) and the client's conventions (memory/). See the change with the git commands in
+CLAUDE.md.
+
+Check: every acceptance criterion is implemented and tested; security (access rules, record rules, sudo use);
+translations of user-facing strings; performance (no queries in loops over large sets); the Odoo version's rules
+(CLAUDE.md); readable names and no dead code.
+
+Fix what you find directly in the module (small, safe changes only), then run the full Gate 2 checks (command in
+CLAUDE.md) so the change still passes. Do not commit; the runner does.
+
+Return status "done" with report: a Markdown list of findings, each marked fixed or left open with the reason.
+The report becomes part of the pull request description.

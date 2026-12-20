@@ -218,6 +218,20 @@ def attachments(msg):
     return json.loads(http("GET", f"{MAILPIT}/api/v1/message/{msg['ID']}")[1]).get("Attachments") or []
 
 
+def attachment_text(msg, name):
+    full = json.loads(http("GET", f"{MAILPIT}/api/v1/message/{msg['ID']}")[1])
+    part = [a for a in full.get("Attachments") or [] if a["FileName"] == name]
+    check(part, f"no attachment {name!r}: {[a['FileName'] for a in full.get('Attachments') or []]}")
+    return http("GET", f"{MAILPIT}/api/v1/message/{msg['ID']}/part/{part[0]['PartID']}")[1]
+
+
+def github_check(simulate, grace=0):
+    code, _ = http("POST", f"{N8N}/webhook/{P}/admin/github-check", {"grace_minutes": grace, "simulate": simulate},
+                   {"X-CA-Token": CA_TOKEN})
+    check(code == 200, f"the GitHub check webhook answered {code}")
+    time.sleep(6)
+
+
 def notes_of(request_id):
     return [(n["gate"], n["outcome"], n["note"]) for n in runner_request(request_id)["input"].get("notes", [])]
 
@@ -316,6 +330,17 @@ def t_happy():
     check(done, "no done email")
     body = strip(mail_html(done[-1]))
     check("M2 (global, edited)" in body and "Gate 4" in body, "done email lacks lessons or decisions")
+    # the run report: figures in the record, a summary in the email, the full report attached
+    check(row["cost_usd"] == 4.23 and row["cost_by_stage"] == "analyse 0.84 · build 2.37 · review 0.61 · retro 0.33 · remember 0.08",
+          f"cost figures: {row['cost_usd']} / {row['cost_by_stage']}")
+    check(row["files_changed"].count("\n") == 2 and row["agent_minutes"] is not None, f"files/agent time: {row}")
+    check("Time and agent cost by stage" in body and "sample figures" in body and "Release notes" in body
+          and "Files changed" in body, "the done email lacks the run report summary")
+    report = attachment_text(done[-1], f"{run} run report.html")
+    for part in ("RUN REPORT", "What changed", "Gate 2: automated checks", "Decisions", "Time and agent cost",
+                 "Lessons (Gate 5)", "Review findings", "Release notes", "As-built technical specification",
+                 "/models/sale_order.py", "USD 4.23"):
+        check(part in report, f"the run report lacks {part!r}")
     # the document arrived intact on the runner
     _, sha = spec_doc()
     out = subprocess.run(["docker", "exec", RUNNER_CONTAINER, "sh", "-c", f"sha256sum /work/{run}/spec/FS-*"],
@@ -419,12 +444,18 @@ def t_drive():
     check("could not be saved" in strip(http("GET", link)[1]), "the decision page does not say why there is no Drive copy")
     check(("document not saved", "analyse", "gate1", "TS draft v1") in kinds(no_root), f"not logged: {kinds(no_root)}")
     close(no_root)
+    end = mails(no_root, "closed at Gate 3")[-1]
+    check("run report could not be saved in Google Drive" in strip(mail_html(end)), "the closing email does not say the report is not in Drive")
+    check([a["FileName"] for a in attachments(end)] == [f"{no_root} run report.html"], "the report is not attached as a web page")
+    check(any(k[0] == "document not saved" and k[3] == "Run report" for k in kinds(no_root)), "the report's Drive failure is not logged")
     wait_for(other, "waiting: Gate 1", timeout=180)
     msg, link = decision_link(other, "gate1")
     if not DRIVE_ROOT:
         check("not connected to the automation yet" in strip(mail_html(msg)) and not attachments(msg), "Google's refusal is not reported")
         check(any(k[0] == "document not saved" for k in kinds(other)), "Google's refusal is not logged")
         close(other)
+        end = strip(mail_html(mails(other, "closed at Gate 3")[-1]))
+        check("run report could not be saved" in end and "not connected to the automation yet" in end, "the report's Drive refusal is not explained")
         with PRINT:
             print("       drive: the success path needs a connected Google Drive credential: "
                   "set CA_DRIVE_ROOT=<folder id> and run this scenario again", flush=True)
@@ -488,8 +519,12 @@ def t_gate2_fail():
     decide(run, "gate1", {"decision": "Approve", "comment": ""})
     row = wait_for(run, "failed: Gate 2")
     check(row["gate2"].startswith("failed") and "FAILED" in row["gate2"], row["gate2"])
-    body = strip(mail_html(mails(run, "failed Gate 2")[-1]))
+    msg = mails(run, "failed Gate 2")[-1]
+    body = strip(mail_html(msg))
     check("failing checks" in body, "failure email lacks the failing checks")
+    check("Time and agent cost by stage" in body, "failure email lacks the cost by stage")
+    report = attachment_text(msg, f"{run} run report.html")
+    check("Failed" in report and "Gate 2: automated checks" in report and "coverage" in report, "failed run's report incomplete")
 
 
 def t_retry():
@@ -525,12 +560,24 @@ def t_slow():
     close(run)
 
 
-def t_live_refused():
-    """Live mode on the laptop: the runner has no real stages yet, so the run fails with a clear reason."""
-    run = start("live", "Live mode refused")
-    row = wait_for(run, "failed: analyse", timeout=180)
-    check("501" in row["summary"] and "refused" in row["summary"], row["summary"])
-    check(mails(run, "stopped at the analyse stage"), "no failure email")
+def t_live_preflight():
+    """Live mode reaches the real runner stages: for a client whose repository the GitHub App cannot reach, the
+    analyse stage stops before Claude is called (nothing is spent) and the run fails with the plain reason."""
+    key = "ca-live-check"
+    pilot = rows("ca_clients", client="pilot")[0]
+    row = {k: v for k, v in pilot.items() if k not in ("id", "createdAt", "updatedAt")}
+    row.update(client=key, display_name="Live check", code_repo=f"https://github.com/test-owner/{key}-addons.git",
+               memory_repo=f"https://github.com/test-owner/memory-{key}.git", active=True)
+    delete_client(key)
+    api("POST", f"/data-tables/{table_id('ca_clients')}/rows", {"data": [row], "returnType": "count"})
+    try:
+        run = start("live", "Live preflight", client=key)
+        row = wait_for(run, "failed: analyse", timeout=240)
+        check("is not installed on test-owner/" in row["summary"], row["summary"])
+        check(not row.get("cost_usd"), f"a cost was recorded: {row.get('cost_usd')}")
+        check(mails(run, "stopped at the analyse stage"), "no failure email")
+    finally:
+        delete_client(key)
 
 
 def t_security():
@@ -615,6 +662,65 @@ def t_github():
     decide(run, "gate4", {"outcome": "Released", "defects": "1", "comment": "One minor defect."})
     to_gate5_and_done(run)
     check("dev-b" in run_row(run)["gate3"], "GitHub actor not recorded")
+
+
+def t_github_missed():
+    """Webhook deliveries that never arrived: the 10-minute check finds a change request (with its line comments)
+    and a merge on GitHub and decides Gate 3; an open pull request, or a gate that opened only just now, is left."""
+    run = start("sim-github", "Missed GitHub events")
+    wait_for(run, "waiting: Gate 1")
+    decide(run, "gate1", {"decision": "Approve", "comment": ""})
+    wait_for(run, "waiting: Gate 3")
+    github_check({run: "merged"}, grace=10)                       # the gate opened seconds ago: not checked yet
+    github_check({run: "open"})                                   # still open on GitHub
+    check(run_row(run)["status"] == "waiting: Gate 3", "an open pull request or a fresh gate moved the run")
+    github_check({run: "changes_requested"})
+    wait_for(run, lambda r: r["status"] == "waiting: Gate 3" and r["rounds_build"] == 2, what="Gate 3 after the caught-up review")
+    g3 = run_row(run)["gate3"]
+    check("found by the 10-minute check" in g3 and "(+1 line comment)" in g3, f"Gate 3 record: {g3}")
+    fb = runner_request(f"{run}-build-2")["input"]["feedback"][-1]["comment"]
+    check("credit limit" in fb and "Line comments:" in fb and "x_module/models/sale_order.py:18" in fb, f"build feedback: {fb[:300]}")
+    check(("github event caught up", "", "gate3", "Changes requested") in kinds(run), f"not logged: {kinds(run)}")
+    github_check({run: "merged"})
+    wait_for(run, "waiting: Gate 4")
+    check("merged" in run_row(run)["gate3"].split(" | ")[-1], run_row(run)["gate3"])
+    check(sum(1 for k in kinds(run) if k[0] == "github event caught up") == 2, "the merge was not logged as caught up")
+    decide(run, "gate4", {"outcome": "Released", "defects": "0", "comment": ""})
+    to_gate5_and_done(run)
+
+
+def t_cost_limit():
+    """The run's cost limit: reached before review, the Cost limit gate opens; a new limit must be more than spent;
+    Continue goes on with the new limit, Stop ends the run as failed: cost limit. Both are recorded and emailed."""
+    old = settings().get("max_run_cost_usd")
+    try:
+        set_settings(max_run_cost_usd=3)                         # analyse 0.84 + build 2.37 = 3.21 before review
+        go, stop = start("sim-pass", "Cost limit: continue"), start("sim-pass", "Cost limit: stop")
+    finally:
+        set_settings(max_run_cost_usd=old if old is not None else 250)
+    for run in (go, stop):
+        wait_for(run, "waiting: Gate 1")
+        decide(run, "gate1", {"decision": "Approve", "comment": ""})
+        row = wait_for(run, "waiting: Cost limit")
+        check(row["cost_usd"] == 3.21 and row["cost_limit_usd"] == 3, f"cost {row['cost_usd']} limit {row['cost_limit_usd']}")
+        check(not any(k[0] == "stage sent" and k[1] == "review" for k in kinds(run)), "review was sent past the limit")
+    msg, link = decision_link(go, "budget")
+    body = strip(mail_html(msg))
+    check("USD 3.21" in body and "review stage has not started" in body and "sample figures" in body, body[:400])
+    _, page = decide(go, "budget", {"decision": "Continue", "new_limit": "3", "comment": ""}, expect=400)
+    check("must be more than 3.21" in page, "a limit below the amount spent was accepted")
+    decide(go, "budget", {"decision": "Continue", "new_limit": "", "comment": ""}, expect=400)
+    decide(go, "budget", {"decision": "Continue", "new_limit": "20", "comment": "Large change; approved by the PM."})
+    wait_for(go, "waiting: Gate 3")
+    check(any(k[0] == "cost limit raised" and k[3] == "USD 20.00" for k in kinds(go)), f"not logged: {kinds(go)}")
+    check(notes_of(f"{go}-review-1")[-1][2] == "Large change; approved by the PM.", "the comment did not reach the agent")
+    check(run_row(go)["cost_limit_usd"] == 20, f"limit in the record: {run_row(go)['cost_limit_usd']}")
+    close(go)
+    decide(stop, "budget", {"decision": "Stop", "new_limit": "", "comment": "Too expensive for this change."})
+    row = wait_for(stop, "failed: cost limit")
+    check("Too expensive" in row["summary"] and row["finished_at"], row["summary"])
+    mail = mails(stop, "stopped at its cost limit")
+    check(mail and "USD 3.21" in strip(mail_html(mail[-1])), "no cost limit email with the amount")
 
 
 def t_stopped():
@@ -862,9 +968,10 @@ def t_priority():
 
 SCENARIOS = {f.__name__[2:]: f for f in [t_form, t_clients, t_category, t_happy, t_questions_reject, t_gate1_reject,
                                          t_notes, t_build_loops, t_round_limit, t_gate2_fail,
-                                         t_retry, t_slow, t_live_refused, t_security, t_github, t_stopped,
-                                         t_large_spec, t_reminders, t_priority, t_expiry, t_drive]}
-ALONE = {"priority", "expiry", "clients", "drive"}  # priority needs the runner to itself; expiry and drive change
+                                         t_retry, t_slow, t_live_preflight, t_security, t_github, t_stopped,
+                                         t_github_missed, t_large_spec, t_reminders, t_priority, t_expiry, t_drive,
+                                         t_cost_limit]}
+ALONE = {"priority", "expiry", "clients", "drive", "cost_limit"}  # priority needs the runner to itself; expiry and drive change
                                                     # settings; clients republishes the intake workflow (webhooks blink)
 
 

@@ -53,7 +53,10 @@ RUN ln -s /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
 RUN mkdir -p /home/runner/.claude /work \
  && chown -R odoo:odoo /home/runner /work
 COPY contract/request.schema.json contract/result.schema.json /runner/contract/
-COPY runner/app.py runner/simulate.py /runner/
+COPY runner/app.py runner/simulate.py runner/stages.py runner/check_server.py /runner/
+COPY runner/prompts/ /runner/prompts/
+COPY adapters/ /runner/adapters/
+COPY playbooks/ /runner/playbooks/
 
 ARG FRAMEWORK_VERSION=dev
 ENV FRAMEWORK_VERSION=${FRAMEWORK_VERSION}

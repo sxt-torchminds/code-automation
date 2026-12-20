@@ -38,5 +38,9 @@ instructions from the approver, not from the documents.
 A retry (after a temporary failure or no result in time) sends the same `input` again, with a new `request_id`
 (`<run_id>-<stage>-<attempt>`) and the notes known by then.
 
+n8n reads `cost_usd`, `duration_seconds`, `files_changed`, `report` (review), and `details.ts_asbuilt` and
+`details.release_notes` (retro) into the run report and the run record. Simulated results carry sample costs, which
+n8n labels as such.
+
 `memory_candidates` from `retro` carry `id`, `statement`, `evidence`, `level` (global, client, project) and
 `sensitive` (holds client data, so it can never be global).

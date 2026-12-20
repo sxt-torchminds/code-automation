@@ -688,6 +688,348 @@
         3600,
         -40
       ]
+    },
+    {
+      "parameters": {
+        "content": "## Missed GitHub events\nEvery 10 minutes: each live run waiting at Gate 3 for more than 10 minutes is checked against GitHub (through the runner). A pull request that was merged or closed, or a review that requested changes after the gate opened, decides Gate 3 as the webhook would have, and the run log says the event was caught up.\n\nA check GitHub cannot answer is logged at most once every 6 hours per run; the run keeps waiting, and the Gate 3 reminders still go out.",
+        "width": 640,
+        "height": 260
+      },
+      "id": "9ae27252-b937-59e8-bbf8-04c94b07d669",
+      "name": "Note: missed events",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        0,
+        370
+      ]
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 10
+            }
+          ]
+        }
+      },
+      "id": "6f9ddb1e-89bd-5566-a0ec-a7f15ca853cc",
+      "name": "Every 10 minutes",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        700
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "ca/admin/github-check",
+        "responseMode": "onReceived",
+        "options": {},
+        "authentication": "headerAuth"
+      },
+      "id": "4962dca2-8f6d-5c02-ad8d-32e902c55dce",
+      "name": "Check now",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [
+        0,
+        920
+      ],
+      "webhookId": "29a6fdce-469a-5a63-9cf1-07d1f4e42531",
+      "notes": "The same check at once. Body (tests): {\"grace_minutes\": 0, \"simulate\": {\"<run id>\": \"merged\"|\"closed\"|\"changes_requested\"|\"open\"}}; simulate applies to test runs only.",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "caApiToken000001",
+          "name": "CA API"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "resource": "row",
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "ca_runs"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "pending_gate",
+              "condition": "eq",
+              "keyValue": "gate3"
+            },
+            {
+              "keyName": "finished_at",
+              "condition": "isEmpty"
+            }
+          ]
+        },
+        "returnAll": true
+      },
+      "id": "e921dada-907c-5401-bd00-d608df5d615e",
+      "name": "Runs at Gate 3",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        240,
+        800
+      ],
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "jsCode": "// Runs whose Gate 3 GitHub decides (live runs, and the GitHub test mode) and that have waited long enough for the\n// webhook to have arrived. Test runs are checked only when the check names their simulated answer.\nconst body = $('Check now').isExecuted ? ($('Check now').first().json.body ?? {}) : {};\nconst grace = body.grace_minutes != null ? Number(body.grace_minutes) : 10;\nconst sim = body.simulate ?? {};\nconst out = [];\nfor (const item of $input.all()) {\n  const r = item.json;\n  if (!r?.run_id || r.pending_gate !== 'gate3' || !r.resume_url || r.finished_at) continue;\n  if (!String(r.n8n_execution ?? '').includes('/workflow/caCodeRun0000001/')) continue;   // runs of this layout only\n  if (r.mode !== 'live' && r.mode !== 'sim-github') continue;\n  if (r.mode !== 'live' && !sim[r.run_id]) continue;\n  const since = DateTime.fromISO(String(r.pending_since));\n  if (!since.isValid || $now.diff(since, 'minutes').minutes < grace) continue;\n  const repo = String(r.code_repo ?? '').replace(/^https:\\/\\/github\\.com\\//, '').replace(/\\.git$/, '');\n  const number = Number(String(r.pr_url ?? '').match(/\\/pull\\/(\\d+)/)?.[1]) || (r.mode === 'live' ? 0 : 1);\n  if (!repo || !number) continue;\n  out.push({ json: { run_id: r.run_id, client: r.client, mode: r.mode, pr_url: r.pr_url,\n    resume: String(r.resume_url).replace(/^https?:\\/\\/[^/]+/, 'http://127.0.0.1:5678'),\n    ask: { repo, pull_number: number, branch: `run/${r.run_id}`, since: since.toUTC().toISO(),\n      ...(r.mode === 'live' ? {} : { simulate: sim[r.run_id] }) } } });\n}\nreturn out;\n"
+      },
+      "id": "3d9044f4-8d22-588c-a5f5-5d03f80fe78e",
+      "name": "Pull requests to check",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        480,
+        800
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://runner:8000/github/pr-status",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.ask) }}",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "5b16e799-4ba7-561e-bfc8-7de6917cdefb",
+      "name": "Ask GitHub",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        720,
+        800
+      ],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "abZknKDWb14Aa1J5",
+          "name": "Code runner"
+        }
+      },
+      "onError": "continueRegularOutput",
+      "notes": "The runner reads the pull request and its reviews with the GitHub App (pull_requests: read)."
+    },
+    {
+      "parameters": {
+        "jsCode": "// GitHub's answer for each run, as the Gate 3 decision the webhook would have brought, or a failure to log.\nconst asked = $('Pull requests to check').all().map((i) => i.json);\nconst memo = $getWorkflowStaticData('global');\nmemo.failed_at = memo.failed_at ?? {};\nconst PAST = { Merged: 'merged', 'Changes requested': 'changes requested', 'Closed without merging': 'closed without merging' };\nconst out = [];\n$input.all().forEach((item, i) => {\n  const a = asked[i], g = item.json ?? {};\n  if (!a) return;\n  if (g.error || !g.state) {\n    const last = memo.failed_at[a.run_id];\n    if (last && $now.diff(DateTime.fromISO(last), 'hours').hours < 6) return;\n    memo.failed_at[a.run_id] = $now.toISO();\n    const why = typeof g.error === 'string' ? g.error : (g.error?.message ?? g.message ?? 'no answer');\n    out.push({ json: { kind: 'log', run_id: a.run_id, event: { kind: 'github check failed', outcome: '', actor: 'n8n',\n      detail: `GitHub could not be asked about the pull request: ${String(why).slice(0, 500)}. The run keeps waiting at Gate 3.` } } });\n    return;\n  }\n  delete memo.failed_at[a.run_id];\n  let outcome = '', actor = g.by || '', comment = '', lines = 0;\n  if (g.state === 'merged') outcome = 'Merged';\n  else if (g.state === 'closed') outcome = 'Closed without merging';\n  else if (g.review) {\n    outcome = 'Changes requested';\n    actor = g.review.user || '';\n    const list = g.review.comments ?? [];\n    lines = list.length;\n    comment = (String(g.review.body ?? '').trim() || 'Changes requested in GitHub (no comment).')\n      + (list.length ? '\\n\\nLine comments:\\n' + list.map((x) => `- ${x.path}${x.line ? ':' + x.line : ''} (${x.user}): ${x.body}`).join('\\n') : '');\n  }\n  if (!outcome) return;\n  const label = PAST[outcome];\n  out.push({ json: { kind: 'resume', run_id: a.run_id, resume: a.resume, outcome,\n    answer: { gate: 'gate3', outcome, comment: comment.slice(0, 12000), actor: actor ? `${actor} (GitHub)` : 'GitHub',\n      source: 'github (caught up)', decided_at: $now.toISO(), label, line_comments: g.review ? lines : null,\n      record: `${label} ${$now.toFormat('yyyy-MM-dd HH:mm')} by ${actor || 'unknown'} on GitHub, found by the 10-minute check (the webhook delivery did not arrive)`\n        + (lines ? ` (+${lines} line comment${lines === 1 ? '' : 's'})` : '') + (comment ? ': ' + comment.split('\\n')[0].slice(0, 300) : '') } } });\n});\nreturn out;\n"
+      },
+      "id": "15587fe6-65d6-5c39-b698-b81f69381c87",
+      "name": "Decided on GitHub?",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        960,
+        800
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "2bfcda61-f3ca-5e34-9fcf-43a3e9e390a8",
+              "leftValue": "={{ $json.kind === 'resume' }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      },
+      "id": "535982c3-235e-5657-b958-c89aa9e8fc75",
+      "name": "Resume?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1200,
+        800
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $json.resume }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.answer) }}",
+        "options": {
+          "timeout": 20000
+        }
+      },
+      "id": "16637899-044f-5315-80a7-426cc87d21c4",
+      "name": "Resume the waiting run",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1440,
+        700
+      ],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "caGateDecision01",
+          "name": "Gate decision"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// One run log entry per run: caught up, or already decided meanwhile (the webhook arrived after all).\nconst sent = $('Resume?').all().map((i) => i.json).filter((x) => x.kind === 'resume');\nreturn $input.all().map((item, i) => {\n  const d = sent[i], ok = !item.json?.error;\n  return { json: { run_id: d.run_id, event: { kind: ok ? 'github event caught up' : 'github event not applied', outcome: d.outcome,\n    actor: d.answer.actor, detail: ok ? 'The webhook delivery did not arrive; the 10-minute check found it on GitHub and decided Gate 3.'\n      : 'Found on GitHub, but the run no longer waited at Gate 3 (already decided).' } } };\n});\n"
+      },
+      "id": "53c759c3-a73e-5715-ad41-3855e0e3d5c0",
+      "name": "Caught up",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1680,
+        700
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "row",
+        "operation": "insert",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "ca_run_events"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "run_id": "={{ $json.run_id }}",
+            "at": "={{ $now.toISO() }}",
+            "kind": "={{ $json.event.kind }}",
+            "gate": "gate3",
+            "outcome": "={{ $json.event.outcome }}",
+            "actor": "={{ $json.event.actor }}",
+            "detail": "={{ $json.event.detail }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "run_id",
+              "displayName": "run_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "at",
+              "displayName": "at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "dateTime",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "kind",
+              "displayName": "kind",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "gate",
+              "displayName": "gate",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "outcome",
+              "displayName": "outcome",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "actor",
+              "displayName": "actor",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "detail",
+              "displayName": "detail",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "id": "a3ae91a6-fe2e-5c72-9c85-ae91cad6305f",
+      "name": "Log the check",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        1920,
+        800
+      ]
     }
   ],
   "connections": {
@@ -961,6 +1303,112 @@
         [
           {
             "node": "Answer GitHub",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Every 10 minutes": {
+      "main": [
+        [
+          {
+            "node": "Runs at Gate 3",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check now": {
+      "main": [
+        [
+          {
+            "node": "Runs at Gate 3",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Runs at Gate 3": {
+      "main": [
+        [
+          {
+            "node": "Pull requests to check",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Pull requests to check": {
+      "main": [
+        [
+          {
+            "node": "Ask GitHub",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ask GitHub": {
+      "main": [
+        [
+          {
+            "node": "Decided on GitHub?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Decided on GitHub?": {
+      "main": [
+        [
+          {
+            "node": "Resume?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Resume?": {
+      "main": [
+        [
+          {
+            "node": "Resume the waiting run",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Log the check",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Resume the waiting run": {
+      "main": [
+        [
+          {
+            "node": "Caught up",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Caught up": {
+      "main": [
+        [
+          {
+            "node": "Log the check",
             "type": "main",
             "index": 0
           }
