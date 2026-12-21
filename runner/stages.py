@@ -253,7 +253,14 @@ Prints JSON; every check must be ok.
 - List views use <list>, not <tree> (since 18). No attrs= or states= in views (since 17): write
   invisible="...", readonly="...", required="..." as Python expressions.
 - Manifest version starts with {ODOO_SERIES}. (for example {ODOO_SERIES}.1.0.0); give a licence (LGPL-3 unless the
-  client's memory says otherwise). Every new model needs a line in security/ir.model.access.csv.
+  client's memory says otherwise).
+- Access rights: Odoo {ODOO_SERIES} has no ir.model.access and no ir.rule (both replaced by ir.access). Every new
+  model needs lines in security/ir.access.csv, listed in the manifest's data. Columns:
+  id,name,model_id,group_id/id,operation,domain . model_id is the model's name (x.bank), operation a subset of
+  crud (r, cru, crud), domain optional (limits the records); a line without a group restricts everyone. Copy the
+  format of {ODOO_SOURCE}/addons/account/security/ir.access.csv. Never write ir.model.access.csv.
+- When unsure how Odoo {ODOO_SERIES} does something, read how a standard module in {ODOO_SOURCE}/addons/ does it:
+  the source is the truth, not what earlier Odoo versions did.
 - Tests: odoo.tests.TransactionCase (or tagged HttpCase), in <module>/tests/, imported in tests/__init__.py.
 - Translatable user messages: self.env._("...") or _("...") with named placeholders.
 """
