@@ -239,6 +239,20 @@ def credentials(api, container, target, check):
         docker(container, ["rm", "-rf", "/tmp/ca-deploy"])
 
 
+def check_syntax(container, workflows):
+    """Every expression and Code node must parse (n8n/check_expressions.js, run with the n8n container's Node.js):
+    a broken one would only fail when its path first runs, in the middle of a run."""
+    with open(os.path.join(HERE, "check_expressions.js"), encoding="utf-8") as f:
+        script = f.read()
+    r = subprocess.run(["docker", "exec", "-i", container, "node", "-e", script],
+                       input=json.dumps(workflows).encode("utf-8"), capture_output=True)
+    out = r.stdout.decode(errors="replace").strip()
+    if r.returncode:
+        raise SystemExit(f"  syntax check failed, nothing was deployed:\n    " + out.replace("\n", "\n    ")
+                         + (f"\n    {r.stderr.decode(errors='replace')[-400:]}" if r.stderr else ""))
+    print(f"  syntax: {out.splitlines()[-1] if out else 'checked'}")
+
+
 def workflows(api, container, target, check, force, layout, client_rows):
     print("Workflows")
     order, runner_wf = (ORDER, B.WF_CODE_RUN) if layout == "split" else (SINGLE, B.WF_ALL_IN_ONE)
@@ -247,6 +261,12 @@ def workflows(api, container, target, check, force, layout, client_rows):
     if waiting and not force:
         raise SystemExit(f"  {known[runner_wf]['name']} has {len(waiting)} waiting run(s) (executions "
                          f"{', '.join(str(e['id']) for e in waiting)}). Finish or stop them first, or use --force.")
+    folder = os.path.join(HERE, "workflows", target)
+    loaded = {}
+    for key, wid in order:
+        with open(os.path.join(folder, f"{key}.json"), encoding="utf-8") as f:
+            loaded[key] = json.load(f)
+    check_syntax(container, list(loaded.values()))
     for key, wid in order:
         print(f"  {key}: {'replace' if wid in known else 'create'} and publish")
     for wid in RETIRED if layout == "split" else []:
@@ -254,10 +274,8 @@ def workflows(api, container, target, check, force, layout, client_rows):
             print(f"  {known[wid]['name']}: archive (replaced by deploy.py)")
     if check:
         return
-    folder = os.path.join(HERE, "workflows", target)
     for key, wid in order:
-        with open(os.path.join(folder, f"{key}.json"), encoding="utf-8") as f:
-            data = json.load(f)
+        data = loaded[key]
         if B.set_client_options(data, client_rows):
             print(f"  {key}: intake form lists {sum(1 for r in client_rows if r.get('active') is not False)} client(s)")
         content = json.dumps(data, ensure_ascii=False)

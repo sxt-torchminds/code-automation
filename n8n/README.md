@@ -168,8 +168,9 @@ page into a Google Doc or export it as Word). Set it up once:
 3. In Google Drive: make the root folder (for example *Code automation – clients*), share it with the reviewers, and
    copy its ID from the address bar.
 4. In `ca_settings`: `drive_root_folder_id` = that ID, `drive_enabled` = true.
-5. Prove it: `CA_DRIVE_ROOT=<folder id> python n8n/tests/run_tests.py drive` (saves two drafts in a test run's folder;
-   delete the test folders afterwards).
+5. Prove it: `CA_DRIVE_ROOT=<folder id> python n8n/tests/run_tests.py drive` (saves two drafts and a run report in
+   a test run's folder under *Pilot (pilot)*; delete that folder afterwards). The other test scenarios never write to
+   Drive: the test runner turns `drive_enabled` off while they start and puts it back at the end.
 
 ## Intake API
 
@@ -339,6 +340,11 @@ the others: `CA API` and `CA admin API` (random values in `secrets/ca_api_token`
 server, create a separate n8n API key for it).
 
 n8n runs an error workflow only when it is published; `deploy.py` publishes all six.
+
+Before anything is imported, `deploy.py` (also with `--check`) parses every `{{ }}` expression and every Code node of
+the workflows it is about to deploy (`n8n/check_expressions.js`, run with the n8n container's Node.js). A broken one
+stops the deploy with the workflow, node and error: it would otherwise fail only when its path first runs, in the
+middle of a run.
 
 ## Testing
 

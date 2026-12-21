@@ -178,6 +178,18 @@ def mails(run_id, contains=""):
     return sorted(msgs, key=lambda m: m["Created"])
 
 
+def mail_waiting(run_id, contains, timeout=120):
+    """The newest email of the run whose subject has this text, waiting for it (a Drive save can delay it)."""
+    end = time.time() + timeout
+    while True:
+        found = mails(run_id, contains)
+        if found:
+            return found[-1]
+        if time.time() > end:
+            raise Fail(f"{run_id}: no email '{contains}' within {timeout} s")
+        time.sleep(3)
+
+
 def mail_html(msg):
     return json.loads(http("GET", f"{MAILPIT}/api/v1/message/{msg['ID']}")[1])["HTML"]
 
@@ -360,7 +372,7 @@ def t_questions_reject():
     decide(run, "gate1", {"decision": "Request changes", "comment": ""}, expect=400)          # comment required
     decide(run, "gate1", {"decision": "Request changes", "comment": "Add a test for zero limits."})
     wait_for(run, lambda r: r["status"] == "waiting: Gate 1" and r["rounds_analyse"] == 2, what="Gate 1, round 2")
-    msg, _ = decision_link(run, "gate1")
+    msg, _ = decision_link(run, "gate1", nth=1)                     # the second Gate 1 email
     check("Add a test for zero limits." in strip(mail_html(msg)), "Gate 1 feedback not sent to analyse")
     check("draft v2" in strip(mail_html(msg)), "the second draft is not called v2")
     second = runner_request(f"{run}-analyse-3")["input"]           # analyse-2 answered the questions
@@ -470,10 +482,16 @@ def t_drive():
     check(any(k[0] == "document saved" for k in kinds(other)), "the saved document is not logged")
     decide(other, "gate1", {"decision": "Request changes", "comment": "Second draft for the Drive test."})
     wait_for(other, lambda r: r["status"] == "waiting: Gate 1" and r["rounds_analyse"] == 2, what="Gate 1, draft 2")
-    msg2, _ = decision_link(other, "gate1")
+    msg2, _ = decision_link(other, "gate1", nth=1)   # the second Gate 1 email: the run shows waiting just before it is sent
     check([a["FileName"] for a in attachments(msg2)] == [f"{other} TS draft v2.docx"], "draft 2 is not attached as v2")
     check("Drive revision" in run_row(other)["gate1"], f"the decision does not name the Drive revision: {run_row(other)['gate1']}")
     close(other)
+    end = mail_waiting(other, "closed at Gate 3")
+    check([a["FileName"] for a in attachments(end)] == [f"{other} run report.docx"], f"report attachment: {attachments(end)}")
+    check("The run report is saved in the client's Google Drive folder" in strip(mail_html(end))
+          and re.search(r'href="https://docs\.google\.com/document/', mail_html(end)),
+          "the closing email does not link the report's Drive copy")
+    check(any(k[0] == "document saved" and k[3] == "Run report" for k in kinds(other)), "the report's Drive copy is not logged")
 
 
 def t_build_loops():
@@ -996,9 +1014,16 @@ def main():
         raise SystemExit(f"unknown scenario(s): {', '.join(unknown)}; known: {', '.join(SCENARIOS)}")
     print(f"Running {len(names)} scenario(s) against {N8N} ({LAYOUT} layout: /webhook/{P}/...)")
     results = []
-    with cf.ThreadPoolExecutor(max_workers=8) as pool:
-        results += pool.map(run_one, [n for n in names if n not in ALONE])
-    results += [run_one(n) for n in names if n in ALONE]
+    # Test runs never write to the real Google Drive: Drive is off while they start (the drive scenario turns it on
+    # for its own runs only), and the setting is put back afterwards.
+    drive_was = bool(settings().get("drive_enabled"))
+    set_settings(drive_enabled=False)
+    try:
+        with cf.ThreadPoolExecutor(max_workers=8) as pool:
+            results += pool.map(run_one, [n for n in names if n not in ALONE])
+        results += [run_one(n) for n in names if n in ALONE]
+    finally:
+        set_settings(drive_enabled=drive_was)
     left = [r["run_id"] for r in rows("ca_runs") if not r.get("finished_at") and r.get("requested_by") == "requester@code-automation.test"]
     if left:
         print(f"Test runs still open (a failed scenario left them): {', '.join(left)}")

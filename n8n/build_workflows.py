@@ -1441,7 +1441,7 @@ if (g.drive?.problem || g.drive?.wanted) {
     drive.reason = String(g.drive.problem || (j.error ? errText(j.error) : 'Google Drive returned no Word file.')).slice(0, 500);
     pageBlock = mailBlock = callout(`<strong>The Google Drive copy of this draft could not be saved.</strong> ${drivePlain(drive.reason, !!g.drive.problem)} The full draft is below, and the automation team can see the details in the run log.`, C.warn, C.warn_soft);
   } else {
-    const doc = $('Drive: save the document').last().json;
+    const doc = $('Drive: save the document').last(0).json;   // 0: the success exit (the error exit also leads here)
     const folder = $('Drive: run folder').last().json;
     Object.assign(drive, { status: 'saved', file_id: doc.id, url: doc.webViewLink, revision: String(doc.version ?? ''),
       folder_url: folder.run_folder.webViewLink, client_folder_url: folder.client_folder.webViewLink,
@@ -1489,7 +1489,7 @@ if (run.drive_enabled) {
     drive.reason = String(problem || (j.error ? errText(j.error) : 'Google Drive returned no Word file.')).slice(0, 500);
     block = callout(`<strong>The run report could not be saved in Google Drive.</strong> ${drivePlain(drive.reason, !!problem)} It is attached to this email as a web page.`, C.warn, C.warn_soft);
   } else {
-    const doc = $('Report to Drive: save the document').last().json;
+    const doc = $('Report to Drive: save the document').last(0).json;   // 0: the success exit (the error exit also leads here)
     const folder = $('Report to Drive: run folder').last().json;
     Object.assign(drive, { status: 'saved', url: doc.webViewLink, revision: String(doc.version ?? ''), folder_url: folder.run_folder.webViewLink });
     binary = { docx: { ...docx, fileName: `${run.run_id} run report.docx`, fileExtension: 'docx', mimeType: '__DOCX__' } };
@@ -1540,7 +1540,7 @@ def drive_chain(wf, tag, x, y, job, then):
                body="={{ JSON.stringify({ name: `${" + J + ".client_name} (${" + J + ".client})`, "
                     "mimeType: 'application/vnd.google-apps.folder', parents: [" + J + ".root], "
                     "appProperties: { ca_client: " + J + ".client }, "
-                    "description: 'Code automation: the documents of this client\\\\'s runs, one folder per run.' }) }}")
+                    "description: 'Code automation: one folder per run of this client.' }) }}")
     code(wf, n("client folder"), (x + 720, y), """
 const j = $input.first().json;
 return [{ json: { client_folder: j.files ? j.files[0] : { id: j.id, name: j.name, webViewLink: j.webViewLink } } }];
