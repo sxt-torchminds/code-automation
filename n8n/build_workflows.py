@@ -164,7 +164,10 @@ STATE_COLUMNS = ["status", "stage", "category", "rounds_analyse", "rounds_build"
 # deploy.py and CA – clients ("Add a client") write the current list into it; the generated files hold a
 # placeholder until then.
 CLIENT_PLACEHOLDER = "(no client yet: add one with the Add a client form)"
-ODOO_VERSIONS = ["20.0", "19.0", "18.0", "17.0", "16.0"]
+# The Odoo versions a client may be registered on: the versions the runner builds and tests on (its image and the
+# Gate 2 sandbox are Odoo 20.0). A client on another version could be saved, but every real run for it would stop at
+# analyse. Add a version here when a runner image for it exists (and its OCA library: /refs/oca-<version>).
+ODOO_VERSIONS = ["20.0"]
 
 
 def client_label(row):
@@ -621,13 +624,13 @@ def switch(wf, name, pos, left, keys, fallback=None):
                                                        "options": options}, pos)
 
 
-def email(wf, name, pos, to, subject, html, from_expr, attachments=None):
+def email(wf, name, pos, to, subject, html, from_expr, attachments=None, **extra):
     options = {"appendAttribution": False, **({"fileAttachments": attachments} if attachments else {})}
     return wf.add(name, "n8n-nodes-base.emailSend", 2.1, {
         "operation": "send", "fromEmail": from_expr, "toEmail": to, "subject": subject,
         "emailFormat": "html", "html": html, "options": options}, pos,
         credentials=GATE_MAIL, webhookId=nid(wf.key, name + "/webhook"),
-        retryOnFail=True, maxTries=3, waitBetweenTries=5000)
+        retryOnFail=True, maxTries=3, waitBetweenTries=5000, **extra)
 
 
 def respond(wf, name, pos, body_expr, code_expr, content_type="text/html; charset=utf-8", kind="text"):
@@ -2125,10 +2128,16 @@ return [{{ json: {{ client: {RUN}.client, oca_repos: [...new Set([...have, ...ad
         "jsonBody": "={{ JSON.stringify({ repos: $('Add the approved OCA repositories').first().json.added, wait: false, "
                     "...(" + RUN + ".mode === 'live' ? {} : { simulate: true }) }) }}",
         "options": {"timeout": 30000, "response": {"response": {"fullResponse": True, "neverError": True}}}},
-        (5980, YG + 200), credentials=CODE_RUNNER, onError="continueRegularOutput",
+        (6700, YG + 200), credentials=CODE_RUNNER, onError="continueRegularOutput",
         notes="Starts the fetch in the background. If it cannot start now, the build fetches the repository itself "
               "before the agent runs.")
-    code(wf, "Back to the run after OCA", (6220, YG + 200), "return [{ json: $('Decision received').last().json }];")
+    code(wf, "Back to the run after OCA", (6940, YG + 200), "return [{ json: $('Decision received').last().json }];")
+    read_settings(wf, "Read the admins", (5980, YG + 200))
+    code(wf, "OCA change email", (6220, YG + 200), GATE1_OCA_EMAIL_JS, lib=True,
+         notes="The client register changed during a run: the admins are told, as for any change to a client.")
+    email(wf, "Email the admins about OCA", (6460, YG + 200), "={{ $json.to }}", "={{ $json.subject }}",
+          "={{ $json.html }}", f"={{{{ {RUN}.sender }}}}", onError="continueRegularOutput",
+          notes="If the email cannot be sent, the run goes on: the change is in ca_clients and the run's history.")
     wf.link("Route", "Compose the gate", 1)
     wf.chain("Compose the gate", "Draft to Drive?")
     wf.link("Draft to Drive?", "Draft document", 0)
@@ -2147,6 +2156,7 @@ return [{{ json: {{ client: {RUN}.client, oca_repos: [...new Set([...have, ...ad
     wf.link("OCA added at Gate 1?", "Read the client OCA list", 0)
     wf.link("OCA added at Gate 1?", "Next step", 1)
     wf.chain("Read the client OCA list", "Add the approved OCA repositories", "Save the client OCA list",
+             "Read the admins", "OCA change email", "Email the admins about OCA",
              "Fetch the added OCA repositories", "Back to the run after OCA", "Next step")
     wf.chain("Memory decisions", "Log memory decisions", "Back to the run", "Next step")
 
@@ -2486,7 +2496,7 @@ if (action === 'add') {
   const default_branch = clean(b.default_branch) || 'main';
   if (!/^[A-Za-z0-9][A-Za-z0-9._\/-]{0,99}$/.test(default_branch) || default_branch.includes('..')) errors.push('Default branch is not a valid branch name.');
   const version = clean(b.version) || VERSIONS[0];
-  if (!VERSIONS.includes(version)) errors.push(`Odoo version must be one of: ${VERSIONS.join(', ')}.`);
+  if (!VERSIONS.includes(version)) errors.push(`Odoo version must be ${VERSIONS.join(' or ')}: the runner builds and tests on ${VERSIONS.length > 1 ? 'these versions' : 'this version'} only for now.`);
   const edition = clean(b.edition).toLowerCase() || 'community';
   if (!['community', 'enterprise'].includes(edition)) errors.push('Edition must be Community or Enterprise.');
   if (code_repo && code_repo.toLowerCase() === memory_repo.toLowerCase()) errors.push('The memory repository must be a different repository from the code repository.');
@@ -2527,6 +2537,37 @@ const admins = [...new Set(String(s.admin_emails || s.approver_email || '').spli
 return [{ json: { ...out, ok: !errors.length, status: errors.length ? status : 0, errors, admins, sender: s.sender_email,
   n8n_url: String(s.n8n_url ?? '').replace(/\/$/, '') } }];
 """
+
+GATE1_OCA_EMAIL_JS = r"""
+// Gate 1 added OCA repositories to the client: the admins get the same kind of email as for any client change.
+const run = $('New run').first().json;
+const d = $('Decision received').last().json;
+const before = $('Read the client OCA list').first().json ?? {};
+const now = $('Add the approved OCA repositories').first().json;
+const s = $input.first().json ?? {};
+const admins = [...new Set(String(s.admin_emails || s.approver_email || '').split(/[;,\s]+/).filter(Boolean))];
+const list = (text) => String(text ?? '').split(/[,;\s]+/).filter(Boolean);
+const ocaText = (names) => names.length ? names.map((r) => `<code>OCA/${esc(r)}</code>`).join(', ') : 'none';
+const added = (d.answer.oca ?? []).filter((o) => o.added);
+const name = before.display_name || run.client;
+const facts = factsTable([
+  ['Client', `<strong>${esc(name)}</strong> (${esc(run.client)})`],
+  ['Run', `<strong>${esc(run.run_id)}</strong> · ${esc(run.project)}` + (run.mode === 'live' ? '' : ' ' + badge('Test run (simulated)', C.warn, C.warn_soft))],
+  ['Added at Gate 1', added.map((o) => `<code>OCA/${esc(o.repo)}</code>` + ((o.modules ?? []).length ? ` (${o.modules.map(esc).join(', ')})` : '')).join('<br>')],
+  ['OCA repositories before', ocaText(list(before.oca_repos))],
+  ['OCA repositories now', ocaText(list(now.oca_repos))],
+  ['Decided by', esc(d.answer.actor ?? '')],
+]);
+const html = emailHtml({
+  preheader: `${name}: OCA repositories added at Gate 1 of run ${run.run_id}.`,
+  kicker: 'Clients', title: 'OCA repositories changed',
+  intro: `The agent proposed ${added.length > 1 ? 'these OCA repositories' : 'this OCA repository'} during run ${esc(run.run_id)}, and the approver added ${added.length > 1 ? 'them' : 'it'} to the client at Gate 1. This run and every later run may depend on ${added.length > 1 ? 'their' : 'its'} modules, which Gate 2 installs with the client's module; the shared OCA library fetches ${added.length > 1 ? 'them' : 'it'} now. To undo this, use the Change OCA repositories form.`,
+  facts, body: '', cta: '', ctaNote: '',
+  footer: 'Sent by the code-automation framework (CA – code run). The client register is the ca_clients data table in n8n.',
+});
+return [{ json: { to: admins.join(', '), subject: `[Clients] OCA repositories changed: ${name} (${run.client})`, html } }];
+"""
+
 
 CLIENTS_EMAIL_JS = r"""
 // Confirmation to the admins: what was registered, what the GitHub check found, and what changed for requesters.

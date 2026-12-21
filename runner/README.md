@@ -180,7 +180,9 @@ standard Odoo, then the client's repository, then the client's OCA repositories.
 with what to do, for example "partner_firstname is in OCA repository partner-contact, which is not one of this
 client's OCA repositories (none). Do not depend on it: build what is needed inside x_module, or propose
 partner-contact at Gate 1". A module marked not installable, or one needing a Python package the image lacks, fails
-the same way. Only the OCA repositories the module needs go on the addons path; coverage and "no change outside the
+the same way. For an Enterprise client the message says the module may be an Odoo Enterprise module, which the checks
+cannot install (they have Odoo Community only), and `CLAUDE.md` tells the agent so before it designs anything: an
+Enterprise need becomes an open point at Gate 1. Only the OCA repositories the module needs go on the addons path; coverage and "no change outside the
 module" still judge only the client's module. The self-test's `oca_refs` lists the synced repositories with their
 commits and anything missing.
 

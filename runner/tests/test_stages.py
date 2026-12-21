@@ -220,12 +220,12 @@ def calls():
         return [json.loads(line) for line in f]
 
 
-def request(run_id, stage, oca=None, **inp):
+def request(run_id, stage, oca=None, edition="community", **inp):
     req = {"contract_version": "1", "request_id": f"{run_id}-{stage}-1", "run_id": run_id, "stage": stage,
             "client": "acme", "project": "Customer credit limit", "category": "enhancement", "base_branch": "main",
             "requested_by": "ana@example.com", "resume_url": "http://n8n/webhook-waiting/1",
             "client_profile": {"code_repo": CODE_URL, "memory_repo": MEMORY_URL, "system": "odoo", "version": "20.0",
-                               "edition": "community"},
+                               "edition": edition},
             "input": inp}
     if oca is not None:
         req["client_profile"]["oca_repos"] = oca
@@ -339,9 +339,12 @@ class Stages(unittest.TestCase):
         # a client without OCA: no OCA folder is readable, and CLAUDE.md says so
         self.assertFalse([x for x in argv if LIBRARY in x or "/refs/" in x], "no OCA access for a client without OCA")
         with open(os.path.join(ws, "CLAUDE.md")) as fh:
-            self.assertIn("This client runs no OCA repositories", fh.read())
+            text = fh.read()
+        self.assertIn("This client runs no OCA repositories", text)
+        self.assertNotIn("## Odoo Enterprise", text, "a Community client gets no Enterprise rule")
         with open(os.path.join(ws, "oca.json")) as fh:
-            self.assertEqual(json.load(fh)["repos"], [])
+            data = json.load(fh)
+        self.assertEqual((data["repos"], data["edition"]), ([], "community"))
         self.assertTrue(os.path.exists(os.path.join(ws, "memory", "client", "conventions.md")))
         self.assertFalse(sh("git", "-C", os.path.join(ws, "repo"), "config", "--get-regexp", "credential|token|url",
                             cwd=ws) .count("ghs_"), "the token is never written to .git/config")
@@ -609,6 +612,21 @@ class Stages(unittest.TestCase):
         scenario(build="unlisted")
         r = self.run_stage(request(run, "build"))
         self.assertIn("which is not one of this client's OCA repositories (none)", r["checks"]["dependencies"]["summary"])
+        # an Enterprise client: the agent is told Enterprise modules are not here; an unknown dependency may be one
+        run = "R-20261220-0088"
+        self.prepared(run)
+        scenario(build="unknown")
+        r = self.run_stage(request(run, "build", edition="enterprise"))
+        self.assertEqual(r["status"], "failed")
+        self.assertIn("no_such_module_anywhere is not in Odoo 20.0 Community, not in the client's repository and not "
+                      "in the client's OCA repositories (none). If it is an Odoo Enterprise module: the checks have "
+                      "Odoo Community only", r["checks"]["dependencies"]["summary"])
+        with open(os.path.join(TMP, "work", run, "CLAUDE.md"), encoding="utf-8") as fh:
+            text = fh.read()
+        self.assertIn("## Odoo Enterprise", text)
+        self.assertIn("Enterprise modules are not here", text)
+        with open(os.path.join(TMP, "work", run, "oca.json"), encoding="utf-8") as fh:
+            self.assertEqual(json.load(fh)["edition"], "enterprise")
 
     def test_9_oca_library(self):
         """The sync: a repository without a 20.0 branch is reported and does not block the others; a client whose

@@ -840,6 +840,9 @@ def t_form():
         check([f["fieldName"] for f in oca["parameters"]["formFields"]["values"]] == ["client", "oca_repos"]
               and oca["parameters"]["authentication"] == "n8nUserAuth", f"{target}: the Change OCA repositories form")
         check(add["parameters"]["authentication"] == "n8nUserAuth", f"{target}: Add a client form is open to anyone")
+        versions = [o["option"] for f in add["parameters"]["formFields"]["values"] if f["fieldName"] == "version"
+                    for o in f["fieldOptions"]["values"]]
+        check(versions == ["20.0"], f"{target}: the Add a client form offers Odoo {versions}, but the runner builds 20.0 only")
         check(not any("token" in f["fieldName"] or f["fieldType"] == "password" for f in add["parameters"]["formFields"]["values"]),
               f"{target}: Add a client form asks for a secret")
     # the deployed intake form lists the registered clients (written from ca_clients)
@@ -889,7 +892,10 @@ def t_clients():
     check(code == 400 and len(errors) >= 6, f"bad request: {code} {errors}")
     good = {"action": "add", "client": key, "display_name": f"Test client {key}", "code_repo": f"test-owner/{key}-addons",
             "memory_repo": f"https://github.com/test-owner/memory-{key}.git", "default_branch": "develop",
-            "version": "17.0", "edition": "Enterprise", "actor": "admin@code-automation.test"}
+            "version": "20.0", "edition": "Enterprise", "actor": "admin@code-automation.test"}
+    code, text = admin({**good, "version": "17.0", "simulate": "ok"})
+    check(code == 400 and "Odoo version must be 20.0: the runner builds and tests on this version only for now" in text,
+          f"a version the runner cannot build: {code} {text[:300]}")
     pilot = rows("ca_clients", client="pilot")[0]
     code, text = admin({**good, "client": "pilot"})
     check(code == 409 and "already exists" in text, f"duplicate short name: {code} {text[:200]}")
@@ -915,7 +921,7 @@ def t_clients():
         r = run_row(run)
         check(r["base_branch"] == "develop" and r["code_repo"] == row["code_repo"], f"new client's run: {r}")
         check(runner_request(f"{run}-analyse-1")["client_profile"] == {
-            "code_repo": row["code_repo"], "memory_repo": row["memory_repo"], "system": "odoo", "version": "17.0",
+            "code_repo": row["code_repo"], "memory_repo": row["memory_repo"], "system": "odoo", "version": "20.0",
             "edition": "enterprise"}, "the stage request does not carry the new client's profile")
         close(run)
         code, text = admin({"action": "deactivate", "client": key, "actor": "admin@code-automation.test"})
@@ -961,7 +967,7 @@ def t_oca_client():
         code, text = admin({**base, "oca_repos": "partner-contact, bad name!, ../etc"})
         check(code == 400 and "not a repository name: name!, ../etc" in text, f"bad OCA names: {code} {text[:300]}")
         code, text = admin({**base, "version": "17.0", "oca_repos": "partner-contact"})
-        check(code == 400 and "Odoo 20.0 clients only" in text, f"OCA on Odoo 17: {code} {text[:300]}")
+        check(code == 400 and "Odoo version must be 20.0" in text, f"Odoo 17 with OCA: {code} {text[:300]}")
         code, text = admin({**base, "oca_repos": "partner-contact, web-unported"})
         check(code == 422 and "OCA/web-unported: OCA/web-unported has no 20.0 branch yet" in text, f"unported repo: {code} {text[:300]}")
         check(not rows("ca_clients", client=key), "a client with an unported OCA repository was saved")
@@ -1047,6 +1053,8 @@ def t_oca_gate1():
         check("oca_repos" not in build["client_profile"], "a declined repository reached the runner")
         check(rows("ca_clients", client=key)[0]["oca_repos"] in ("", None), "a declined repository was added to the client")
         check(("oca repo declined", "analyse", "gate1", "OCA/partner-contact") in kinds(run), "no 'oca repo declined' event")
+        check(not [m for m in client_mails(key) if "OCA repositories changed" in m["Subject"]],
+              "the admins were emailed although nothing was added")
         close(run)
         # 2. added
         run = start("sim-pass", "Partner names again [oca]", client=key)
@@ -1061,6 +1069,17 @@ def t_oca_gate1():
         client = rows("ca_clients", client=key)[0]
         check(client["oca_repos"] == "partner-contact" and f"Gate 1 of run {run}" in client["changed_by"], f"client row: {client}")
         check(("oca repo added", "analyse", "gate1", "OCA/partner-contact") in kinds(run), "no 'oca repo added' event")
+        end, mail = time.time() + 60, []
+        while not mail and time.time() < end:
+            mail = [m for m in client_mails(key) if "OCA repositories changed" in m["Subject"]]
+            time.sleep(2)
+        check(mail, "the admins were not emailed about the OCA repository added at Gate 1")
+        text = strip(mail_html(mail[-1])).replace(" ,", ",")
+        check(f"during run {run}" in text and "Added at Gate 1 OCA/partner-contact (partner_firstname)" in text
+              and "OCA repositories before none" in text and "OCA repositories now OCA/partner-contact" in text
+              and "Decided by approver@code-automation.test" in text and "Test run (simulated)" in text
+              and "Change OCA repositories form" in text, f"the Gate 1 OCA email: {text[:600]}")
+        check(mail[-1]["To"] and all(t["Address"] for t in mail[-1]["To"]), "the Gate 1 OCA email has no recipient")
         decide(run, "gate3", {"outcome": "Closed without merging", "comment": "End of test."})
         wait_for(run, "closed: not merged")
         report = strip(attachment_text(mail_waiting(run, "closed"), f"{run} run report.html"))

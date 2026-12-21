@@ -156,7 +156,7 @@ def modules_in(folder):
 def oca_setup(cwd):
     """The client's OCA repositories for this run (oca.json, written by the runner), as
     {"library", "repos": {name: path}, "commits": {name: commit}, "others": {module: repo}, "problems": [...]}."""
-    setup = {"library": "", "repos": {}, "commits": {}, "others": {}, "problems": []}
+    setup = {"library": "", "repos": {}, "commits": {}, "others": {}, "problems": [], "edition": "community"}
     path = os.path.join(cwd, "oca.json")
     if not os.path.isfile(path):
         return setup
@@ -165,6 +165,7 @@ def oca_setup(cwd):
             data = json.load(f)
         names = [str(n) for n in data.get("repos") or []]
         lib = os.path.realpath(str(data["library"])) if data.get("library") else ""
+        setup["edition"] = "enterprise" if str(data.get("edition", "")).lower() == "enterprise" else "community"
     except (OSError, ValueError, AttributeError):
         setup["problems"].append("oca.json in the run's workspace cannot be read")
         return setup
@@ -251,6 +252,11 @@ def dependency_check(repo, module, manifest, oca):
                 problems.append(f"{name}{chain} is in OCA repository {other}, which is not one of this client's OCA "
                                 f"repositories ({client_oca}). Do not depend on it: build what is needed inside "
                                 f"{module}, or propose {other} at Gate 1")
+            elif oca.get("edition") == "enterprise":
+                problems.append(f"{name}{chain} is not in Odoo {ODOO_SERIES} Community, not in the client's repository "
+                                f"and not in the client's OCA repositories ({client_oca}). If it is an Odoo Enterprise "
+                                f"module: the checks have Odoo Community only, so it cannot be installed or tested "
+                                f"here. Build the change without it, or raise it at Gate 1")
             else:
                 problems.append(f"{name}{chain} is not a standard Odoo {ODOO_SERIES} module, not in the client's "
                                 f"repository and not in the client's OCA repositories ({client_oca})")

@@ -213,7 +213,8 @@ secret is entered anywhere: GitHub access is the app's, with a token limited to 
 
 **People:** the **Add a client** form (`/form/ca-add-client`, n8n login, only `admin_emails`): client name, short name,
 code repository, memory repository, default branch (optional, `main`), Odoo version, edition, and the OCA repositories
-the client runs in production (optional). The page then says "Client added" or lists every problem. The **Change OCA
+the client runs in production (optional). The form offers only the Odoo versions the runner builds and tests on (20.0
+for now: `ODOO_VERSIONS` in `build_workflows.py`); the API refuses any other with the reason. The page then says "Client added" or lists every problem. The **Change OCA
 repositories** form (`/form/ca-client-oca`, same people) replaces a client's OCA list.
 
 **Systems:** `POST <n8n>/webhook/ca/clients` with header `X-CA-Admin-Token` (value in `secrets/ca_admin_token`):
@@ -264,6 +265,9 @@ In n8n:
   cannot be added). An added repository is saved to the client in `ca_clients` (`changed_by` names the run), the
   library fetches it, and the build may depend on it; a declined one reaches the build and review as a decision to
   follow (`input.oca_decisions`). Both are logged (`oca repo added` / `oca repo declined`) and recorded in `gate1`.
+  An addition changes the client register, so the admins get the same "OCA repositories changed" email as for a
+  change made with the form (the run, what was added, the list before and after, who decided); if that email cannot
+  be sent, the run goes on.
 - **Gate 3 and the run report** list every OCA module the change depends on, with its repository, commit and licence
   (`ca_runs.oca_dependencies`); the run report also lists the client's repositories and the Gate 1 proposals.
 - **Weekly sync.** CA – scheduler, every Monday at 03:00, asks the runner to update the library with every active
@@ -398,8 +402,8 @@ record through the n8n API. The runner's GitHub App code has its own unit tests 
 
 | Scenario | Proves |
 |---|---|
-| `form` | The generated forms: no base branch field, run mode on the laptop form only, "Project name"; the Add a client form (with its OCA field) and the Change OCA repositories form need a login and ask for no secret; the deployed intake form lists exactly the active clients; the API's own base branch is used |
-| `clients` | Admin token required; every bad field listed; duplicate name or repo refused; a repo the app cannot reach refused; a new client is saved, put on the intake form, confirmed by email, and starts runs from its own branch with its own profile; deactivated, it is off the form and refused (GitHub check simulated) |
+| `form` | The generated forms: no base branch field, run mode on the laptop form only, "Project name"; the Add a client form (with its OCA field, offering only Odoo 20.0) and the Change OCA repositories form need a login and ask for no secret; the deployed intake form lists exactly the active clients; the API's own base branch is used |
+| `clients` | Admin token required; every bad field listed; an Odoo version the runner cannot build refused with the reason; duplicate name or repo refused; a repo the app cannot reach refused; a new client is saved, put on the intake form, confirmed by email, and starts runs from its own branch with its own profile; deactivated, it is off the form and refused (GitHub check simulated) |
 | `category` | "Not sure": analyse suggests the category, Gate 1 shows why and preselects it, the approver changes it, the build gets the confirmed one; a chosen category the agent agrees with is a fact, not a field; one it disputes is asked, the requester's preselected |
 | `happy` | Every gate by its page, Gate 4 released, a lesson kept with edited wording; record, events, memory decisions, closing email with the run report summary and the full report attached (every section), cost per stage in the record; the FS file reaches the runner byte for byte (SHA-256) |
 | `questions_reject` | Questions loop; the answers reach analyse; Gate 1 Request changes needs a comment, reaches analyse as feedback (not a note), the next draft is v2 and the record names v1; closed at Gate 3 |
@@ -421,7 +425,7 @@ record through the n8n API. The runner's GitHub App code has its own unit tests 
 | `priority` | With the runner busy, a high-priority stage that arrived later starts before a waiting low-priority one |
 | `expiry` | An unanswered gate: the link says expired and the run closes as expired |
 | `oca_client` | A client's OCA list: bad names and OCA on another Odoo version refused (400); a repository with no 20.0 branch refused with the reason (422) and nothing saved; names cleaned (`OCA/x`, GitHub address, duplicates); saved, in the confirmation email with each check; in every stage request and the run's record; Gate 1 lists it and asks nothing; Gate 3 and the run report list the OCA dependencies; `set_oca` changes it (checked, emailed before and after), refuses an unported one, 404 for an unknown client, empties it, after which runs send no OCA list |
-| `oca_gate1` | The agent proposes OCA repositories: Gate 1 shows them, only the one found for 20.0 can be added, Approve without the choice is refused; *Do not add* reaches build as a decision, leaves the client unchanged and is logged; *Add to the client* saves it to the client (named after the run), reaches build and review, is logged and in the run report; the next run starts with it and is not asked again |
+| `oca_gate1` | The agent proposes OCA repositories: Gate 1 shows them, only the one found for 20.0 can be added, Approve without the choice is refused; *Do not add* reaches build as a decision, leaves the client unchanged, is logged and emails no one; *Add to the client* saves it to the client (named after the run), emails the admins (before and after, who decided), reaches build and review, is logged and in the run report; the next run starts with it and is not asked again |
 | `oca_sync` | The weekly OCA sync run now: a repository a client uses that cannot be synced is emailed to the admins with the reason; nothing to report sends nothing; the webhook needs its token |
 | `drive` | Drive on without a folder ID, and with Google refusing: the gate still goes out, says why there is no copy, logs it, no attachment; the closing email says the same for the run report and attaches it as a web page. With `CA_DRIVE_ROOT` set and the credential connected: the draft is saved, linked, attached as Word (v1, then v2), the folder is kept and the decision names the Drive revision |
 

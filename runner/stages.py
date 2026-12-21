@@ -282,7 +282,8 @@ def make(h):
         oca = client_oca(p)
         library = oca_library(job, oca)
         with open(os.path.join(ws, "oca.json.tmp"), "w", encoding="utf-8") as fh:     # for the Gate 2 checks
-            json.dump({"series": ODOO_SERIES, "library": OCA_LIBRARY, "repos": oca}, fh)
+            json.dump({"series": ODOO_SERIES, "library": OCA_LIBRARY, "repos": oca,
+                       "edition": str(p.get("edition") or "community").lower()}, fh)
         os.replace(os.path.join(ws, "oca.json.tmp"), os.path.join(ws, "oca.json"))
         facts = {"ws": ws, "repo": os.path.join(ws, "repo"), "code_repo": code_repo, "token": code_token, "base": base,
                  "branch": f"run/{r['run_id']}", "module": state(ws).get("module", ""), "oca": oca,
@@ -359,6 +360,16 @@ def make(h):
             out.append(item)
         return out
 
+    def enterprise_rule(p):
+        """Enterprise clients: the runner has Odoo Community only, so Enterprise modules cannot be used or tested."""
+        if str(p.get("edition") or "").lower() != "enterprise":
+            return ""
+        return (f"\n## Odoo Enterprise\n\nThis client runs Odoo {ODOO_SERIES} Enterprise, but this workspace and the Gate 2 "
+                f"checks have Odoo {ODOO_SERIES} Community only ({ODOO_SOURCE}/addons/). Enterprise modules are not "
+                "here: they cannot be read, installed or tested, so do not depend on them or call their models. If "
+                "the spec needs an Enterprise feature, say so as an open point at analyse (what it needs, and what "
+                "could be built on Community instead) so the approver decides at Gate 1.\n")
+
     def write_claude_md(r, f):
         p = r["client_profile"]
         module = f["module"] or "<module>"
@@ -407,7 +418,7 @@ Prints JSON; every check must be ok.
   the source is the truth, not what earlier Odoo versions did.
 - Tests: odoo.tests.TransactionCase (or tagged HttpCase), in <module>/tests/, imported in tests/__init__.py.
 - Translatable user messages: self.env._("...") or _("...") with named placeholders.
-
+{enterprise_rule(p)}
 {oca_section(f)}"""
         with open(os.path.join(f["ws"], "CLAUDE.md"), "w", encoding="utf-8") as fh:
             fh.write(text)
