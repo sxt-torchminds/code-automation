@@ -1,11 +1,15 @@
 """
-The shared OCA library: read-only reference copies of OCA repositories, one folder per Odoo series.
+The shared reference library: read-only copies of OCA repositories (and, when configured, Odoo Enterprise), one folder
+per Odoo series (16.0, 20.0).
 
     /refs/oca-<series>/<repo>/          a shallow clone (--depth 1) of github.com/OCA/<repo>, branch <series>
     /refs/oca-<series>/manifest.json    what the library holds: per repository the commit, when it was synced, its
                                         modules (version, licence, depends, installable, Python packages) and the
                                         Python packages it needs; per repository that could not be synced, why
     /refs/oca-<series>/.lock            Gate 2 holds it shared while it installs; an update holds it exclusively
+
+    /refs/enterprise-<series>/enterprise/   Odoo Enterprise on the series branch (only when configured: it is private
+                                        and licensed; see "Enterprise" below), with its own manifest.json and .lock
 
 OCA code is public, so one copy serves every client. Which OCA modules a client's code may DEPEND on is a separate,
 per-client list (ca_clients.oca_repos in n8n): this library only makes the code available to read and to install.
@@ -22,8 +26,17 @@ Who runs it:
   - by hand:  python3 refs_sync.py sync partner-contact server-ux     python3 refs_sync.py status
 
 What is never done here: Python packages that OCA modules need (external_dependencies) are reported, not installed.
-A repository without a branch for the series (not ported yet) is reported, and the others go on.
+A repository without a branch for the series (not ported yet) is reported, and the others go on. Whether a package is
+installed can only be told for the series this image runs (ODOO_VERSION); for another series it is left open (null) and
+that series' Gate 2 sandbox checks it.
+
+Enterprise: Odoo Enterprise is not public. It is synced only when a read-only credential is given: a GitHub token in
+/run/odoo-enterprise/token (secrets/odoo-enterprise/token) for ODOO_ENTERPRISE_GIT_URL (default
+https://github.com/odoo/enterprise.git, or the company's own mirror). The token goes to git in the environment
+(an HTTP header), never in a URL, a file of the library or a log. Without it, Enterprise clients are checked with Odoo
+Community only, and the runner says so.
 """
+import base64
 import ast
 import fcntl
 import json
@@ -38,7 +51,12 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-SERIES = os.environ.get("ODOO_VERSION", "20.0")
+SERIES = os.environ.get("ODOO_VERSION", "20.0")             # the series this image runs (its Python is that Odoo's)
+# The Odoo series the framework supports: one OCA library (and Enterprise copy) per series.
+SUPPORTED_SERIES = [x.strip() for x in os.environ.get("ODOO_SERIES_SUPPORTED", "20.0,16.0").split(",") if x.strip()]
+ENTERPRISE_GIT_URL = os.environ.get("ODOO_ENTERPRISE_GIT_URL", "").strip()
+ENTERPRISE_DEFAULT_URL = "https://github.com/odoo/enterprise.git"
+ENTERPRISE_TOKEN_FILE = os.environ.get("ODOO_ENTERPRISE_TOKEN_FILE", "/run/odoo-enterprise/token")
 REFS_DIR = os.environ.get("REFS_DIR", "/refs")
 # Where OCA repositories come from. Tests point this at local git repositories (file://...).
 OCA_GIT_URL = os.environ.get("OCA_GIT_URL", "https://github.com/OCA/{repo}.git")
@@ -62,6 +80,37 @@ def log(event, **fields):
 def library(series=None, root=None):
     """The folder of one series' OCA library, e.g. /refs/oca-20.0."""
     return os.path.join(root or REFS_DIR, f"oca-{series or SERIES}")
+
+
+def enterprise_library(series=None, root=None):
+    """The folder of one series' Enterprise copy, e.g. /refs/enterprise-16.0 (the modules are in .../enterprise/)."""
+    return os.path.join(root or REFS_DIR, f"enterprise-{series or SERIES}")
+
+
+def enterprise_source():
+    """(url, token) of Odoo Enterprise, or ("", "") when it is not configured. Never logs the token."""
+    token = ""
+    try:
+        with open(ENTERPRISE_TOKEN_FILE, encoding="utf-8-sig") as f:
+            token = f.read().strip()
+    except OSError:
+        pass
+    url = ENTERPRISE_GIT_URL or (ENTERPRISE_DEFAULT_URL if token else "")
+    return url, token
+
+
+def auth_env(token):
+    """git configuration in the environment: the token as an HTTP header (never in a URL or on the command line)."""
+    if not token:
+        return {}
+    basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+    return {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "http.extraHeader",
+            "GIT_CONFIG_VALUE_0": f"Authorization: Basic {basic}"}
+
+
+def safe_url(url):
+    """A URL without any user or password in it, to show."""
+    return re.sub(r"//[^/@]*@", "//", str(url))
 
 
 def repo_list(value):
@@ -140,9 +189,10 @@ def python_installed(spec):
         return False
 
 
-def scan_repo(path):
+def scan_repo(path, series=None):
     """The modules of one repository folder: {module: {name, summary, version, license, depends, installable,
-    python}}, and the Python packages they need: [{requirement, modules, installed}]."""
+    python}}, and the Python packages they need: [{requirement, modules, installed}] (installed: null for a series
+    this image does not run: that series' Gate 2 sandbox decides)."""
     modules, packages = {}, {}
     for name in sorted(os.listdir(path)):
         full = os.path.join(path, name)
@@ -158,16 +208,18 @@ def scan_repo(path):
                          "installable": data.get("installable", True) is not False, "python": python}
         for p in python:
             packages.setdefault(p, []).append(name)
-    return modules, [{"requirement": p, "modules": m, "installed": python_installed(p)} for p, m in sorted(packages.items())]
+    here = (series or SERIES) == SERIES
+    return modules, [{"requirement": p, "modules": m, "installed": python_installed(p) if here else None}
+                     for p, m in sorted(packages.items())]
 
 
 # ---------------------------------------------------------------- git
 
-def git(args, cwd=None, timeout=GIT_TIMEOUT):
+def git(args, cwd=None, timeout=GIT_TIMEOUT, token=""):
     """One git command with hooks off and no prompt. Returns (code, output)."""
     env = {k: os.environ[k] for k in ("PATH", "HOME", "LANG", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY",
                                       "http_proxy", "NO_PROXY", "no_proxy") if k in os.environ}
-    env.update(GIT_TERMINAL_PROMPT="0", GIT_ASKPASS="/bin/true", HOME=env.get("HOME", "/tmp"))
+    env.update(GIT_TERMINAL_PROMPT="0", GIT_ASKPASS="/bin/true", HOME=env.get("HOME", "/tmp"), **auth_env(token))
     cmd = ["git", "-c", "core.hooksPath=/dev/null", "-c", "advice.detachedHead=false",
            "-c", "credential.helper=", *args]
     try:
@@ -177,26 +229,34 @@ def git(args, cwd=None, timeout=GIT_TIMEOUT):
         return -1, f"git {args[0]} took longer than {timeout} seconds"
 
 
-def plain_git_error(text):
+def plain_git_error(text, enterprise=False):
     """Why git could not reach the repository, in plain words."""
     t = text.lower()
+    if enterprise and ("authentication" in t or "401" in t or "403" in t or "not found" in t
+                       or "could not read" in t or "terminal prompts disabled" in t):
+        return ("the Odoo Enterprise repository could not be read with the token in secrets/odoo-enterprise/token: "
+                "check that it is valid and has read access to " + safe_url(ENTERPRISE_GIT_URL or ENTERPRISE_DEFAULT_URL))
     if "could not resolve" in t or "failed to connect" in t or "timed out" in t or "longer than" in t \
             or "proxy" in t or "403" in t or "unable to access" in t and "not found" not in t:
         return f"GitHub could not be reached ({text.splitlines()[-1][:200] if text else 'no answer'})"
-    return "the repository does not exist on GitHub under OCA"
+    return "the Odoo Enterprise repository was not found" if enterprise else "the repository does not exist on GitHub under OCA"
 
 
-def remote_branch(repo, series=None):
-    """Is github.com/OCA/<repo> there, with a branch for this series? Returns {repo, exists, branch, commit, problem}."""
+def remote_branch(repo, series=None, url=None, token=""):
+    """Is github.com/OCA/<repo> (or the given url) there, with a branch for this series? Returns {repo, exists, branch,
+    commit, problem}."""
     series = series or SERIES
-    url = OCA_GIT_URL.format(repo=repo)
-    code, out = git(["ls-remote", "--heads", url, series], timeout=60)
+    enterprise = url is not None
+    url = url or OCA_GIT_URL.format(repo=repo)
+    code, out = git(["ls-remote", "--heads", url, series], timeout=60, token=token)
     if code != 0:
-        return {"repo": repo, "exists": False, "branch": False, "commit": None, "problem": plain_git_error(out)}
+        return {"repo": repo, "exists": False, "branch": False, "commit": None,
+                "problem": plain_git_error(out, enterprise)}
     line = next((x for x in out.splitlines() if x.endswith(f"refs/heads/{series}")), "")
     if not line:
         return {"repo": repo, "exists": True, "branch": False, "commit": None,
-                "problem": f"OCA/{repo} has no {series} branch yet: its modules are not ported to Odoo {series}"}
+                "problem": (f"Odoo Enterprise has no {series} branch at {safe_url(url)}" if enterprise else
+                            f"OCA/{repo} has no {series} branch yet: its modules are not ported to Odoo {series}")}
     return {"repo": repo, "exists": True, "branch": True, "commit": line.split()[0], "problem": ""}
 
 
@@ -220,18 +280,22 @@ def file_lock(path, exclusive, wait=LOCK_WAIT):
         os.close(fd)
 
 
-def sync_repo(repo, lib, series):
-    """Clones or updates one repository. Returns (manifest entry, changed)."""
-    check = remote_branch(repo, series)
+def sync_repo(repo, lib, series, url=None, token=""):
+    """Clones or updates one repository (an OCA one, or with url the Enterprise one). Returns (manifest entry,
+    changed)."""
+    enterprise = url is not None
+    check = remote_branch(repo, series, url, token)
     if not check["branch"]:
         raise RuntimeError(check["problem"])
     path = os.path.join(lib, repo)
-    url = OCA_GIT_URL.format(repo=repo)
+    url = url or OCA_GIT_URL.format(repo=repo)
     if os.path.isdir(os.path.join(path, ".git")):
         before = git(["rev-parse", "HEAD"], cwd=path)[1]
-        code, out = git(["fetch", "-q", "--depth", "1", "origin", f"+refs/heads/{series}:refs/remotes/origin/{series}"], cwd=path)
+        git(["remote", "set-url", "origin", url], cwd=path)
+        code, out = git(["fetch", "-q", "--depth", "1", "origin", f"+refs/heads/{series}:refs/remotes/origin/{series}"],
+                        cwd=path, token=token)
         if code != 0:
-            raise RuntimeError(f"the update could not be fetched: {plain_git_error(out)}")
+            raise RuntimeError(f"the update could not be fetched: {plain_git_error(out, enterprise)}")
         target = git(["rev-parse", f"origin/{series}"], cwd=path)[1]
         changed = target != before
         if changed:
@@ -243,23 +307,24 @@ def sync_repo(repo, lib, series):
     else:
         tmp = os.path.join(lib, f".incoming-{repo}")
         shutil.rmtree(tmp, ignore_errors=True)
-        code, out = git(["clone", "-q", "--depth", "1", "--single-branch", "--branch", series, "--no-tags", url, tmp])
+        code, out = git(["clone", "-q", "--depth", "1", "--single-branch", "--branch", series, "--no-tags", url, tmp],
+                        token=token)
         if code != 0:
             shutil.rmtree(tmp, ignore_errors=True)
-            raise RuntimeError(f"the clone failed: {plain_git_error(out)}")
+            raise RuntimeError(f"the clone failed: {plain_git_error(out, enterprise)}")
         if os.path.exists(path):                     # a leftover without .git: replace it whole
             shutil.rmtree(path)
         os.rename(tmp, path)                         # the folder appears complete, never half-cloned
         changed = True
     commit = git(["rev-parse", "HEAD"], cwd=path)[1]
-    modules, packages = scan_repo(path)
+    modules, packages = scan_repo(path, series)
     requirements = []
     try:
         with open(os.path.join(path, "requirements.txt"), encoding="utf-8") as f:
             requirements = [x.strip() for x in f if x.strip() and not x.lstrip().startswith("#")]
     except OSError:
         pass
-    return {"status": "ok", "commit": commit, "branch": series, "url": url.replace(".git", ""), "synced_at": now_iso(),
+    return {"status": "ok", "commit": commit, "branch": series, "url": safe_url(url).replace(".git", ""), "synced_at": now_iso(),
             "modules": modules, "python_packages": packages, "requirements_txt": requirements[:100],
             "problem": ""}, changed
 
@@ -271,15 +336,18 @@ def write_manifest(lib, data):
     os.replace(tmp, os.path.join(lib, "manifest.json"))
 
 
-def sync(repos=(), all_present=False, series=None, root=None, probe=False, prune=False):
+def sync(repos=(), all_present=False, series=None, root=None, probe=False, prune=False, enterprise=False):
     """Brings the listed repositories (plus the reference list, plus with all_present every one already there) up to
     date. One repository failing never stops the others.
     probe: only trying (an agent's proposal): a repository that cannot be fetched is reported, not remembered as a
            problem of the library. prune: repos is the complete list in use (the weekly sync): problems remembered for
-           any other repository are forgotten. Returns the report:
+           any other repository are forgotten. enterprise: also bring this series' Odoo Enterprise copy up to date
+           (when configured). Returns the report:
         {series, synced_at, synced: {repo: {commit, changed, modules}}, problems: {repo: reason}, python_packages:
-         [{repo, requirement, modules, installed}]}"""
+         [{repo, requirement, modules, installed}], enterprise: {configured, commit, changed, modules, problem}}"""
     series = series or SERIES
+    if series not in SUPPORTED_SERIES:
+        raise ValueError(f"Odoo {series} is not supported (supported: {', '.join(SUPPORTED_SERIES)})")
     lib = library(series, root)
     with SYNC_LOCK:
         os.makedirs(lib, exist_ok=True)
@@ -317,7 +385,41 @@ def sync(repos=(), all_present=False, series=None, root=None, probe=False, prune
                 log("oca_problem_forgotten", repo=repo, reason="no client uses it any more")
         data.update(series=series, library=lib, synced_at=report["synced_at"])
         write_manifest(lib, data)
+        if enterprise:
+            report["enterprise"] = sync_enterprise(series, root)
         return report
+
+
+def sync_enterprise(series, root=None):
+    """Brings one series' Odoo Enterprise copy up to date (call with SYNC_LOCK held). Returns {configured, commit,
+    changed, modules, problem}; a failure keeps the copy already there."""
+    url, token = enterprise_source()
+    if not url:
+        return {"configured": False, "problem": "not configured: no token in secrets/odoo-enterprise/token"}
+    lib = enterprise_library(series, root)
+    os.makedirs(lib, exist_ok=True)
+    open(os.path.join(lib, ".lock"), "a").close()
+    data = read_manifest(lib)
+    started = time.monotonic()
+    try:
+        entry, changed = sync_repo("enterprise", lib, series, url=url, token=token)
+        data["repos"]["enterprise"] = entry
+        data["problems"].pop("enterprise", None)
+        out = {"configured": True, "commit": entry["commit"], "changed": changed, "problem": "",
+               "modules": sum(1 for m in entry["modules"].values() if m["installable"])}
+        log("enterprise_synced", series=series, commit=entry["commit"][:12], changed=changed, modules=out["modules"],
+            seconds=round(time.monotonic() - started, 1))
+    except (RuntimeError, TimeoutError, OSError) as e:
+        reason = str(e)[:500]
+        data["problems"]["enterprise"] = {"reason": reason, "at": now_iso()}
+        if "enterprise" in data["repos"]:
+            data["repos"]["enterprise"]["problem"] = reason
+        out = {"configured": True, "commit": (data["repos"].get("enterprise") or {}).get("commit"), "changed": False,
+               "modules": 0, "problem": reason}
+        log("enterprise_not_synced", series=series, reason=reason)
+    data.update(series=series, library=lib, synced_at=now_iso())
+    write_manifest(lib, data)
+    return out
 
 
 # ---------------------------------------------------------------- the service (oca-sync)
@@ -333,11 +435,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/health":
-            lib = library()
-            return self.reply(200, {"ok": os.access(REFS_DIR, os.W_OK), "series": SERIES, "library": lib,
+            return self.reply(200, {"ok": os.access(REFS_DIR, os.W_OK), "series": SUPPORTED_SERIES,
+                                    "library": REFS_DIR, "enterprise_configured": bool(enterprise_source()[0]),
                                     "busy": SYNC_LOCK.locked()})
-        if self.path == "/status":
-            return self.reply(200, read_manifest())
+        if self.path.startswith("/status"):
+            series = (re.search(r"[?&]series=([0-9.]+)", self.path) or [None, SERIES])[1]
+            return self.reply(200, read_manifest(library(series)))
         self.reply(404, {"error": "not found"})
 
     def do_POST(self):
@@ -351,11 +454,15 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(body, dict):
             return self.reply(400, {"error": "body must be a JSON object"})
         all_present = body.get("all") is True
-        flags = {"probe": body.get("probe") is True, "prune": body.get("prune") is True}
+        series = str(body.get("series") or SERIES)
+        if series not in SUPPORTED_SERIES:
+            return self.reply(400, {"error": f"Odoo {series} is not supported (supported: {', '.join(SUPPORTED_SERIES)})"})
+        flags = {"probe": body.get("probe") is True, "prune": body.get("prune") is True,
+                 "enterprise": body.get("enterprise") is True, "series": series}
         log("oca_sync_requested", repos=repos, all=all_present, wait=body.get("wait", True) is not False, **flags)
         if body.get("wait", True) is False:
             threading.Thread(target=sync, args=(repos, all_present), kwargs=flags, daemon=True).start()
-            return self.reply(202, {"accepted": True, "repos": repos, "all": all_present})
+            return self.reply(202, {"accepted": True, "repos": repos, "all": all_present, "series": series})
         self.reply(200, sync(repos, all_present, **flags))
 
     def log_message(self, *args):
@@ -365,7 +472,8 @@ class Handler(BaseHTTPRequestHandler):
 def serve():
     if not os.access(REFS_DIR, os.W_OK):
         log("refs_not_writable", path=REFS_DIR, hint="the refs volume must be mounted read-write in oca-sync only")
-    log("started", port=PORT, library=library(), reference_repos=reference_repos())
+    log("started", port=PORT, library=REFS_DIR, series=SUPPORTED_SERIES, reference_repos=reference_repos(),
+        enterprise_configured=bool(enterprise_source()[0]))
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
 
 

@@ -1,18 +1,24 @@
 # OCA and Odoo versions: open points
 
-Today: real runs build and test on **Odoo 20.0 only**. The OCA library holds the **latest `20.0` branch** of each repository
-(`/refs/oca-20.0/`, Docker volume `code-automation_refs`); the commit used is recorded in the PR and the run report.
+Today: real runs build and test on **Odoo 16.0 and 20.0, Community and Enterprise**, each on its own Odoo source and
+Gate 2 sandbox. The OCA library holds the **latest branch of each version** (`/refs/oca-16.0/`, `/refs/oca-20.0/`, Docker
+volume `code-automation_refs`); the commit used is recorded in the PR and the run report.
 
 ## Problems
 
-1. **Not pinned to production.** Gate 2 tests against the latest OCA 20.0, but a client may run an older OCA commit in
-   production. A change can pass here and behave differently there.
+1. **Not pinned to production.** Gate 2 tests against the latest OCA commit of the client's version, but a client may
+   run an older OCA commit in production (the same holds for Odoo itself and Enterprise: the image or branch is the
+   latest, not the client's exact build). A change can pass here and behave differently there.
 2. **The library can move during a run.** The weekly or start-up sync can update a repository between analyse and
    build, so stages of one run may see different OCA code.
 3. **Python packages are not installed.** An OCA module needing a package the runner image lacks cannot be used; it is
    only reported.
 4. ~~**The form offers 16.0 to 20.0.**~~ **Fixed:** the form and the API accept only the versions the runner builds
-   (20.0 for now) and say why.
+   (16.0 and 20.0) and say why.
+5. **Odoo 16.0 is past Odoo's support window.** Its official image (Debian 11) is no longer updated; the sandbox has no
+   internet and no secret, but clients on 16.0 should plan an upgrade.
+6. **Real Odoo Enterprise is untested here.** The Enterprise path is tested with a stand-in repository; it needs a
+   company token (`secrets/odoo-enterprise/token`) to fetch the real one.
 
 ## Fixes (in this order)
 
@@ -30,10 +36,11 @@ Today: real runs build and test on **Odoo 20.0 only**. The OCA library holds the
 ## Related, fixed
 
 - Gate 1 adding an OCA repository now emails the admins (before and after, the run, who decided).
-- Enterprise clients: the agent is told Enterprise modules are not available (Community only); Gate 2 says an unknown
-  dependency may be an Enterprise module it cannot install.
+- Odoo 16.0 and Enterprise added: per-version source, sandbox, OCA library and agent rules; Enterprise per version
+  when a token is given (otherwise Community only, said plainly); a Community client may not depend on Enterprise.
 
 ## Not affected
 
 - A client without OCA repositories behaves as today.
-- Another Odoo version is added the same way: a runner image for it and `/refs/oca-<version>/`.
+- Another Odoo version is added the same way: its source in the runner image, a sandbox, an entry in
+  `runner/stages.py` `ODOO_VERSIONS` and `n8n/build_workflows.py` `ODOO_VERSIONS`; the library paths follow.

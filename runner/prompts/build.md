@@ -6,8 +6,9 @@ branch that is already checked out. Work tests first:
 1. Write the tests for every acceptance criterion in <module>/tests/ (test_ac1_..., with the AC ID in the test
    name or docstring), and import them in tests/__init__.py.
 2. Write the module: __manifest__.py (version starting with the Odoo series from CLAUDE.md, a licence, the
-   dependencies, every data file listed), models, views, security (security/ir.access.csv for every new model:
-   Odoo 20 has no ir.model.access.csv; the format is in CLAUDE.md).
+   dependencies, every data file listed), models, views, security (access rights for every new model, in the
+   file and format CLAUDE.md gives for this Odoo version: Odoo 20 uses security/ir.access.csv, Odoo 16
+   security/ir.model.access.csv).
 3. Run the Gate 2 checks (command in CLAUDE.md) and fix what fails. Use the quick form (--skip-install) while
    you write, and the full form to finish. Stop after five full runs that still fail.
 

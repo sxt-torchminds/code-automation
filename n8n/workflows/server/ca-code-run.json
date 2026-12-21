@@ -3994,7 +3994,7 @@
         "genericAuthType": "httpHeaderAuth",
         "sendBody": true,
         "specifyBody": "json",
-        "jsonBody": "={{ JSON.stringify({ repos: $('Add the approved OCA repositories').first().json.added, wait: false, ...($('New run').first().json.mode === 'live' ? {} : { simulate: true }) }) }}",
+        "jsonBody": "={{ JSON.stringify({ repos: $('Add the approved OCA repositories').first().json.added, version: $('New run').first().json.version, wait: false, ...($('New run').first().json.mode === 'live' ? {} : { simulate: true }) }) }}",
         "options": {
           "timeout": 30000,
           "response": {

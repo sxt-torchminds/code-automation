@@ -62,8 +62,24 @@ PROMPTS_DIR = os.path.join(RUNNER_DIR, "prompts")
 PLAYBOOKS_DIR = os.path.join(RUNNER_DIR, "playbooks")
 CHECK_SCRIPT = os.path.join(RUNNER_DIR, "adapters", "odoo", "check.py")
 ODOO_SOURCE = os.environ.get("ODOO_SOURCE", "/usr/lib/python3/dist-packages/odoo")
-ODOO_SERIES = os.environ.get("ODOO_VERSION", "20.0")          # the Odoo the runner image (and Gate 2) runs
-OCA_LIBRARY = refs_sync.library(ODOO_SERIES)                   # /refs/oca-20.0, read-only here (tests change it)
+ODOO_SERIES = os.environ.get("ODOO_VERSION", "20.0")          # the Odoo this image runs (the default series)
+# The Odoo versions the framework builds and tests, Community and Enterprise alike: where the agent reads each one's
+# source (read-only, copied from the same pinned image its Gate 2 sandbox runs) and which sandbox installs its builds.
+ODOO_VERSIONS = {
+    "20.0": {"source": ODOO_SOURCE, "check_url_env": "ODOO_CHECK_URL"},
+    "16.0": {"source": os.environ.get("ODOO_SOURCE_16", "/opt/odoo/16.0/odoo"), "check_url_env": "ODOO_CHECK_URL_16"},
+}
+REFS_ROOT = refs_sync.REFS_DIR          # the shared library, read-only here: /refs/oca-<series>, /refs/enterprise-<series>
+
+
+def oca_library_path(series=None):
+    """One series' OCA library, e.g. /refs/oca-16.0 (tests change REFS_ROOT)."""
+    return refs_sync.library(series or ODOO_SERIES, REFS_ROOT)
+
+
+def enterprise_addons(series=None):
+    """One series' Odoo Enterprise modules, e.g. /refs/enterprise-16.0/enterprise (there only when configured)."""
+    return os.path.join(refs_sync.enterprise_library(series or ODOO_SERIES, REFS_ROOT), "enterprise")
 MAX_OCA_PROPOSALS = 5
 BOT_NAME, BOT_EMAIL = "code-automation", "code-automation@users.noreply.github.com"
 SECONDS_KEPT_FOR_RUNNER = 600      # of a stage's time limit: for git, the final Gate 2 run and the pull request
@@ -74,16 +90,19 @@ MODULE_NAME = re.compile(r"^[a-z][a-z0-9_]{1,62}$")
 # /run/secrets, the GitHub App key, the job store, another run's workspace, or OCA repositories the client does not
 # run); editing stays inside the code repository; the only commands are read-only git and the Gate 2 checks.
 # Everything else is refused without asking (--permission-mode dontAsk).
-def oca_dirs(repos):
+def oca_dirs(repos, series=None):
     """The library folders of the client's OCA repositories (the only OCA code the agent may read)."""
-    return [os.path.join(OCA_LIBRARY, r) for r in repos]
+    return [os.path.join(oca_library_path(series), r) for r in repos]
 
 
-def tools(stage, oca=()):
-    read = ["Read(./**)", f"Read(/{ODOO_SOURCE}/**)", "Glob(./**)", f"Glob(/{ODOO_SOURCE}/**)", "Grep(./**)",
-            f"Grep(/{ODOO_SOURCE}/**)", "Bash(git -C repo log:*)",
+def tools(stage, folders=()):
+    """folders: what the agent may read besides the workspace: the client's Odoo source first, then the client's OCA
+    repositories and (for an Enterprise client) Odoo Enterprise."""
+    source, *more = list(folders) or [ODOO_SOURCE]
+    read = ["Read(./**)", f"Read(/{source}/**)", "Glob(./**)", f"Glob(/{source}/**)", "Grep(./**)",
+            f"Grep(/{source}/**)", "Bash(git -C repo log:*)",
             "Bash(git -C repo show:*)", "Bash(git -C repo diff:*)", "Bash(git -C repo status:*)"]
-    for folder in oca_dirs(oca):
+    for folder in more:
         read += [f"Read(/{folder}/**)", f"Glob(/{folder}/**)", f"Grep(/{folder}/**)"]
     if stage in ("build", "review"):
         return read + ["Edit(./repo/**)", "Write(./repo/**)", f"Bash(python3 {CHECK_SCRIPT}:*)"]
@@ -122,14 +141,15 @@ SCHEMAS = {
 }
 
 
-def claude_argv(stage, prompt, system, kind, resume=None, oca=()):
-    """The Claude Code command line of one stage. oca: the client's OCA repositories (readable, nothing else of OCA)."""
+def claude_argv(stage, prompt, system, kind, resume=None, folders=()):
+    """The Claude Code command line of one stage. folders: what the agent may read besides the workspace (see tools):
+    the client's Odoo source, its own OCA repositories and, for an Enterprise client, Odoo Enterprise; nothing else."""
     argv = ["claude", "-p", "Read CLAUDE.md in the working directory first.\n\n" + prompt,
             "--output-format", "json", "--json-schema", json.dumps(SCHEMAS[stage]),
             "--max-budget-usd", f"{STAGE_BUDGET_USD[stage]:g}",
             "--permission-mode", "dontAsk", "--permission-prompts", "none",
-            "--append-system-prompt", system, "--add-dir", ODOO_SOURCE, *oca_dirs(oca),
-            "--allowedTools", *tools(stage, oca), "--disallowedTools", *DENIED]
+            "--append-system-prompt", system, "--add-dir", *(list(folders) or [ODOO_SOURCE]),
+            "--allowedTools", *tools(stage, folders), "--disallowedTools", *DENIED]
     if kind == "api_key":
         argv.insert(1, "--bare")       # no local hooks or settings: every run starts the same way
     argv += ["--model", STAGE_MODEL[stage], "--effort", STAGE_EFFORT[stage]]
@@ -262,9 +282,16 @@ def make(h):
         """The workspace for a stage: code repo, memory repo, spec copies and CLAUDE.md. Returns facts."""
         r = job["request"]
         p = r["client_profile"]
-        if str(p.get("version", "")) != ODOO_SERIES:
-            raise h.StageError(f"This runner tests on Odoo {ODOO_SERIES}, but client {r['client']} is on Odoo "
-                               f"{p.get('version')}. Use a runner built for that version.")
+        series = str(p.get("version", ""))
+        odoo = ODOO_VERSIONS.get(series)
+        if not odoo:
+            raise h.StageError(f"This runner builds and tests Odoo {' and '.join(ODOO_VERSIONS)}, but client {r['client']} "
+                               f"is on Odoo {p.get('version')}. Add that version to the runner first.")
+        if not os.path.isdir(odoo["source"]):
+            raise h.StageError(f"The Odoo {series} source is not in this runner image ({odoo['source']}): rebuild the "
+                               "runner image.")
+        if series != ODOO_SERIES and not os.environ.get(odoo["check_url_env"]):
+            raise h.StageError(f"No Gate 2 sandbox for Odoo {series}: {odoo['check_url_env']} is not set.")
         ws = workspace(r)
         code_repo, code_token = token_for(p["code_repo"], code_permissions)
         sync_repo(job, ws, p["code_repo"], code_token, "repo")
@@ -280,35 +307,61 @@ def make(h):
         os.makedirs(mem_path, exist_ok=True)
         spec_markdown(job, ws)
         oca = client_oca(p)
-        library = oca_library(job, oca)
+        library = oca_library(job, oca, series)
+        edition = "enterprise" if str(p.get("edition") or "").lower() == "enterprise" else "community"
+        ent = enterprise_copy(job, series, edition)
         with open(os.path.join(ws, "oca.json.tmp"), "w", encoding="utf-8") as fh:     # for the Gate 2 checks
-            json.dump({"series": ODOO_SERIES, "library": OCA_LIBRARY, "repos": oca,
-                       "edition": str(p.get("edition") or "community").lower()}, fh)
+            json.dump({"series": series, "library": oca_library_path(series), "repos": oca, "edition": edition,
+                       "enterprise": ent["path"]}, fh)
         os.replace(os.path.join(ws, "oca.json.tmp"), os.path.join(ws, "oca.json"))
+        enterprise = ent["path"] if edition == "enterprise" else ""
         facts = {"ws": ws, "repo": os.path.join(ws, "repo"), "code_repo": code_repo, "token": code_token, "base": base,
                  "branch": f"run/{r['run_id']}", "module": state(ws).get("module", ""), "oca": oca,
-                 "oca_library": library}
+                 "oca_library": library, "series": series, "source": odoo["source"], "edition": edition,
+                 "enterprise": enterprise, "enterprise_commit": ent["commit"] if enterprise else "",
+                 "enterprise_problem": ent["problem"],
+                 "folders": [odoo["source"], *oca_dirs(oca, series), *([enterprise] if enterprise else [])]}
         write_claude_md(r, facts)
         return facts
 
-    def oca_sync(repos, probe=False):
-        """Asks the OCA library service to fetch these repositories now (waits). Returns its report. probe: only trying
-        (a proposal), so a repository that cannot be fetched is not remembered as a problem of the library."""
-        h.log("oca_fetch", repos=repos, probe=probe)
-        report = h.oca_sync(repos, probe=probe) if probe else h.oca_sync(repos)
+    def oca_sync(repos, series, probe=False, enterprise=False):
+        """Asks the library service to fetch these OCA repositories (and with enterprise this series' Odoo Enterprise)
+        now, and waits. Returns its report. probe: only trying (a proposal), so a repository that cannot be fetched is
+        not remembered as a problem of the library."""
+        h.log("oca_fetch", repos=repos, series=series, probe=probe, enterprise=enterprise)
+        report = h.oca_sync(repos, probe=probe, series=series, enterprise=enterprise)
         return report if isinstance(report, dict) else {}
 
-    def oca_library(job, repos):
+    def enterprise_copy(job, series, edition):
+        """This series' Odoo Enterprise copy: {path, commit, problem}. path is empty when there is none (not configured,
+        or it cannot be fetched): then an Enterprise client is checked with Community only, and CLAUDE.md says so.
+        For an Enterprise client a missing copy is fetched now; a Community client never triggers a fetch."""
+        path = enterprise_addons(series)
+        manifest = lambda: refs_sync.read_manifest(os.path.dirname(path))      # noqa: E731
+        if not os.path.isdir(path) and edition == "enterprise":
+            report = oca_sync([], series, enterprise=True)
+            problem = (report.get("enterprise") or {}).get("problem") or report.get("error") or ""
+            if problem:
+                h.log("enterprise_unavailable", run_id=job["request"]["run_id"], series=series, reason=problem)
+        data = manifest()
+        if not os.path.isdir(path):
+            reason = (data["problems"].get("enterprise") or {}).get("reason") or "not configured"
+            return {"path": "", "commit": "", "problem": reason}
+        entry = data["repos"].get("enterprise") or {}
+        return {"path": path, "commit": entry.get("commit", ""), "problem": entry.get("problem", "")}
+
+    def oca_library(job, repos, series):
         """The client's OCA repositories as the library holds them ({repo: manifest entry}). One that is missing is
         fetched now; one that cannot be fetched stops the stage with the reason (before Claude is called)."""
         if not repos:
             return {}
-        data = refs_sync.read_manifest(OCA_LIBRARY)
-        here = lambda name: name in data["repos"] and os.path.isdir(os.path.join(OCA_LIBRARY, name))   # noqa: E731
+        lib = oca_library_path(series)
+        data = refs_sync.read_manifest(lib)
+        here = lambda name: name in data["repos"] and os.path.isdir(os.path.join(lib, name))   # noqa: E731
         missing = [name for name in repos if not here(name)]
         if missing:
-            report = oca_sync(missing)
-            data = refs_sync.read_manifest(OCA_LIBRARY)
+            report = oca_sync(missing, series)
+            data = refs_sync.read_manifest(lib)
             still = [name for name in missing if not here(name)]
             if still:
                 why = {name: (report.get("problems") or {}).get(name) or (data["problems"].get(name) or {}).get("reason")
@@ -321,7 +374,7 @@ def make(h):
                        "choose another one, then start the stage again."), retryable)
         return {name: data["repos"][name] for name in repos}
 
-    def verify_proposals(job, proposals, client):
+    def verify_proposals(job, proposals, client, series):
         """The OCA repositories the agent proposes (not the client's yet): each is fetched into the library and its
         modules looked up, so the approver sees at Gate 1 whether the proposal can work on this series."""
         out, seen = [], set()
@@ -338,8 +391,8 @@ def make(h):
             item = {"repo": repo, "modules": modules, "reason": str(p.get("reason", ""))[:1500],
                     "fallback": str(p.get("fallback", ""))[:1500], "verified": False, "commit": "", "licenses": {},
                     "problem": ""}
-            report = oca_sync([repo], probe=True)
-            entry = refs_sync.read_manifest(OCA_LIBRARY)["repos"].get(repo)
+            report = oca_sync([repo], series, probe=True)
+            entry = refs_sync.read_manifest(oca_library_path(series))["repos"].get(repo)
             if not entry:
                 item["problem"] = (report.get("problems") or {}).get(repo) or report.get("error") or "could not be fetched"
             else:
@@ -352,23 +405,63 @@ def make(h):
                     item["problem"] = "the proposal names no module"
                 elif absent or unported:
                     item["problem"] = "; ".join(
-                        ([f"not in OCA/{repo} on {ODOO_SERIES}: {', '.join(absent)}"] if absent else [])
-                        + ([f"not installable on {ODOO_SERIES} yet: {', '.join(unported)}"] if unported else []))
+                        ([f"not in OCA/{repo} on {series}: {', '.join(absent)}"] if absent else [])
+                        + ([f"not installable on {series} yet: {', '.join(unported)}"] if unported else []))
                 else:
                     item["verified"] = True
             h.log("oca_proposal_checked", run_id=job["request"]["run_id"], repo=repo, verified=item["verified"])
             out.append(item)
         return out
 
-    def enterprise_rule(p):
-        """Enterprise clients: the runner has Odoo Community only, so Enterprise modules cannot be used or tested."""
-        if str(p.get("edition") or "").lower() != "enterprise":
-            return ""
-        return (f"\n## Odoo Enterprise\n\nThis client runs Odoo {ODOO_SERIES} Enterprise, but this workspace and the Gate 2 "
-                f"checks have Odoo {ODOO_SERIES} Community only ({ODOO_SOURCE}/addons/). Enterprise modules are not "
-                "here: they cannot be read, installed or tested, so do not depend on them or call their models. If "
-                "the spec needs an Enterprise feature, say so as an open point at analyse (what it needs, and what "
-                "could be built on Community instead) so the approver decides at Gate 1.\n")
+    def enterprise_rule(f):
+        """What the agent must know about the client's edition: Community (never depend on Enterprise), Enterprise
+        with its source here (read-only, installed by Gate 2), or Enterprise without it (Community only here)."""
+        series = f["series"]
+        if f["edition"] != "enterprise":
+            return (f"- Edition: Community. Never depend on Odoo Enterprise modules (Gate 2 refuses them).\n")
+        if f["enterprise"]:
+            return (f"\n## Odoo Enterprise\n\nThis client runs Odoo {series} Enterprise. The Enterprise modules (branch "
+                    f"{series}, commit {f['enterprise_commit'][:12] or 'unknown'}) are read-only in {f['enterprise']}/. "
+                    "You may depend on the Enterprise modules the client uses in production: name each one in the "
+                    "technical spec. Gate 2 installs them with Odoo Community, as in production. Never copy or change "
+                    "Enterprise code: extend it the Odoo way (_inherit, view inheritance).\n")
+        return (f"\n## Odoo Enterprise\n\nThis client runs Odoo {series} Enterprise, but this workspace and the Gate 2 "
+                f"checks have Odoo {series} Community only ({f['source']}/addons/): the Enterprise source is not "
+                f"available here ({f['enterprise_problem'] or 'not configured'}). Enterprise modules are not here: they "
+                "cannot be read, installed or tested, so do not depend on them or call their models. If the spec needs "
+                "an Enterprise feature, say so as an open point at analyse (what it needs, and what could be built on "
+                "Community instead) so the approver decides at Gate 1.\n")
+
+    def odoo_rules(series, source):
+        """The rules that differ between the Odoo versions the framework supports (CLAUDE.md, "Odoo <series> rules")."""
+        if series == "16.0":
+            return f"""- List views use <tree> (Odoo 16 has no <list> view type). Conditional attributes use the domain
+  form: attrs="{{'invisible': [('state', '!=', 'draft')]}}" and states="draft,sent" (the Python-expression form
+  invisible="state != 'draft'" only arrived in Odoo 17: do not use it here).
+- Manifest version starts with 16.0. (for example 16.0.1.0.0); give a licence (LGPL-3 unless the client's memory says
+  otherwise).
+- Access rights: every new model needs lines in security/ir.model.access.csv, listed in the manifest's data. Columns:
+  id,name,model_id:id,group_id:id,perm_read,perm_write,perm_create,perm_unlink . model_id:id is model_ plus the model
+  name with dots as underscores (model_x_bank); a line without a group gives the access to everyone. Record rules are
+  ir.rule records in XML. Copy the format of {source}/addons/sale/security/ir.model.access.csv.
+- When unsure how Odoo 16.0 does something, read how a standard module in {source}/addons/ does it: the source is the
+  truth, not what later Odoo versions do.
+- Tests: odoo.tests.TransactionCase (or tagged HttpCase), in <module>/tests/, imported in tests/__init__.py.
+- Translatable user messages: from odoo import _ , then _("...") with %s or named placeholders (self.env._ does not
+  exist in Odoo 16)."""
+        return f"""- List views use <list>, not <tree> (since 18). No attrs= or states= in views (since 17): write
+  invisible="...", readonly="...", required="..." as Python expressions.
+- Manifest version starts with {series}. (for example {series}.1.0.0); give a licence (LGPL-3 unless the
+  client's memory says otherwise).
+- Access rights: Odoo {series} has no ir.model.access and no ir.rule (both replaced by ir.access). Every new
+  model needs lines in security/ir.access.csv, listed in the manifest's data. Columns:
+  id,name,model_id,group_id/id,operation,domain . model_id is the model's name (x.bank), operation a subset of
+  crud (r, cru, crud), domain optional (limits the records); a line without a group restricts everyone. Copy the
+  format of {source}/addons/account/security/ir.access.csv. Never write ir.model.access.csv.
+- When unsure how Odoo {series} does something, read how a standard module in {source}/addons/ does it:
+  the source is the truth, not what earlier Odoo versions did.
+- Tests: odoo.tests.TransactionCase (or tagged HttpCase), in <module>/tests/, imported in tests/__init__.py.
+- Translatable user messages: self.env._("...") or _("...") with named placeholders."""
 
     def write_claude_md(r, f):
         p = r["client_profile"]
@@ -387,7 +480,7 @@ def make(h):
 - repo/      the client's code repository {f['code_repo']}. Change files only inside repo/{module}/.
 - memory/    the client's approved memory: conventions and decisions to follow (client/, projects/, global/).
 - report/    technical spec drafts (ts_draft_v<n>.md), the approved spec (ts_approved.md), check logs.
-- Odoo {ODOO_SERIES} source, read-only: {ODOO_SOURCE} (standard modules in {ODOO_SOURCE}/addons/).
+- Odoo {f['series']} source, read-only: {f['source']} (standard modules in {f['source']}/addons/).
 
 ## Gate 2 checks
 
@@ -403,22 +496,10 @@ Prints JSON; every check must be ok.
     git -C repo diff origin/{f['base']}
     git -C repo log --oneline origin/{f['base']}..HEAD
 
-## Odoo {ODOO_SERIES} rules
+## Odoo {f['series']} rules
 
-- List views use <list>, not <tree> (since 18). No attrs= or states= in views (since 17): write
-  invisible="...", readonly="...", required="..." as Python expressions.
-- Manifest version starts with {ODOO_SERIES}. (for example {ODOO_SERIES}.1.0.0); give a licence (LGPL-3 unless the
-  client's memory says otherwise).
-- Access rights: Odoo {ODOO_SERIES} has no ir.model.access and no ir.rule (both replaced by ir.access). Every new
-  model needs lines in security/ir.access.csv, listed in the manifest's data. Columns:
-  id,name,model_id,group_id/id,operation,domain . model_id is the model's name (x.bank), operation a subset of
-  crud (r, cru, crud), domain optional (limits the records); a line without a group restricts everyone. Copy the
-  format of {ODOO_SOURCE}/addons/account/security/ir.access.csv. Never write ir.model.access.csv.
-- When unsure how Odoo {ODOO_SERIES} does something, read how a standard module in {ODOO_SOURCE}/addons/ does it:
-  the source is the truth, not what earlier Odoo versions did.
-- Tests: odoo.tests.TransactionCase (or tagged HttpCase), in <module>/tests/, imported in tests/__init__.py.
-- Translatable user messages: self.env._("...") or _("...") with named placeholders.
-{enterprise_rule(p)}
+{odoo_rules(f['series'], f['source'])}
+{enterprise_rule(f)}
 {oca_section(f)}"""
         with open(os.path.join(f["ws"], "CLAUDE.md"), "w", encoding="utf-8") as fh:
             fh.write(text)
@@ -430,34 +511,34 @@ Prints JSON; every check must be ok.
         catalogue = ""
         others = [r for r in refs_sync.reference_repos() if r not in f["oca"]]
         if others:
-            data = refs_sync.read_manifest(OCA_LIBRARY)["repos"]
+            data = refs_sync.read_manifest(oca_library_path(f["series"]))["repos"]
             listed = [f"- OCA/{r} ({(data.get(r) or {}).get('commit', '')[:12] or 'not synced yet'}):\n"
                       + oca_modules_text(data.get(r) or {}, limit=60) for r in others]
-            catalogue = ("\n\n### Other OCA modules ported to Odoo " + ODOO_SERIES + " (not this client's: propose, "
+            catalogue = ("\n\n### Other OCA modules ported to Odoo " + f["series"] + " (not this client's: propose, "
                          "never depend)\n\nNames only; their code is not readable in this run.\n\n" + "\n".join(listed))
         if not f["oca"]:
-            return (f"## OCA modules\n\nThis client runs no OCA repositories. Depend only on standard Odoo {ODOO_SERIES} "
+            return (f"## OCA modules\n\nThis client runs no OCA repositories. Depend only on standard Odoo {f['series']} "
                     f"modules and on modules in repo/: Gate 2 fails any other dependency.\n{propose}{catalogue}\n")
-        rows = "\n".join(f"| OCA/{name} | {(e.get('commit') or '')[:12]} | {os.path.join(OCA_LIBRARY, name)}/ |"
+        rows = "\n".join(f"| OCA/{name} | {(e.get('commit') or '')[:12]} | {os.path.join(oca_library_path(f['series']), name)}/ |"
                          for name, e in f["oca_library"].items())
         modules = "\n".join(f"- OCA/{name}:\n{oca_modules_text(e)}" for name, e in f["oca_library"].items())
         python = sorted({p["requirement"] for e in f["oca_library"].values() for p in e.get("python_packages") or []
-                         if not p.get("installed")})
+                         if p.get("installed") is False})
         return f"""## OCA modules (the client's own OCA repositories)
 
-The client runs these OCA repositories in production. Their source, on the {ODOO_SERIES} branch, is read-only here:
+The client runs these OCA repositories in production. Their source, on the {f['series']} branch, is read-only here:
 
 | Repository | Commit | Folder |
 |---|---|---|
 {rows}
 
-Modules ported to {ODOO_SERIES}:
+Modules ported to {f['series']}:
 {modules}
 
 Rules:
 - Before designing new code, check whether one of these modules already does it: read its code. Reuse it by putting it
   in the manifest's depends and extending it the Odoo way (_inherit, view inheritance); never copy its code.
-- Depend only on standard Odoo {ODOO_SERIES} modules, modules in repo/, and the OCA modules listed above. Gate 2 fails
+- Depend only on standard Odoo {f['series']} modules, modules in repo/, and the OCA modules listed above. Gate 2 fails
   any other dependency, and installs these OCA modules with yours (same commit as above).
 - The OCA folders are reference code: never change them.
 {propose}
@@ -495,15 +576,16 @@ Rules:
                     "inside the module, as the spec's fallback says.") for d in decided))
         return ("\n\n" + "\n\n".join(parts)) if parts else ""
 
-    def agent(job, stage, prompt, resume=None, oca=()):
-        """One headless Claude Code call. Returns (structured answer, session id, cost)."""
+    def agent(job, stage, prompt, f, resume=None):
+        """One headless Claude Code call, with what the client's facts allow it to read (f["folders"]) and the client's
+        Gate 2 sandbox. Returns (structured answer, session id, cost)."""
         r = job["request"]
         problems = stage_settings_errors()
         if problems:
             raise AgentFailed("The runner's model settings are wrong: " + "; ".join(problems), False)
         auth, kind = h.claude_auth()
-        env = {**h.base_env(), **auth, **check_env()}
-        argv = claude_argv(stage, prompt, instructions(r["category"], "system"), kind, resume, oca)
+        env = {**h.base_env(), **auth, **check_env(f["series"])}
+        argv = claude_argv(stage, prompt, instructions(r["category"], "system"), kind, resume, f["folders"])
         timeout = max(300, h.stage_timeout_seconds(r) - SECONDS_KEPT_FOR_RUNNER)
         h.log("agent_started", request_id=r["request_id"], stage=stage, resume=bool(resume),
               budget_usd=STAGE_BUDGET_USD[stage], model=STAGE_MODEL[stage], effort=STAGE_EFFORT[stage])
@@ -522,7 +604,7 @@ Rules:
             text = str(reply.get("result") or reply.get("subtype") or err.strip()[-300:])
             if resume and "no conversation found" in text.lower():
                 h.log("agent_session_missing", request_id=r["request_id"], session=resume)
-                return agent(job, stage, prompt, resume=None, oca=oca)
+                return agent(job, stage, prompt, f, resume=None)
             status = reply.get("api_error_status")
             retryable = status in (429, 500, 502, 503, 504, 529) or "overloaded" in text.lower()
             if reply.get("subtype") == "error_max_budget_usd":
@@ -547,17 +629,19 @@ Rules:
 
     # ------------------------------------------------------------ Gate 2 and the pull request
 
-    def check_env():
-        """Where the Gate 2 checks run: the sandbox (ODOO_CHECK_URL), or here when it is not set (development)."""
-        if os.environ.get("ODOO_CHECK_URL"):
-            return {"ODOO_CHECK_URL": os.environ["ODOO_CHECK_URL"], "ODOO_SERIES": ODOO_SERIES}
+    def check_env(series):
+        """Where the Gate 2 checks of this series run: its sandbox (ODOO_CHECK_URL for 20.0, ODOO_CHECK_URL_16 for
+        16.0), or here when this image's own series has none (development only)."""
+        url = os.environ.get(ODOO_VERSIONS[series]["check_url_env"])
+        if url:
+            return {"ODOO_CHECK_URL": url, "ODOO_SERIES": series}
         env = {k: os.environ[k] for k in ("ODOO_TEST_DB_HOST", "ODOO_TEST_DB_USER") if os.environ.get(k)}
         if h.db_password():
             env["PGPASSWORD"] = h.db_password()
-        return {**env, "ODOO_SERIES": ODOO_SERIES}
+        return {**env, "ODOO_SERIES": series}
 
     def run_checks(job, f, label):
-        env = {**h.base_env(), **check_env()}
+        env = {**h.base_env(), **check_env(f["series"])}
         argv = ["python3", CHECK_SCRIPT, "--repo", "repo", "--module", f["module"], "--ts", "report/ts_approved.md",
                 "--base", f"origin/{f['base']}", "--report", f"report/check-{label}.log"]
         code, out, err = h.run_process(job, argv, env, 1800, cwd=f["ws"])
@@ -566,24 +650,39 @@ Rules:
         except (ValueError, IndexError):
             raise h.StageError(f"The Gate 2 checks did not run: {(err or out).strip()[-400:]}")
         f["oca_used"] = (data.get("oca") or {}).get("dependencies") or []
+        f["enterprise_used"] = (data.get("enterprise") or {}).get("dependencies") or []
+        f["odoo_release"] = data.get("odoo") or ""
+        if f["odoo_release"] and not f["odoo_release"].startswith(f["series"]):     # never a wrong sandbox, silently
+            raise h.StageError(f"The Gate 2 checks for this Odoo {f['series']} client ran on Odoo "
+                             f"{f['odoo_release']}: the runner's sandbox settings are wrong ({ODOO_VERSIONS[f['series']]['check_url_env']}).")
         return data["checks"], data.get("files_changed", [])
 
     def oca_details(f):
         """The OCA modules the change depends on (from the judged Gate 2 run), for the result and the pull request."""
         deps = [{k: str(d.get(k, "")) if k != "direct" else bool(d.get(k)) for k in ("module", "repo", "commit", "license", "direct")}
                 for d in f.get("oca_used") or []]
-        return {"oca_dependencies": deps[:200]} if deps else {}
+        ent = [{"module": str(d.get("module", "")), "license": str(d.get("license", "")), "direct": bool(d.get("direct")),
+                "commit": f.get("enterprise_commit", "")} for d in f.get("enterprise_used") or []]
+        return {**({"oca_dependencies": deps[:200]} if deps else {}),
+                **({"enterprise_dependencies": ent[:200]} if ent else {}),
+                **({"odoo": f["odoo_release"]} if f.get("odoo_release") else {})}
 
     def oca_markdown(f):
+        ent = f.get("enterprise_used") or []
+        enterprise = ("## Odoo Enterprise dependencies\n\nThis module needs these Odoo Enterprise modules (Odoo "
+                      f"{f['series']} Enterprise, checked at commit `{f.get('enterprise_commit', '')[:12]}`); the client's "
+                      "Enterprise subscription covers them.\n\n| Module | How |\n|---|---|\n"
+                      + "\n".join(f"| `{d['module']}` | {'direct' if d.get('direct') else 'needed by another dependency'} |"
+                                  for d in ent) + "\n\n") if ent else ""
         deps = f.get("oca_used") or []
         if not deps:
-            return ""
+            return enterprise
         rows = "\n".join(f"| `{d['module']}` | OCA/{d['repo']} | `{d.get('commit', '')[:12]}` | {d.get('license') or '?'}"
                          f"{' (check the licence terms)' if str(d.get('license', '')).startswith('AGPL') else ''} | "
                          f"{'direct' if d.get('direct') else 'needed by another dependency'} |" for d in deps)
         return ("## OCA dependencies\n\nProduction must have these OCA modules installed from the same commits before this "
                 "module is installed.\n\n| Module | Repository | Commit | Licence | How |\n|---|---|---|---|---|\n"
-                + rows + "\n\n")
+                + rows + "\n\n") + enterprise
 
     def commit_and_push(job, f, message):
         """Commits every change in the repo to the run branch and pushes it. Returns the commit, or None."""
@@ -670,8 +769,8 @@ Rules:
         git(job, f["repo"], "checkout", "-q", "--detach", f"origin/{f['base']}")     # the base branch as it is now
         st = state(f["ws"])
         resume = st.get("sessions", {}).get("analyse") if (inp.get("answers") or inp.get("feedback")) else None
-        answer, session, cost = agent(job, "analyse", instructions(r["category"], "analyse") + from_people(inp), resume,
-                                      f["oca"])
+        answer, session, cost = agent(job, "analyse", instructions(r["category"], "analyse") + from_people(inp), f,
+                                      resume)
         state(f["ws"], sessions={**st.get("sessions", {}), "analyse": session})
         if answer["status"] == "needs_input":
             return asked(answer, session, cost)
@@ -684,7 +783,7 @@ Rules:
             fh.write(draft)
         state(f["ws"], module=module)
         category = answer.get("category") or {}
-        proposals = verify_proposals(job, answer.get("oca_proposals") or [], f["oca"])
+        proposals = verify_proposals(job, answer.get("oca_proposals") or [], f["oca"], f["series"])
         oca = ({"oca": {"repos": [{"repo": n, "commit": e.get("commit", "")} for n, e in f["oca_library"].items()],
                         "proposals": proposals}} if f["oca"] or proposals else {})
         return {"status": "done", "summary": answer["summary"], "session_id": session, "cost_usd": cost,
@@ -715,8 +814,8 @@ Rules:
         resume = st.get("sessions", {}).get("build") or inp.get("resume_session")
         attempt = st.get("builds", 0) + 1
         state(f["ws"], builds=attempt)
-        answer, session, cost = agent(job, "build", instructions(r["category"], "build") + from_people(inp), resume,
-                                      f["oca"])
+        answer, session, cost = agent(job, "build", instructions(r["category"], "build") + from_people(inp), f,
+                                      resume)
         state(f["ws"], sessions={**st.get("sessions", {}), "build": session})
         if answer["status"] == "needs_input":
             return asked(answer, session, cost)
@@ -742,8 +841,7 @@ Rules:
         inp = r.get("input") or {}
         f = prepare(job, {"contents": "write", "pull_requests": "write"})
         checkout_run_branch(job, f, create=False)
-        answer, session, cost = agent(job, "review", instructions(r["category"], "review") + from_people(inp),
-                                      oca=f["oca"])
+        answer, session, cost = agent(job, "review", instructions(r["category"], "review") + from_people(inp), f)
         if answer["status"] == "needs_input":
             return asked(answer, session, cost)
         report = (answer.get("report") or "").strip()
@@ -775,8 +873,7 @@ Rules:
         inp = r.get("input") or {}
         f = prepare(job, {"contents": "read"})
         git(job, f["repo"], "checkout", "-q", "--detach", f"origin/{f['base']}")
-        answer, session, cost = agent(job, "retro", instructions(r["category"], "retro") + from_people(inp),
-                                      oca=f["oca"])
+        answer, session, cost = agent(job, "retro", instructions(r["category"], "retro") + from_people(inp), f)
         if answer["status"] == "needs_input":
             return asked(answer, session, cost)
         seen, candidates = set(), []

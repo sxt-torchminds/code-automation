@@ -24,7 +24,7 @@ SLOTS = threading.BoundedSemaphore(int(os.environ.get("MAX_PARALLEL_CHECKS", "2"
 TIMEOUT = int(os.environ.get("CHECK_TIMEOUT_SECONDS", "1800"))
 PATH_FLAGS = ("--repo", "--ts", "--report")
 FLAGS = {"--repo", "--module", "--ts", "--base", "--report", "--skip-install"}
-KEEP_ENV = ("PATH", "HOME", "LANG", "LC_ALL", "TZ", "ODOO_RC", "ODOO_SERIES", "ODOO_TEST_DB_HOST", "ODOO_TEST_DB_USER",
+KEEP_ENV = ("PATH", "HOME", "LANG", "LC_ALL", "TZ", "ODOO_RC", "ODOO_SERIES", "ODOO_ADDONS", "ODOO_TEST_DB_HOST", "ODOO_TEST_DB_USER",
             "COVERAGE_NEEDED", "CHECK_INSTALL_TIMEOUT")
 
 
@@ -78,7 +78,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/health":
-            return self.reply(200, {"ok": True})
+            return self.reply(200, {"ok": True, "series": os.environ.get("ODOO_SERIES", "20.0")})
         self.reply(404, {"error": "not found"})
 
     def do_POST(self):

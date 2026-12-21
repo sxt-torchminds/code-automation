@@ -3,7 +3,34 @@
 A framework that turns an approved specification (FS and TS) into tested, reviewed code for Odoo, and later SAP.
 n8n runs the process, Claude Code does the engineering in a Docker "runner", and people approve at fixed gates.
 
-> Status: version 1 under construction (Odoo 20 Community, Enhancements and Reports, one pilot client).
+> Status: version 1 under construction (Odoo 16.0 and 20.0, Community and Enterprise; Enhancements and Reports; one
+> pilot client).
+
+## Odoo versions and editions
+
+Each client is registered with its Odoo version (16.0 or 20.0) and edition (Community or Enterprise). Everything a run
+uses follows that version:
+
+| | Odoo 20.0 | Odoo 16.0 |
+|---|---|---|
+| Odoo source the agent reads | the runner image (official `odoo:20.0`) | `/opt/odoo/16.0/odoo` in the runner image, from the official `odoo:16.0` |
+| Gate 2 (install, tests, coverage) | `odoo-check` sandbox, official `odoo:20.0` | `odoo-check-16` sandbox, official `odoo:16.0` |
+| OCA library | `/refs/oca-20.0/` (branch `20.0`) | `/refs/oca-16.0/` (branch `16.0`) |
+| Odoo Enterprise (optional) | `/refs/enterprise-20.0/` | `/refs/enterprise-16.0/` |
+| Rules in the agent's `CLAUDE.md` | `<list>`, `invisible="..."`, `security/ir.access.csv`, `self.env._` | `<tree>`, `attrs`/`states`, `security/ir.model.access.csv`, `from odoo import _` |
+
+Both images are pinned by digest. Gate 2 reports which Odoo it ran on, and the runner refuses the result if that is not
+the client's version.
+
+**Enterprise.** Odoo Enterprise is private and licensed, so it is fetched only when the company gives a read-only
+GitHub token (`secrets/odoo-enterprise/token`, see `secrets.example/README.md`); only the `oca-sync` service reads it.
+With it, an Enterprise client's modules may depend on Enterprise modules, and Gate 2 installs them as in production.
+Without it, Enterprise clients are built and checked with Community only, and the agent, Gate 2 and the *Client added*
+email say so. A Community client is never allowed to depend on an Enterprise module.
+
+**Odoo 16.0 support.** Odoo S.A. supports the three latest versions; 16.0 is past that window and its official Docker
+image (Debian 11) is no longer updated. The 16.0 sandbox has no internet and holds no secret, but plan the client's
+move to a supported version.
 
 ## How a run works
 
@@ -24,8 +51,8 @@ Every step is recorded in n8n data tables (`ca_runs`, `ca_run_events`, `ca_memor
 
 [OCA](https://github.com/OCA) publishes free Odoo modules. The framework uses them in two separate ways:
 
-- **Reference (read).** One shared, read-only copy of OCA repositories on the `20.0` branch, at `/refs/oca-20.0/<repo>/`
-  (Docker volume `refs`), with `manifest.json` naming the commit of each. The `oca-sync` service is the only one that
+- **Reference (read).** One shared, read-only copy of OCA repositories per Odoo version, on that version's branch, at
+  `/refs/oca-<version>/<repo>/` (Docker volume `refs`), with `manifest.json` naming the commit of each. The `oca-sync` service is the only one that
   writes it: at start-up, when a client or a Gate 1 decision needs a new repository, and every Monday (CA – scheduler).
   Python packages that OCA modules need are reported, never installed.
 - **Dependency (install).** Each client lists the OCA repositories it runs in production (`oca_repos` in `ca_clients`).
@@ -34,10 +61,9 @@ Every step is recorded in n8n data tables (`ca_runs`, `ca_run_events`, `ca_memor
 
 **Adding OCA repositories for a client:** on the *Add a client* form, or later with the *Change a client's OCA
 repositories* form (admins; the API action `set_oca`). Each repository is checked on GitHub (it exists under OCA and
-has a `20.0` branch) before it is saved, and the library fetches it at once. During a run the agent may also propose a
+has a branch for the client's Odoo version) before it is saved, and the library fetches it at once. During a run the agent may also propose a
 repository the client does not run; the approver decides at Gate 1 (*Add to the client* or *Do not add*). A client
-without OCA repositories works exactly as before. Paths are per Odoo version, so another version can be added the same
-way. Details: `runner/README.md` ("OCA") and `n8n/README.md` ("OCA").
+without OCA repositories works exactly as before. Details: `runner/README.md` ("OCA") and `n8n/README.md` ("OCA").
 
 ## Repository layout
 

@@ -1,5 +1,6 @@
 # syntax=docker/dockerfile:1
-# Runner image: Odoo 20 (the exact image the Gate 2 checks run against) + Claude Code + git + GitHub CLI.
+# Runner image: Odoo 20 (the exact image the Odoo 20 Gate 2 checks run against) + Claude Code + git + GitHub CLI,
+# plus the Odoo 16 source (read-only, for the agent) from the same pinned image the Odoo 16 sandbox runs.
 # Build context = repository root (see docker-compose.yml).
 # Every base image and tool version is pinned: change a pin only on purpose, then re-run the self-test.
 
@@ -8,7 +9,10 @@ FROM node:22-bookworm-slim@sha256:bb1bfa8eeb0ecbb463fc52f1b689d147b73f53cc57ab6c
 ARG CLAUDE_CODE_VERSION=2.1.351
 RUN npm install -g @anthropic-ai/claude-code@${CLAUDE_CODE_VERSION} && npm cache clean --force
 
-# ---- Stage 2: the runner ----
+# ---- Stage 2: the Odoo 16.0 source, from the image the Odoo 16 Gate 2 sandbox runs (runner/Dockerfile.gate2-16) ----
+FROM odoo:16.0@sha256:0f36a5002a200bb1649771c2cb9403ca5392d7ac4bb23f9ad500b339df3f5a3a AS odoo16
+
+# ---- Stage 3: the runner ----
 FROM odoo:20.0@sha256:6db78f0b6876775dca62bd693b847e589b0c6b9c49ff5dea3a805c0f614d0655
 
 USER root
@@ -40,6 +44,9 @@ RUN python3 -m venv /opt/venvs/pre-commit \
  && /opt/venvs/coverage/bin/pip install --no-cache-dir coverage==7.18.0 \
  && ln -s /opt/venvs/pre-commit/bin/pre-commit /usr/local/bin/pre-commit \
  && ln -s /opt/venvs/coverage/bin/coverage /usr/local/bin/coverage
+
+# The Odoo 16.0 source the agent reads for Odoo 16 clients (never run here: Odoo 16 builds run in odoo-check-16)
+COPY --from=odoo16 /usr/lib/python3/dist-packages/odoo /opt/odoo/16.0/odoo
 
 # Node.js + Claude Code from stage 1
 COPY --from=node /usr/local/bin/node /usr/local/bin/node

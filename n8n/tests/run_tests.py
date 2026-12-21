@@ -842,7 +842,7 @@ def t_form():
         check(add["parameters"]["authentication"] == "n8nUserAuth", f"{target}: Add a client form is open to anyone")
         versions = [o["option"] for f in add["parameters"]["formFields"]["values"] if f["fieldName"] == "version"
                     for o in f["fieldOptions"]["values"]]
-        check(versions == ["20.0"], f"{target}: the Add a client form offers Odoo {versions}, but the runner builds 20.0 only")
+        check(versions == ["20.0", "16.0"], f"{target}: the Add a client form offers Odoo {versions}, not the runner's 20.0 and 16.0")
         check(not any("token" in f["fieldName"] or f["fieldType"] == "password" for f in add["parameters"]["formFields"]["values"]),
               f"{target}: Add a client form asks for a secret")
     # the deployed intake form lists the registered clients (written from ca_clients)
@@ -894,7 +894,7 @@ def t_clients():
             "memory_repo": f"https://github.com/test-owner/memory-{key}.git", "default_branch": "develop",
             "version": "20.0", "edition": "Enterprise", "actor": "admin@code-automation.test"}
     code, text = admin({**good, "version": "17.0", "simulate": "ok"})
-    check(code == 400 and "Odoo version must be 20.0: the runner builds and tests on this version only for now" in text,
+    check(code == 400 and "Odoo version must be 20.0 or 16.0: the runner builds and tests on these versions only for now" in text,
           f"a version the runner cannot build: {code} {text[:300]}")
     pilot = rows("ca_clients", client="pilot")[0]
     code, text = admin({**good, "client": "pilot"})
@@ -914,7 +914,10 @@ def t_clients():
               and row["edition"] == "enterprise" and row["added_by"] == "admin@code-automation.test", f"saved row: {row}")
         check(f"Test client {key} ({key})" in intake_options(), "the intake form does not list the new client")
         mail = [m for m in client_mails(key) if "Client added" in m["Subject"]]
-        check(mail and "Simulated" in strip(mail_html(mail[-1])), "no 'Client added' email")
+        text = strip(mail_html(mail[-1])) if mail else ""
+        check("Simulated" in text, "no 'Client added' email")
+        check("Odoo Enterprise for the checks Not available" in text and "checked with Odoo Community only" in text
+              and "secrets/odoo-enterprise/token" in text, f"the Enterprise client's email: {text[:600]}")
         code, text = admin({**good, "simulate": "ok"})
         check(code == 409, f"adding the same client twice answered {code}")
         run = start("sim-pass", "First run of a new client", client=key)
@@ -967,7 +970,7 @@ def t_oca_client():
         code, text = admin({**base, "oca_repos": "partner-contact, bad name!, ../etc"})
         check(code == 400 and "not a repository name: name!, ../etc" in text, f"bad OCA names: {code} {text[:300]}")
         code, text = admin({**base, "version": "17.0", "oca_repos": "partner-contact"})
-        check(code == 400 and "Odoo version must be 20.0" in text, f"Odoo 17 with OCA: {code} {text[:300]}")
+        check(code == 400 and "Odoo version must be 20.0 or 16.0" in text, f"Odoo 17 with OCA: {code} {text[:300]}")
         code, text = admin({**base, "oca_repos": "partner-contact, web-unported"})
         check(code == 422 and "OCA/web-unported: OCA/web-unported has no 20.0 branch yet" in text, f"unported repo: {code} {text[:300]}")
         check(not rows("ca_clients", client=key), "a client with an unported OCA repository was saved")
@@ -1018,6 +1021,47 @@ def t_oca_client():
         check(code == 200 and rows("ca_clients", client=key)[0]["oca_repos"] == "", f"emptying the list: {code} {text[:200]}")
         run = start("sim-pass", "OCA list emptied", client=key)
         check("oca_repos" not in runner_request(f"{run}-analyse-1")["client_profile"], "an emptied OCA list still reaches the runner")
+        close(run)
+    finally:
+        remove_client(key)
+
+
+def t_odoo16():
+    """An Odoo 16.0 Enterprise client: OCA repositories checked on their 16.0 branch (an unported one refused with the
+    16.0 reason), the email says whether Odoo Enterprise is available to the checks, runs reach the runner with Odoo
+    16.0 Enterprise and the OCA list, Gate 1 shows proposals checked for 16.0, and set_oca checks on 16.0."""
+    key = "v" + uuid.uuid4().hex[:8]
+    base = {"action": "add", "client": key, "display_name": f"Odoo 16 test {key}", "code_repo": f"test-owner/{key}-addons",
+            "memory_repo": f"test-owner/memory-{key}", "version": "16.0", "edition": "Enterprise",
+            "actor": "admin@code-automation.test", "simulate": "ok"}
+    try:
+        code, text = admin({**base, "oca_repos": "partner-contact, web-unported"})
+        check(code == 422 and "OCA/web-unported: OCA/web-unported has no 16.0 branch yet: its modules are not ported to "
+              "Odoo 16.0" in text, f"unported on 16.0: {code} {text[:300]}")
+        code, text = admin({**base, "oca_repos": "partner-contact"})
+        body = json.loads(text)
+        check(code == 201 and body["check"]["series"] == "16.0", f"add a 16.0 client: {code} {text[:300]}")
+        row = rows("ca_clients", client=key)[0]
+        check(row["version"] == "16.0" and row["edition"] == "enterprise" and row["oca_repos"] == "partner-contact", f"saved: {row}")
+        mail = [m for m in client_mails(key) if "Client added" in m["Subject"]]
+        text = strip(mail_html(mail[-1])) if mail else ""
+        check("Odoo 16.0 Enterprise" in text and "Found, branch 16.0" in text
+              and "Odoo Enterprise for the checks Not available" in text, f"the 16.0 client's email: {text[:600]}")
+        run = start("sim-pass", "Odoo 16 client run", client=key)
+        profile = runner_request(f"{run}-analyse-1")["client_profile"]
+        check(profile["version"] == "16.0" and profile["edition"] == "enterprise" and profile["oca_repos"] == ["partner-contact"],
+              f"the runner got {profile}")
+        page = strip(http("GET", decision_link(run, "gate1")[1])[1])
+        check("Client's OCA repositories OCA/partner-contact" in page, "Gate 1 lacks the 16.0 client's OCA repositories")
+        close(run)
+        code, text = admin({"action": "set_oca", "client": key, "oca_repos": "x-unported", "simulate": "ok"})
+        check(code == 422 and "no 16.0 branch" in text, f"set_oca on a 16.0 client: {code} {text[:200]}")
+        code, text = admin({"action": "set_oca", "client": key, "oca_repos": "", "simulate": "ok"})
+        check(code == 200, f"emptying the 16.0 client's list: {code} {text[:200]}")
+        run = start("sim-pass", "Odoo 16 proposal [oca]", client=key)     # [oca]: the simulated agent proposes one
+        page = strip(http("GET", decision_link(run, "gate1")[1])[1])
+        check("OCA/partner-contact" in page and "Available on 16.0" in page, "Gate 1 does not show the proposal as checked for 16.0")
+        decide(run, "gate1", {"decision": "Approve", "oca__partner-contact": "Do not add", "comment": ""})
         close(run)
     finally:
         remove_client(key)
@@ -1109,6 +1153,10 @@ def t_oca_sync():
         "client": key, "display_name": f"OCA sync test {key}", "code_repo": f"https://github.com/test-owner/{key}.git",
         "memory_repo": f"https://github.com/test-owner/memory-{key}.git", "default_branch": "main", "system": "odoo",
         "version": "20.0", "edition": "community", "active": True, "oca_repos": "partner-contact, web-unported",
+        "added_by": "run_tests.py"}, {
+        "client": key + "-16", "display_name": f"OCA sync test {key} 16", "code_repo": f"https://github.com/test-owner/{key}-16.git",
+        "memory_repo": f"https://github.com/test-owner/memory-{key}-16.git", "default_branch": "main", "system": "odoo",
+        "version": "16.0", "edition": "enterprise", "active": True, "oca_repos": "server-ux, web16-unported",
         "added_by": "run_tests.py"}], "returnType": "count"})
     try:
         before = oca_mails()
@@ -1122,10 +1170,17 @@ def t_oca_sync():
         text = strip(mail_html(new[0]))
         check("Some OCA repositories need attention" in text and "OCA/web-unported" in text and "no 20.0 branch" in text
               and "partner-contact" in text and "Simulated" in text, f"the sync email: {text[:500]}")
+        # one sync per Odoo version, each with its own clients' repositories, in one email
+        check(len(new) == 1, f"{len(new)} emails for one sync")
+        v16 = text[text.find("Odoo 16.0"):]
+        check("Odoo 20.0" in text and "Odoo 16.0" in text and "OCA/web16-unported" in v16 and "no 16.0 branch" in v16
+              and "server-ux" in v16 and "web-unported " not in v16.replace("web16-unported", ""),
+              f"the sync email does not separate the versions: {text[:900]}")
         code, _ = http("POST", f"{N8N}/webhook/{P}/admin/oca-sync", {"simulate": True}, {"X-CA-Token": "wrong"})
         check(code in (401, 403), f"the OCA sync webhook without its token answered {code}")
     finally:
         delete_client(key)
+        delete_client(key + "-16")
     before = oca_mails()
     code, _ = http("POST", f"{N8N}/webhook/{P}/admin/oca-sync", {"simulate": True}, {"X-CA-Token": CA_TOKEN})
     check(code == 200, f"the OCA sync webhook answered {code}")
@@ -1212,8 +1267,8 @@ SCENARIOS = {f.__name__[2:]: f for f in [t_form, t_clients, t_category, t_happy,
                                          t_notes, t_build_loops, t_round_limit, t_gate2_fail,
                                          t_retry, t_slow, t_live_preflight, t_security, t_github, t_stopped,
                                          t_github_missed, t_large_spec, t_reminders, t_priority, t_expiry, t_drive,
-                                         t_cost_limit, t_oca_client, t_oca_gate1, t_oca_sync]}
-ALONE = {"priority", "expiry", "clients", "drive", "cost_limit", "oca_client", "oca_gate1", "oca_sync"}
+                                         t_cost_limit, t_oca_client, t_oca_gate1, t_oca_sync, t_odoo16]}
+ALONE = {"priority", "expiry", "clients", "drive", "cost_limit", "oca_client", "oca_gate1", "oca_sync", "odoo16"}
 # priority needs the runner to itself; expiry and drive change settings; clients and the OCA scenarios add clients,
 # which republishes the intake workflow (webhooks blink), and oca_sync adds a client row the intake form does not list
 

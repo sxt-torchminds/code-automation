@@ -36,12 +36,13 @@ services:
       https_proxy: http://egress:3128
       HTTP_PROXY: http://egress:3128
       http_proxy: http://egress:3128
-      NO_PROXY: localhost,127.0.0.1,n8n,odoo-test-db,odoo-check,oca-sync
-      no_proxy: localhost,127.0.0.1,n8n,odoo-test-db,odoo-check,oca-sync
+      NO_PROXY: localhost,127.0.0.1,n8n,odoo-test-db,odoo-check,odoo-check-16,oca-sync
+      no_proxy: localhost,127.0.0.1,n8n,odoo-test-db,odoo-check,odoo-check-16,oca-sync
       # The shared OCA library (read-only here); oca-sync is the only service that writes it
       REFS_SYNC_URL: http://oca-sync:8090
-      # Gate 2 runs in the sandbox (odoo-check): installing a build executes code the agent wrote
-      ODOO_CHECK_URL: http://odoo-check:8070
+      # Gate 2 runs in a sandbox per Odoo version: installing a build executes code the agent wrote
+      ODOO_CHECK_URL: http://odoo-check:8070          # Odoo 20.0
+      ODOO_CHECK_URL_16: http://odoo-check-16:8070    # Odoo 16.0
       ODOO_TEST_DB_HOST: odoo-test-db
       ODOO_TEST_DB_USER: odoo
       # Model, effort and spending cap per stage. Empty: the runner's defaults (runner/README.md, "Stages"):
@@ -73,6 +74,7 @@ services:
       oca-sync: { condition: service_started }
       odoo-test-db: { condition: service_healthy }
       odoo-check: { condition: service_healthy }
+      odoo-check-16: { condition: service_started }   # Odoo 20 runs never wait for the Odoo 16 sandbox
     security_opt: ["no-new-privileges:true"]
     cap_drop: [ALL]
     mem_limit: 6g
@@ -111,9 +113,40 @@ services:
     pids_limit: 512
     logging: *logging
 
-  # The shared OCA library (runner/refs_sync.py): one read-only copy of the OCA repositories on the 20.0 branch,
-  # at /refs/oca-20.0/<repo>/ with manifest.json (the commit of each). The only service that writes the refs volume.
-  # Holds no secret: it clones public repositories through the egress proxy. Only the runner reaches it (refs-sync
+  # The Gate 2 sandbox for Odoo 16.0: the same checks as odoo-check (same scripts, same rules: no secret but the test
+  # database's password, no internet), on the official Odoo 16.0 image (runner/Dockerfile.gate2-16).
+  odoo-check-16:
+    build:
+      context: .
+      dockerfile: runner/Dockerfile.gate2-16
+      args:
+        FRAMEWORK_VERSION: ${FRAMEWORK_VERSION}
+    image: code-automation/odoo-check-16:${FRAMEWORK_VERSION}
+    restart: unless-stopped
+    init: true                                 # signals and child processes handled as in the other services
+    environment:
+      TZ: ${GENERIC_TIMEZONE}
+      ODOO_TEST_DB_HOST: odoo-test-db
+      ODOO_TEST_DB_USER: odoo
+      MAX_PARALLEL_CHECKS: "2"
+    secrets: [odoo_test_db_password]
+    volumes:
+      - work_data:/work
+      - refs:/refs:ro
+    networks: [runner-db]
+    depends_on:
+      odoo-test-db: { condition: service_healthy }
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    mem_limit: 3g
+    cpus: 2
+    pids_limit: 512
+    logging: *logging
+
+  # The shared library (runner/refs_sync.py): one read-only copy of the OCA repositories per Odoo version (16.0, 20.0),
+  # at /refs/oca-<version>/<repo>/ with manifest.json (the commit of each), and, when a token is given, Odoo
+  # Enterprise per version at /refs/enterprise-<version>/. The only service that writes the refs volume. Its only
+  # secret is that optional read-only token (secrets/odoo-enterprise/token); it reaches GitHub through the egress proxy. Only the runner reaches it (refs-sync
   # network); n8n asks the runner, which asks here. Runs at runner start-up, on demand and weekly (CA – scheduler).
   oca-sync:
     image: code-automation/runner:${FRAMEWORK_VERSION}
@@ -124,6 +157,9 @@ services:
       # Extra OCA repositories every client's agent may look up (names only, never a dependency unless the
       # client runs them). Empty: only the clients' own repositories are kept.
       OCA_REFERENCE_REPOS: ${OCA_REFERENCE_REPOS:-}
+      # Odoo Enterprise (private, licensed): synced only with a read-only token in secrets/odoo-enterprise/token.
+      # Empty: github.com/odoo/enterprise (with that token); or the company's own mirror.
+      ODOO_ENTERPRISE_GIT_URL: ${ODOO_ENTERPRISE_GIT_URL:-}
       HTTPS_PROXY: http://egress:3128
       https_proxy: http://egress:3128
       HTTP_PROXY: http://egress:3128
@@ -132,6 +168,8 @@ services:
       no_proxy: localhost,127.0.0.1
     volumes:
       - refs:/refs
+      # A folder rather than a secret, so the stack starts without it (Enterprise then stays off)
+      - ./secrets/odoo-enterprise:/run/odoo-enterprise:ro
     networks: [refs-sync]
     depends_on:
       egress: { condition: service_started }
@@ -192,7 +230,7 @@ volumes:
   work_data:
   claude_data:
   odoo_test_db:
-  refs:                   # the OCA library; rebuilt by oca-sync if deleted
+  refs:                   # the OCA (and Enterprise) library; rebuilt by oca-sync if deleted
 
 networks:
   code-runner:            # shared with n8n, created once per host (see top of file)

@@ -14,6 +14,11 @@ answer, the app not installed, the wrong Odoo version. Every result is checked a
 OCA: a fake OCA library is built from local git repositories (refs_sync with file:// URLs, never GitHub): the agent
 reads only the client's OCA repositories, Gate 2 installs a module that depends on an OCA module, a dependency on an
 OCA repository the client does not run fails with a clear message, and a client without OCA works as before.
+
+Versions and editions: an Odoo 16.0 client gets the Odoo 16 source, rules and OCA branch, and its build is installed
+and tested on real Odoo 16 in the 16.0 sandbox (ODOO_CHECK_URL_16). Odoo Enterprise is a fake, local git repository
+(never the real one): an Enterprise client may depend on its modules and Gate 2 installs them; a Community client is
+told plainly that it may not; without Enterprise configured, Enterprise clients are checked with Community only.
 """
 import json
 import os
@@ -42,6 +47,7 @@ CODE_URL, MEMORY_URL = "https://github.com/acme-co/acme-addons.git", "https://gi
 MODULE = "x_credit_limit"
 REFS_ROOT = os.path.join(TMP, "refs")                      # the fake shared library: <TMP>/refs/oca-20.0/<repo>/
 LIBRARY = refs_sync.library("20.0", REFS_ROOT)
+ENTERPRISE_BARE = os.path.join(REMOTES, "odoo", "enterprise.git")
 
 FAKE_CLAUDE = r'''#!/usr/bin/env python3
 """Stands in for Claude Code: does what the scenario says, in the workspace (cwd), and answers like claude -p."""
@@ -64,6 +70,10 @@ def write(path, text):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     open(path, "w").write(text)
 M = "repo/x_credit_limit"
+try:
+    SERIES = json.load(open("oca.json")).get("series") or "20.0"     # the client's Odoo version, as the runner wrote it
+except (OSError, ValueError):
+    SERIES = "20.0"
 if mode == "budget":
     print(json.dumps({"type": "result", "subtype": "error_max_budget_usd", "is_error": True, "total_cost_usd": 40.02,
                       "session_id": "sess-capped"}))
@@ -96,16 +106,19 @@ elif stage == "build":
     write(M + "/__init__.py", "from . import models\n")
     write(M + "/models/__init__.py", "from . import res_partner\n")
     depends = {"oca": ["base", "partner_ext"], "unlisted": ["base", "sale_extra_thing"],
-               "pypkg": ["base", "partner_needs_pkg"], "unknown": ["base", "no_such_module_anywhere"]}.get(mode, ["base"])
-    write(M + "/__manifest__.py", repr({"name": "Customer credit limit", "version": "20.0.1.0.0", "license": "LGPL-3",
+               "pypkg": ["base", "partner_needs_pkg"], "unknown": ["base", "no_such_module_anywhere"],
+               "enterprise": ["base", "x_ee_feature"]}.get(mode, ["base"])
+    write(M + "/__manifest__.py", repr({"name": "Customer credit limit", "version": SERIES + ".1.0.0", "license": "LGPL-3",
                                         "depends": depends, "data": [], "installable": True}) + "\n")
+    message = ("_('The amount is over the credit limit.')" if SERIES == "16.0"            # no self.env._ in Odoo 16
+               else "self.env._('The amount is over the credit limit.')")
     write(M + "/models/res_partner.py", (
-        "from odoo import fields, models\nfrom odoo.exceptions import UserError\n\n\n"
+        "from odoo import _, fields, models\nfrom odoo.exceptions import UserError\n\n\n"
         "class ResPartner(models.Model):\n    _inherit = 'res.partner'\n\n"
         "    x_credit_limit = fields.Float(string='Credit limit')\n\n"
         "    def x_check_credit(self, amount):\n        self.ensure_one()\n"
         "        if self.x_credit_limit and amount > self.x_credit_limit:\n"
-        "            raise UserError(self.env._('The amount is over the credit limit.'))\n        return True\n"))
+        "            raise UserError(" + message + ")\n        return True\n"))
     over = "UserError" if mode != "bad" else "ValueError"     # bad: the AC-2 test expects the wrong exception
     write(M + "/tests/__init__.py", "from . import test_credit_limit\n")
     write(M + "/tests/test_credit_limit.py", (
@@ -113,7 +126,9 @@ elif stage == "build":
         "class TestCreditLimit(TransactionCase):\n"
         "    def test_ac1_under_limit(self):\n        \"\"\"AC-1\"\"\"\n"
         + ("        self.assertIn('x_oca_nickname', self.env['res.partner']._fields)  # the OCA module is installed\n"
-           if mode == "oca" else "") +
+           if mode == "oca" else "")
+        + ("        self.assertIn('x_ee_flag', self.env['res.partner']._fields)  # the Enterprise module is installed\n"
+           if mode == "enterprise" else "") +
         "        partner = self.env['res.partner'].create({'name': 'A', 'x_credit_limit': 100})\n"
         "        self.assertTrue(partner.x_check_credit(50))\n\n"
         "    def test_ac2_over_limit(self):\n        \"\"\"AC-2\"\"\"\n"
@@ -204,7 +219,8 @@ def helpers():
     h.installation_for = staticmethod(GH.installation_for)
     h.installation_token = staticmethod(GH.installation_token)
     h.claude_auth = staticmethod(lambda: ({"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat-test"}, "subscription_token"))
-    h.oca_sync = staticmethod(lambda repos, probe=False: refs_sync.sync(repos, root=REFS_ROOT, probe=probe))  # oca-sync
+    h.oca_sync = staticmethod(lambda repos, probe=False, series=None, enterprise=False: refs_sync.sync(   # oca-sync
+        repos, root=REFS_ROOT, probe=probe, series=series, enterprise=enterprise))
     return h
 
 
@@ -220,11 +236,11 @@ def calls():
         return [json.loads(line) for line in f]
 
 
-def request(run_id, stage, oca=None, edition="community", **inp):
+def request(run_id, stage, oca=None, edition="community", version="20.0", **inp):
     req = {"contract_version": "1", "request_id": f"{run_id}-{stage}-1", "run_id": run_id, "stage": stage,
             "client": "acme", "project": "Customer credit limit", "category": "enhancement", "base_branch": "main",
             "requested_by": "ana@example.com", "resume_url": "http://n8n/webhook-waiting/1",
-            "client_profile": {"code_repo": CODE_URL, "memory_repo": MEMORY_URL, "system": "odoo", "version": "20.0",
+            "client_profile": {"code_repo": CODE_URL, "memory_repo": MEMORY_URL, "system": "odoo", "version": version,
                                "edition": edition},
             "input": inp}
     if oca is not None:
@@ -234,8 +250,9 @@ def request(run_id, stage, oca=None, edition="community", **inp):
     return req
 
 
-def make_oca(repo, modules, branch="20.0"):
-    """A fake OCA repository (bare, at REMOTES/OCA/<repo>.git) with these modules on the branch."""
+def make_oca(repo, modules, branch="20.0", bare=None):
+    """A fake OCA repository (bare, at REMOTES/OCA/<repo>.git, or bare) with these modules on the branch. Called again
+    for another branch, it adds that branch."""
     files = {"README.md": f"OCA {repo}\n", "setup/_metapackage/setup.py": "# not a module\n"}
     for name, (manifest, code) in modules.items():
         files[f"{name}/__manifest__.py"] = repr(manifest) + "\n"
@@ -243,9 +260,10 @@ def make_oca(repo, modules, branch="20.0"):
         if code:
             files[f"{name}/models/__init__.py"] = "from . import res_partner\n"
             files[f"{name}/models/res_partner.py"] = code
-    bare = os.path.join(REMOTES, "OCA", repo + ".git")
-    seed = os.path.join(TMP, "seed-oca-" + repo)
-    sh("git", "init", "-q", "--bare", "-b", branch, bare)
+    bare = bare or os.path.join(REMOTES, "OCA", repo + ".git")
+    seed = os.path.join(TMP, f"seed-oca-{repo}-{branch}")
+    if not os.path.isdir(bare):
+        sh("git", "init", "-q", "--bare", "-b", branch, bare)
     sh("git", "init", "-q", "-b", branch, seed)
     for rel, text in files.items():
         os.makedirs(os.path.dirname(os.path.join(seed, rel)), exist_ok=True)
@@ -257,8 +275,8 @@ def make_oca(repo, modules, branch="20.0"):
     return sh("git", "rev-parse", "HEAD", cwd=seed)
 
 
-def oca_manifest(name, depends=("base",), **extra):
-    return {"name": name, "version": "20.0.1.0.0", "license": "AGPL-3", "depends": list(depends), "installable": True,
+def oca_manifest(name, depends=("base",), series="20.0", **extra):
+    return {"name": name, "version": f"{series}.1.0.0", "license": "AGPL-3", "depends": list(depends), "installable": True,
             **extra}
 
 
@@ -284,10 +302,20 @@ def setUpModule():
                                    "python": ["surely-not-installed-pkg>=1.0"]}), ""),
                                "partner_old": (oca_manifest("Not ported", installable=False), "")})
     make_oca("sale-extras", {"sale_extra_thing": (oca_manifest("Sale extra"), "")})
-    make_oca("old-stuff", {"old_thing": (oca_manifest("Old"), "")}, branch="16.0")
+    make_oca("old-stuff", {"old_thing": (oca_manifest("Old", series="16.0"), "")}, branch="16.0")
+    # the same OCA repository on its 16.0 branch (Odoo 16 clients)
+    make_oca("partner-tools", {"partner_ext": (oca_manifest("Partner extras", series="16.0"), nick)}, branch="16.0")
+    # a fake Odoo Enterprise (never the real one): one module on 20.0 and on 16.0, adding a field
+    flag = ("from odoo import fields, models\n\n\nclass ResPartner(models.Model):\n    _inherit = 'res.partner'\n\n"
+            "    x_ee_flag = fields.Boolean(string='Enterprise flag')\n")
+    for series in ("20.0", "16.0"):
+        make_oca("enterprise", {"x_ee_feature": ({**oca_manifest("Enterprise feature", series=series), "license": "OEEL-1"},
+                                                 flag)}, branch=series, bare=ENTERPRISE_BARE)
     refs_sync.OCA_GIT_URL = "file://" + REMOTES + "/OCA/{repo}.git"
     refs_sync.REFERENCE_REPOS = ""
-    stages.OCA_LIBRARY = LIBRARY
+    refs_sync.ENTERPRISE_GIT_URL = ""                     # off unless a test turns it on
+    refs_sync.ENTERPRISE_TOKEN_FILE = os.path.join(TMP, "no-token")
+    stages.REFS_ROOT = REFS_ROOT
 
 
 def tearDownModule():
@@ -449,14 +477,14 @@ class Stages(unittest.TestCase):
             stages.STAGE_EFFORT.update(saved[1])
         self.assertTrue(app.check_agent_settings()["ok"])
 
-    def prepared(self, run):
-        """A workspace as analyse leaves it, without calling analyse."""
+    def prepared(self, run, criteria=("AC-1 under", "AC-2 over", "AC-3 a criterion nobody tested")):
+        """A workspace as analyse leaves it, without calling analyse (by default with a criterion no test covers)."""
         ws = os.path.join(TMP, "work", run)
         os.makedirs(os.path.join(ws, "report"), exist_ok=True)
         with open(os.path.join(ws, "run.json"), "w") as f:
             json.dump({"module": MODULE}, f)
         with open(os.path.join(ws, "report", "ts_draft_v1.md"), "w") as f:
-            f.write("- AC-1 under\n- AC-2 over\n- AC-3 a criterion nobody tested\n")
+            f.write("".join(f"- {c}\n" for c in criteria))
         return ws
 
     def test_2_gate2_fails(self):
@@ -512,10 +540,10 @@ class Stages(unittest.TestCase):
 
     def test_5_refusals(self):
         req = request("R-20261220-0005", "analyse")
-        req["client_profile"]["version"] = "16.0"
+        req["client_profile"]["version"] = "17.0"
         with self.assertRaises(app.StageError) as e:
             self.table["analyse"][1]({"request": req})
-        self.assertIn("Odoo 16.0", str(e.exception))
+        self.assertIn("builds and tests Odoo 20.0 and 16.0, but client acme is on Odoo 17.0", str(e.exception))
         req = request("R-20261220-0005", "analyse")
         req["client_profile"]["code_repo"] = "https://github.com/acme-co/not-installed.git"
         with self.assertRaises(app.StageError) as e:
@@ -627,6 +655,9 @@ class Stages(unittest.TestCase):
         self.assertIn("Enterprise modules are not here", text)
         with open(os.path.join(TMP, "work", run, "oca.json"), encoding="utf-8") as fh:
             self.assertEqual(json.load(fh)["edition"], "enterprise")
+        self.assertIn("the Enterprise source is not available here (not configured", text)
+        self.assertFalse(os.path.isdir(refs_sync.enterprise_library("20.0", REFS_ROOT)),
+                         "without a token nothing is fetched and no folder is made")
 
     def test_9_oca_library(self):
         """The sync: a repository without a 20.0 branch is reported and does not block the others; a client whose
@@ -678,6 +709,87 @@ class Stages(unittest.TestCase):
         code, ans = app.refs_status({"repos": ["partner-tools", "sale-extras", "web"]})
         self.assertEqual(ans["repos"]["partner-tools"]["modules"], 2, "installable modules only")
         self.assertEqual(ans["requested_missing"], ["web"])
+
+    @unittest.skipUnless(os.environ.get("ODOO_CHECK_URL_16"), "no Odoo 16 Gate 2 sandbox (ODOO_CHECK_URL_16)")
+    def test_9a_odoo16_client(self):
+        """An Odoo 16.0 client: the agent gets the Odoo 16 source, the Odoo 16 rules and the OCA 16.0 branch (nothing of
+        Odoo 20); its build is installed and tested on real Odoo 16 in the 16.0 sandbox, with its OCA dependency."""
+        run = "R-20261220-0011"
+        lib16 = refs_sync.library("16.0", REFS_ROOT)
+        source16 = stages.ODOO_VERSIONS["16.0"]["source"]
+        shutil.rmtree(lib16, ignore_errors=True)
+        scenario(analyse="done")
+        r = self.run_stage(request(run, "analyse", oca=["partner-tools"], version="16.0"))
+        self.assertEqual(r["status"], "done", r.get("error"))
+        argv, ws = calls()[-1]["argv"], calls()[-1]["cwd"]
+        self.assertEqual(argv[argv.index("--add-dir") + 1:argv.index("--allowedTools")],
+                         [source16, os.path.join(lib16, "partner-tools")], "Odoo 16 source and the OCA 16.0 branch only")
+        self.assertNotIn(stages.ODOO_SOURCE, " ".join(argv[2:]), "the Odoo 20 source is not offered to a 16.0 client")
+        self.assertNotIn(LIBRARY, " ".join(argv), "nor the OCA 20.0 library")
+        with open(os.path.join(ws, "CLAUDE.md")) as fh:
+            md = fh.read()
+        for part in ("system: Odoo 16.0 community", "## Odoo 16.0 rules", "List views use <tree>",
+                     "security/ir.model.access.csv", f"Odoo 16.0 source, read-only: {source16}", "Modules ported to 16.0",
+                     "Depend only on standard Odoo 16.0 modules", "self.env._ does not"):
+            self.assertIn(part, md)
+        self.assertNotIn("ir.access.csv", md.replace("ir.model.access.csv", ""), "no Odoo 20 access-rights rule")
+        with open(os.path.join(ws, "oca.json")) as fh:
+            self.assertEqual({k: v for k, v in json.load(fh).items() if k in ("series", "library")},
+                             {"series": "16.0", "library": lib16})
+        entry = refs_sync.read_manifest(lib16)["repos"]["partner-tools"]
+        self.assertEqual(entry["branch"], "16.0")
+        scenario(build="oca")
+        r = self.run_stage(request(run, "build", oca=["partner-tools"], version="16.0", resume_session=r["session_id"]))
+        self.assertEqual(r["status"], "done", json.dumps(r.get("checks"), indent=1) + str(r.get("error")))
+        self.assertEqual(r["checks"]["manifest"]["summary"], "Customer credit limit 16.0.1.0.0, LGPL-3")
+        self.assertIn("2 of 2 passed", r["checks"]["tests"]["summary"], "the module and its OCA dependency installed")
+        self.assertEqual(r["details"]["oca_dependencies"][0]["commit"], entry["commit"])
+        self.assertTrue(r["details"].get("odoo", "").startswith("16.0"), "installed and tested on Odoo 16 (16.0 sandbox)")
+
+    def test_9b_enterprise(self):
+        """Odoo Enterprise (a fake, local repository): fetched when an Enterprise client needs it; the agent may read it
+        and Gate 2 installs the Enterprise module the build depends on; the pull request names it. A Community client
+        depending on it is refused plainly and never reads it."""
+        ent_lib = refs_sync.enterprise_library("20.0", REFS_ROOT)
+        path = os.path.join(ent_lib, "enterprise")
+        try:
+            refs_sync.ENTERPRISE_GIT_URL = "file://" + ENTERPRISE_BARE
+            run = "R-20261220-0012"
+            self.prepared(run, criteria=("AC-1 under", "AC-2 over"))
+            scenario(build="enterprise")
+            r = self.run_stage(request(run, "build", edition="enterprise"))
+            self.assertEqual(r["status"], "done", json.dumps(r.get("checks"), indent=1) + str(r.get("error")))
+            self.assertTrue(os.path.isdir(os.path.join(path, "x_ee_feature")), "fetched when the client needed it")
+            commit = refs_sync.read_manifest(ent_lib)["repos"]["enterprise"]["commit"]
+            argv, ws = calls()[-1]["argv"], calls()[-1]["cwd"]
+            self.assertIn(path, argv[argv.index("--add-dir"):argv.index("--allowedTools")])
+            with open(os.path.join(ws, "CLAUDE.md")) as fh:
+                md = fh.read()
+            self.assertIn(f"The Enterprise modules (branch 20.0, commit {commit[:12]}) are read-only in {path}/", md)
+            self.assertIn("1 from Odoo Enterprise", r["checks"]["dependencies"]["summary"])
+            self.assertIn("2 of 2 passed", r["checks"]["tests"]["summary"], "installed with Enterprise, as in production")
+            self.assertEqual(r["details"]["enterprise_dependencies"],
+                             [{"module": "x_ee_feature", "license": "OEEL-1", "direct": True, "commit": commit}])
+            r = self.run_stage(request(run, "review", edition="enterprise"))
+            self.assertEqual(r["status"], "done", r.get("error"))
+            body = GH.pulls[r["pull_request"]["number"]]["body"]
+            self.assertIn("## Odoo Enterprise dependencies", body)
+            self.assertIn("| `x_ee_feature` | direct |", body)
+            # the same build for a Community client: refused plainly, before installing; Enterprise is not readable
+            run = "R-20261220-0013"
+            self.prepared(run)
+            scenario(build="enterprise")
+            r = self.run_stage(request(run, "build"))
+            self.assertEqual(r["status"], "failed")
+            self.assertIn("x_ee_feature is an Odoo Enterprise module, but this client runs Odoo Community. Do not depend "
+                          "on it", r["checks"]["dependencies"]["summary"])
+            self.assertEqual(r["checks"]["install"]["summary"], "not run: fix the dependencies first")
+            self.assertNotIn(ent_lib, " ".join(calls()[-1]["argv"]), "a Community client never reads Enterprise")
+            with open(os.path.join(calls()[-1]["cwd"], "CLAUDE.md")) as fh:
+                self.assertIn("Edition: Community. Never depend on Odoo Enterprise modules", fh.read())
+        finally:
+            refs_sync.ENTERPRISE_GIT_URL = ""
+            shutil.rmtree(ent_lib, ignore_errors=True)
 
 
 @unittest.skipUnless(os.environ.get("ODOO_CHECK_URL"), "no Gate 2 sandbox (ODOO_CHECK_URL)")

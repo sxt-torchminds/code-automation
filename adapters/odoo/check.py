@@ -33,6 +33,13 @@ writes before every stage and the agent cannot change: {"library": "/refs/oca-20
 The repositories the module's dependencies come from are added to the addons path; coverage and outside_module still
 judge only the module itself. Without oca.json (or with no repos) the checks are exactly those of a client without OCA.
 The output then also has "oca": {"repos": {repo: commit}, "dependencies": [{module, repo, commit, license, direct}]}.
+
+Versions and editions: the same script runs in each series' sandbox (ODOO_SERIES and ODOO_ADDONS say which Odoo).
+oca.json also says the client's edition and where this series' Odoo Enterprise copy is ("enterprise", empty when it is
+not configured). For an Enterprise client the Enterprise modules are on the addons path, ahead of Community, as in
+production. A Community client may never depend on an Enterprise module: the dependencies check says so plainly.
+The output then has "enterprise": {"commit": ..., "dependencies": [{module, license, direct}]} when it is used.
+Runs on the Python of each supported Odoo (3.9 for 16.0 and newer).
 """
 import argparse
 import ast
@@ -156,7 +163,8 @@ def modules_in(folder):
 def oca_setup(cwd):
     """The client's OCA repositories for this run (oca.json, written by the runner), as
     {"library", "repos": {name: path}, "commits": {name: commit}, "others": {module: repo}, "problems": [...]}."""
-    setup = {"library": "", "repos": {}, "commits": {}, "others": {}, "problems": [], "edition": "community"}
+    setup = {"library": "", "repos": {}, "commits": {}, "others": {}, "problems": [], "edition": "community",
+             "enterprise": "", "enterprise_commit": "", "enterprise_modules": {}}
     path = os.path.join(cwd, "oca.json")
     if not os.path.isfile(path):
         return setup
@@ -166,9 +174,20 @@ def oca_setup(cwd):
         names = [str(n) for n in data.get("repos") or []]
         lib = os.path.realpath(str(data["library"])) if data.get("library") else ""
         setup["edition"] = "enterprise" if str(data.get("edition", "")).lower() == "enterprise" else "community"
+        ent = os.path.realpath(str(data["enterprise"])) if data.get("enterprise") else ""
     except (OSError, ValueError, AttributeError):
         setup["problems"].append("oca.json in the run's workspace cannot be read")
         return setup
+    # this series' Odoo Enterprise copy: on the addons path for an Enterprise client; for a Community client only
+    # to say plainly that a dependency is an Enterprise module
+    if ent and any((ent + "/").startswith(root) for root in OCA_ROOTS) and os.path.isdir(ent):
+        setup["enterprise"] = ent
+        setup["enterprise_modules"] = modules_in(ent)
+        try:
+            with open(os.path.join(os.path.dirname(ent), "manifest.json"), encoding="utf-8") as f:
+                setup["enterprise_commit"] = str(((json.load(f).get("repos") or {}).get("enterprise") or {}).get("commit") or "")
+        except (OSError, ValueError, AttributeError):
+            pass
     if not (os.path.isabs(lib) and any((lib + "/").startswith(root) for root in OCA_ROOTS) and os.path.isdir(lib)):
         if names:
             setup["problems"].append(f"the OCA library {lib or '(none)'} is not available to the checks")
@@ -222,11 +241,17 @@ def python_missing(requirements):
 
 def dependency_check(repo, module, manifest, oca):
     """Every module the module depends on, all the way down, resolved the way the install's addons path finds it:
-    standard Odoo, the client's repository, the client's OCA repositories. Returns (check, OCA facts, OCA paths)."""
+    standard Odoo, (for an Enterprise client) Odoo Enterprise, the client's repository, the client's OCA repositories.
+    Returns (check, OCA facts, OCA paths); the Enterprise modules used are in oca["enterprise_used"]."""
     facts = {"repos": dict(oca["commits"]), "dependencies": []}
+    enterprise_client = oca.get("edition") == "enterprise" and bool(oca.get("enterprise"))
+    oca["enterprise_used"] = {}
     index = {}
     for name, data in modules_in(ODOO_ADDONS).items():
         index[name] = {"source": "odoo", "data": data}
+    if enterprise_client:
+        for name, data in oca["enterprise_modules"].items():
+            index.setdefault(name, {"source": "enterprise", "data": data})
     for name, data in modules_in(repo).items():
         index.setdefault(name, {"source": "repo", "data": data})
     for repo_name, path in oca["repos"].items():
@@ -248,11 +273,15 @@ def dependency_check(repo, module, manifest, oca):
         chain = f" (needed by {' → '.join(via)})" if via else ""
         if where is None:
             other = oca["others"].get(name)
-            if other:
+            if name in oca.get("enterprise_modules", {}) and not enterprise_client:
+                problems.append(f"{name}{chain} is an Odoo Enterprise module, but this client runs Odoo Community. Do "
+                                f"not depend on it: build what is needed inside {module} on Community modules, or "
+                                f"correct the client's edition if it really runs Enterprise")
+            elif other:
                 problems.append(f"{name}{chain} is in OCA repository {other}, which is not one of this client's OCA "
                                 f"repositories ({client_oca}). Do not depend on it: build what is needed inside "
                                 f"{module}, or propose {other} at Gate 1")
-            elif oca.get("edition") == "enterprise":
+            elif oca.get("edition") == "enterprise" and not oca.get("enterprise"):
                 problems.append(f"{name}{chain} is not in Odoo {ODOO_SERIES} Community, not in the client's repository "
                                 f"and not in the client's OCA repositories ({client_oca}). If it is an Odoo Enterprise "
                                 f"module: the checks have Odoo Community only, so it cannot be installed or tested "
@@ -267,6 +296,11 @@ def dependency_check(repo, module, manifest, oca):
             problems.append(f"{name}{chain} ({src}) is marked not installable on {ODOO_SERIES} (not ported yet)")
             continue
         if where["source"] == "odoo":
+            continue
+        if where["source"] == "enterprise":
+            oca["enterprise_used"].setdefault(name, {"module": name, "license": str(data.get("license", "")),
+                                                     "direct": not via})
+            todo += [(str(d), via + [name]) for d in data.get("depends", []) if isinstance(d, str)]
             continue
         for p in (data.get("external_dependencies") or {}).get("python", []):
             python.append(p)
@@ -285,9 +319,11 @@ def dependency_check(repo, module, manifest, oca):
     from_oca = sorted({d["repo"] for d in used.values()})
     if not seen:
         return check(True, "no dependencies"), facts, paths
-    if from_oca:
-        return check(True, f"{len(seen)} module(s) resolved; {len(used)} from OCA ({', '.join(from_oca)}), the rest "
-                           "standard Odoo or the client's repository"), facts, paths
+    parts = ([f"{len(used)} from OCA ({', '.join(from_oca)})"] if from_oca else []) + (
+        [f"{len(oca['enterprise_used'])} from Odoo Enterprise"] if oca.get("enterprise_used") else [])
+    if parts:
+        return check(True, f"{len(seen)} module(s) resolved; {'; '.join(parts)}, the rest standard Odoo or the "
+                           "client's repository"), facts, paths
     return check(True, f"{len(seen)} module(s) resolved: standard Odoo or the client's repository"), facts, paths
 
 
@@ -329,9 +365,10 @@ def drop_database(name):
         print(f"note: could not drop database {name}: {e}", file=sys.stderr)
 
 
-def install_and_test(repo, module, workdir, log_path, oca_paths=(), library=""):
+def install_and_test(repo, module, workdir, log_path, oca_paths=(), library="", enterprise=""):
     """Installs the module with its tests in a fresh database under coverage. Returns three checks. oca_paths: the
-    client's OCA repositories the module's dependencies come from (on the addons path; never measured)."""
+    client's OCA repositories the module's dependencies come from (on the addons path; never measured). enterprise:
+    Odoo Enterprise's addons folder for an Enterprise client (ahead of Community, as in production; never measured)."""
     db = f"ca_{re.sub(r'[^a-z0-9]', '_', module.lower())[:30]}_{uuid.uuid4().hex[:8]}"
     data_dir = os.path.join(workdir, f".odoo-data-{db}")
     cov_file = os.path.join(workdir, f".coverage-{db}")
@@ -339,13 +376,14 @@ def install_and_test(repo, module, workdir, log_path, oca_paths=(), library=""):
     cmd = ["coverage", "run", f"--data-file={cov_file}", f"--source={module_path}",
            f"--omit={module_path}/tests/*,{module_path}/__manifest__.py",
            "/usr/bin/odoo", "server", "-c", "/dev/null", "-d", db, f"--db_host={DB_HOST}", f"--db_user={DB_USER}",
-           f"--addons-path={','.join([os.path.abspath(repo), *oca_paths, ODOO_ADDONS])}", f"--data-dir={data_dir}",
+           f"--addons-path={','.join([os.path.abspath(repo), *oca_paths, *([enterprise] if enterprise else []), ODOO_ADDONS])}",
+           f"--data-dir={data_dir}",
            "-i", module, "--test-enable", f"--test-tags=/{module}", "--stop-after-init", "--no-http",
            "--log-level=info", "--max-cron-threads=0"]
     started = time.monotonic()
     env = {k: os.environ[k] for k in ("PATH", "HOME", "LANG", "LC_ALL", "TZ", "PGPASSWORD") if k in os.environ}
     try:
-        with LibraryLock(library, bool(oca_paths)):
+        with LibraryLock(library, bool(oca_paths)), LibraryLock(os.path.dirname(enterprise), bool(enterprise)):
             p = subprocess.run(cmd, capture_output=True, text=True, timeout=INSTALL_TIMEOUT, env=env)
         log, code = p.stdout + p.stderr, p.returncode
     except subprocess.TimeoutExpired as e:
@@ -368,9 +406,12 @@ def install_and_test(repo, module, workdir, log_path, oca_paths=(), library=""):
             started.add(m.group(2).split()[1])
         elif m and m.group(1) in ("ERROR", "CRITICAL") and re.match(r"(FAIL|ERROR): ", m.group(2)):
             failed.add(m.group(2).split(": ", 1)[1].strip())
-    # test results of any module (other suites can run alongside) are not install problems
+    # test results of any module (other suites can run alongside) are not install problems; Odoo 16 also sums them up
+    # from its module loader ("Module x: 1 failures, 0 errors of 2 tests", "At least one test failed when loading ...")
     errors = [l for l in lines if re.search(r"\s(ERROR|CRITICAL) ", l)]
-    install_errors = [l for l in errors if not re.search(r" odoo\.(addons\.\w+\.tests\b|tests\b)", l)]
+    install_errors = [l for l in errors if not re.search(r" odoo\.(addons\.\w+\.tests\b|tests\b)", l)
+                      and not re.search(r" odoo\.modules\.loading: (Module \w+: \d+ failures, \d+ errors of \d+ tests"
+                                        r"|At least one test failed when loading the modules)", l)]
     test_errors = len(errors) > len(install_errors)
     if code == -1:
         install = check(False, f"stopped after {INSTALL_TIMEOUT} seconds")
@@ -453,6 +494,18 @@ def forward(url):
     return out.get("code", 2)
 
 
+def odoo_release():
+    """The Odoo these checks ran on, from its own release.py (for example "16.0-20250909" or "20.0")."""
+    try:
+        with open(os.path.join(os.path.dirname(ODOO_ADDONS.rstrip("/")), "release.py"), encoding="utf-8") as f:
+            text = f.read()
+        m = re.search(r"version_info\s*=\s*\(([^)]*)\)", text)
+        parts = [x.strip().strip("'\"") for x in m.group(1).split(",")] if m else []
+        return ".".join(parts[:2]) + (f"-{parts[5]}" if len(parts) > 5 and parts[5] else "") if parts else ""
+    except OSError:
+        return ""
+
+
 def main():
     if os.environ.get("ODOO_CHECK_URL"):
         return forward(os.environ["ODOO_CHECK_URL"])
@@ -474,6 +527,7 @@ def main():
     checks["lint"] = lint_check(path, manifest) if os.path.isdir(path) else check(False, "no module folder")
     oca = oca_setup(os.getcwd())
     oca_facts, oca_paths = {"repos": dict(oca["commits"]), "dependencies": []}, []
+    enterprise = oca["enterprise"] if oca["edition"] == "enterprise" else ""
     if checks["manifest"]["ok"]:
         checks["dependencies"], oca_facts, oca_paths = dependency_check(o.repo, o.module, manifest, oca)
     else:
@@ -483,7 +537,7 @@ def main():
     elif checks["manifest"]["ok"] and checks["lint"]["ok"] and checks["dependencies"]["ok"]:
         checks["install"], checks["tests"], checks["coverage"] = install_and_test(
             o.repo, o.module, os.path.dirname(os.path.abspath(o.report)) if o.report else os.getcwd(), o.report,
-            oca_paths, oca["library"])
+            oca_paths, oca["library"], enterprise)
     else:
         first = "the dependencies" if checks["manifest"]["ok"] and checks["lint"]["ok"] else "the manifest and lint problems"
         for name in ("install", "tests", "coverage"):
@@ -491,8 +545,13 @@ def main():
     checks["outside_module"], changed = outside_check(o.repo, o.module, o.base)
     checks["ac_tests"] = ac_check(path, o.ts)
     ok = all(c["ok"] for c in checks.values())
-    print(json.dumps({"module": o.module, "ok": ok, "checks": checks, "files_changed": changed, "oca": oca_facts},
-                     ensure_ascii=False))
+    out = {"module": o.module, "ok": ok, "checks": checks, "files_changed": changed, "oca": oca_facts,
+           "odoo": odoo_release()}
+    if enterprise:
+        out["enterprise"] = {"commit": oca["enterprise_commit"],
+                             "dependencies": sorted(oca.get("enterprise_used", {}).values(),
+                                                    key=lambda d: (not d["direct"], d["module"]))}
+    print(json.dumps(out, ensure_ascii=False))
     return 0 if ok else 1
 
 

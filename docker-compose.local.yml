@@ -15,6 +15,9 @@ services:
   odoo-check:
     mem_limit: 2g
 
+  odoo-check-16:
+    mem_limit: 2g
+
   # Test mailbox, laptop only: catches every gate email n8n sends, so nothing leaves this machine.
   # Read the emails at http://localhost:8025 . n8n reaches it as mailpit:1025 (credential "Gate mail").
   # The server has no mailpit: there "Gate mail" points at the real SMTP server.

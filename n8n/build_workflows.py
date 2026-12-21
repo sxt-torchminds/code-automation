@@ -164,10 +164,11 @@ STATE_COLUMNS = ["status", "stage", "category", "rounds_analyse", "rounds_build"
 # deploy.py and CA – clients ("Add a client") write the current list into it; the generated files hold a
 # placeholder until then.
 CLIENT_PLACEHOLDER = "(no client yet: add one with the Add a client form)"
-# The Odoo versions a client may be registered on: the versions the runner builds and tests on (its image and the
-# Gate 2 sandbox are Odoo 20.0). A client on another version could be saved, but every real run for it would stop at
-# analyse. Add a version here when a runner image for it exists (and its OCA library: /refs/oca-<version>).
-ODOO_VERSIONS = ["20.0"]
+# The Odoo versions a client may be registered on: the versions the runner builds and tests on (runner/stages.py
+# ODOO_VERSIONS: the Odoo source the agent reads, a Gate 2 sandbox per version, and the OCA library per version at
+# /refs/oca-<version>). Community or Enterprise, each. A client on another version could be saved, but every real run
+# for it would stop at analyse: add a version here only once the runner has it.
+ODOO_VERSIONS = ["20.0", "16.0"]
 
 
 def client_label(row):
@@ -2125,7 +2126,8 @@ return [{{ json: {{ client: {RUN}.client, oca_repos: [...new Set([...have, ...ad
     wf.add("Fetch the added OCA repositories", "n8n-nodes-base.httpRequest", 4.2, {
         "method": "POST", "url": f"{RUNNER}/refs/sync", "authentication": "genericCredentialType",
         "genericAuthType": "httpHeaderAuth", "sendBody": True, "specifyBody": "json",
-        "jsonBody": "={{ JSON.stringify({ repos: $('Add the approved OCA repositories').first().json.added, wait: false, "
+        "jsonBody": "={{ JSON.stringify({ repos: $('Add the approved OCA repositories').first().json.added, "
+                    "version: " + RUN + ".version, wait: false, "
                     "...(" + RUN + ".mode === 'live' ? {} : { simulate: true }) }) }}",
         "options": {"timeout": 30000, "response": {"response": {"fullResponse": True, "neverError": True}}}},
         (6700, YG + 200), credentials=CODE_RUNNER, onError="continueRegularOutput",
@@ -2483,7 +2485,7 @@ function ocaList(v) {
   if (out.length > 50) errors.push('OCA repositories: at most 50.');
   return out;
 }
-const OCA_VERSIONS = ['20.0'];   // the shared OCA library exists for these Odoo versions (paths per version: /refs/oca-<version>)
+const OCA_VERSIONS = VERSIONS;   // the shared OCA library has a copy per supported Odoo version (/refs/oca-<version>)
 const action = clean(b.action || 'add').toLowerCase();
 const actor = clean(b.actor) || 'CA admin API';
 let out = { action, actor, simulate: b.simulate ?? null };
@@ -2592,10 +2594,15 @@ const facts = factsTable([
 // Each OCA repository as checked on GitHub: it exists under OCA with a branch for the client's Odoo version.
 const ocaChecks = (check?.oca_repos ?? check?.repos ?? []).map((r) => [`OCA/${esc(r.repo)}`,
   yes(r.branch, `Found, branch ${c.version}`, 'Not usable') + (r.commit ? ` <code>${esc(String(r.commit).slice(0, 12))}</code>` : '')]);
+// Enterprise clients: is Odoo Enterprise (this version) available to the Gate 2 checks? Information, not a refusal.
+const ent = check?.enterprise;
+const entRow = added && c.edition === 'enterprise' ? [['Odoo Enterprise for the checks', ent?.present
+  ? badge('Available', C.ok, C.ok_soft) + ` branch ${esc(c.version)}` + (ent.commit ? ` <code>${esc(String(ent.commit).slice(0, 12))}</code>` : '')
+  : badge('Not available', C.warn, C.warn_soft) + ' Runs are built and checked with Odoo Community only, so modules may not depend on Enterprise modules. To check with Enterprise, put a read-only token in secrets/odoo-enterprise/token on the runner (see secrets.example/README.md).' + (ent?.problem ? ` <span style="color:#6b7280">(${esc(ent.problem)})</span>` : '')]] : [];
 const checks = added ? factsTable([
   ['GitHub App on the code repo', yes(check?.code_repo?.installed, 'Installed', 'Not installed') + ` ${check?.code_repo?.branch_exists ? 'branch ' + esc(c.default_branch) + ' found' : ''}`],
   ['GitHub App on the memory repo', yes(check?.memory_repo?.installed, 'Installed', 'Not installed')],
-  ...ocaChecks,
+  ...ocaChecks, ...entRow,
   ['Checked', check?.simulated ? badge('Simulated (automated test)', C.warn, C.warn_soft) : 'Live, against GitHub'],
 ]) : setOca && ocaChecks.length ? factsTable([...ocaChecks,
   ['Checked', check?.simulated ? badge('Simulated (automated test)', C.warn, C.warn_soft) : 'Live, against GitHub']]) : '';
@@ -2625,7 +2632,8 @@ def build_clients(target):
         "Code automation GitHub App is installed on the client's code repo and on its memory repo.\n\n"
         "1. **Form** (people, admins only: ca_settings.admin_emails) → calls the API below and shows its answer.\n"
         "2. **API** (header X-CA-Admin-Token): checks the request, asks the runner whether the app can reach both "
-        "repos (and whether each OCA repository has a 20.0 branch), saves the client, has the OCA library fetch its "
+        "repos (and whether each OCA repository has a branch for the client's Odoo version), saves the client, has "
+        "the OCA library fetch its "
         "OCA repositories, writes the new client list into the intake form(s), emails the admins.\n"
         "3. **Change OCA repositories** (form, admins; API action set_oca): replaces a client's OCA list after the "
         "same GitHub check.\n\n"
@@ -2665,7 +2673,8 @@ def build_clients(target):
     wf.add("Change OCA repositories form", "n8n-nodes-base.formTrigger", 2.6, {
         "authentication": "n8nUserAuth",
         "formTitle": "Change a client's OCA repositories",
-        "formDescription": "Sets the OCA repositories a client runs in production (github.com/OCA, Odoo 20.0). The "
+        "formDescription": "Sets the OCA repositories a client runs in production (github.com/OCA, on the client's "
+                           "Odoo version: 16.0 or 20.0). The "
                            "agent may read only these, and the client's modules may depend only on their modules. "
                            "The new list applies to new runs. Leave the list empty to remove them all. Admins only.",
         "formFields": {"values": [
@@ -2679,7 +2688,8 @@ def build_clients(target):
                     "includeUserInOutput": True, "customCss": FORM_CSS},
     }, (0, -420), webhookId=nid("ca-clients", "oca-form/webhook"),
         notes="Admins only (ca_settings.admin_emails). Each repository is checked on GitHub (it exists under OCA with "
-              "a 20.0 branch) before the list is saved; the shared OCA library then fetches the new ones.")
+              "a branch for the client's Odoo version) before the list is saved; the shared OCA library then "
+              "fetches the new ones.")
     code(wf, "Read the form", (240, -200), """
 const f = $input.first().json;
 if ($('Change OCA repositories form').isExecuted)
@@ -2728,13 +2738,14 @@ return [{ json: { action: 'add', display_name: f.display_name, client: f.client,
         "method": "POST", "url": f"{RUNNER}/clients/check", "authentication": "genericCredentialType",
         "genericAuthType": "httpHeaderAuth", "sendBody": True, "specifyBody": "json",
         "jsonBody": "={{ JSON.stringify({ code_repo: $json.code_repo, memory_repo: $json.memory_repo, "
-                    "default_branch: $json.default_branch, oca_repos: $json.oca_repos, "
-                    "...($json.simulate ? { simulate: $json.simulate } : {}) }) }}",
+                    "default_branch: $json.default_branch, oca_repos: $json.oca_repos, version: $json.version, "
+                    "edition: $json.edition, ...($json.simulate ? { simulate: $json.simulate } : {}) }) }}",
         "options": {"timeout": 90000, "response": {"response": {"fullResponse": True, "neverError": True}}}},
         (1200, 200), credentials=CODE_RUNNER, onError="continueRegularOutput",
         notes="The runner asks GitHub, as the app: is it installed on both repos with the permissions runs need, is "
               "the code repo's default branch there, is neither repo archived; and is each OCA repository on "
-              "github.com/OCA with a 20.0 branch.")
+              "github.com/OCA with a branch for the client's Odoo version. For an Enterprise client it also says "
+              "whether Odoo Enterprise is available to the checks (information, never a refusal).")
     code(wf, "Read the check", (1440, 200), """
 const r = $input.first().json;
 const status = Number(r.statusCode) || 0, body = r.body && typeof r.body === 'object' ? r.body : {};
@@ -2762,10 +2773,11 @@ return [{ json: { ok: false, status: status === 200 ? 422 : status === 503 ? 503
     wf.add("Check the OCA repositories", "n8n-nodes-base.httpRequest", 4.2, {
         "method": "POST", "url": f"{RUNNER}/refs/check", "authentication": "genericCredentialType",
         "genericAuthType": "httpHeaderAuth", "sendBody": True, "specifyBody": "json",
-        "jsonBody": "={{ JSON.stringify({ repos: $json.oca_repos, ...($json.simulate ? { simulate: true } : {}) }) }}",
+        "jsonBody": "={{ JSON.stringify({ repos: $json.oca_repos, version: $json.version, ...($json.simulate ? { simulate: true } : {}) }) }}",
         "options": {"timeout": 90000, "response": {"response": {"fullResponse": True, "neverError": True}}}},
         (1440, 500), credentials=CODE_RUNNER, onError="continueRegularOutput",
-        notes="The runner asks GitHub whether each repository exists under OCA with a 20.0 branch.")
+        notes="The runner asks GitHub whether each repository exists under OCA with a branch for the client's Odoo "
+              "version (16.0 or 20.0).")
     code(wf, "Read the OCA check", (1680, 500), """
 const r = $input.first().json;
 const status = Number(r.statusCode) || 0, body = r.body && typeof r.body === 'object' ? r.body : {};
@@ -2787,7 +2799,8 @@ return [{ json: { ok: false, status: status === 200 ? 422 : 502, errors, check: 
     wf.add("Fetch the OCA repositories", "n8n-nodes-base.httpRequest", 4.2, {
         "method": "POST", "url": f"{RUNNER}/refs/sync", "authentication": "genericCredentialType",
         "genericAuthType": "httpHeaderAuth", "sendBody": True, "specifyBody": "json",
-        "jsonBody": f"={{{{ JSON.stringify({{ repos: {c}.oca_repos, wait: false, ...({c}.simulate ? {{ simulate: true }} : {{}}) }}) }}}}",
+        "jsonBody": f"={{{{ JSON.stringify({{ repos: {c}.oca_repos, version: {c}.version, wait: false, "
+                    f"...({c}.simulate ? {{ simulate: true }} : {{}}) }}) }}}}",
         "options": {"timeout": 30000, "response": {"response": {"fullResponse": True, "neverError": True}}}},
         (2400, 60), credentials=CODE_RUNNER, onError="continueRegularOutput",
         notes="If the fetch cannot start now, the weekly sync or the client's next run fetches the repositories.")
@@ -2940,54 +2953,71 @@ return out;
     wf.add("Every Monday", "n8n-nodes-base.scheduleTrigger", 1.2, {
         "rule": {"interval": [{"field": "weeks", "weeksInterval": 1, "triggerAtDay": [1], "triggerAtHour": 3,
                                "triggerAtMinute": 0}]}}, (0, 520),
-        notes="Weekly, Monday 03:00: the OCA library fetches the latest 20.0 commit of every repository in use.")
+        notes="Weekly, Monday 03:00: the OCA library fetches, for each Odoo version in use, the latest commit of "
+              "every repository on that version's branch (and Odoo Enterprise for a version with Enterprise clients).")
     webhook(wf, "Sync OCA now", (0, 740), OCA_SYNC_PATH, "POST", "onReceived", auth=CA_API,
             notes="The same sync at once (header X-CA-Token). Body {\"simulate\": true} answers without GitHub "
                   "(automated tests).")
     read_settings(wf, "Read settings (OCA)", (240, 620))
     read_clients(wf, "Read clients (OCA)", (480, 620))
-    code(wf, "OCA repositories in use", (720, 620), """
-// Every OCA repository of an active client (ca_clients.oca_repos). The runner adds the framework's reference list
+    code(wf, "OCA repositories in use", (720, 620), f"const VERSIONS = {json.dumps(ODOO_VERSIONS)};" + """
+// One sync per Odoo version in use (each version has its own library, on its own OCA branch): every OCA repository
+// of the active clients on that version (ca_clients.oca_repos), and Odoo Enterprise when the version has Enterprise
+// clients. 20.0 always (the default version and the framework's reference list). The runner adds the reference list
 // (OCA_REFERENCE_REPOS) and every repository the library already holds (all: true).
-const repos = [...new Set($input.all().map((i) => i.json).filter((r) => r?.client && r.active !== false)
-  .flatMap((r) => String(r.oca_repos ?? '').toLowerCase().split(/[,;\\s]+/).filter(Boolean)))].sort();
+const clients = $input.all().map((i) => i.json).filter((r) => r?.client && r.active !== false);
 const simulate = $('Sync OCA now').isExecuted && $('Sync OCA now').first().json.body?.simulate === true;
-return [{ json: { repos, simulate } }];
+const versions = [...new Set(['20.0', ...clients.map((r) => String(r.version || '20.0'))])].filter((v) => VERSIONS.includes(v)).sort().reverse();
+return versions.map((version) => {
+  const mine = clients.filter((r) => String(r.version || '20.0') === version);
+  const repos = [...new Set(mine.flatMap((r) => String(r.oca_repos ?? '').toLowerCase().split(/[,;\\s]+/).filter(Boolean)))].sort();
+  return { json: { version, repos, enterprise: mine.some((r) => r.edition === 'enterprise'), simulate } };
+});
 """)
     wf.add("Sync the OCA library", "n8n-nodes-base.httpRequest", 4.2, {
         "method": "POST", "url": f"{RUNNER}/refs/sync", "authentication": "genericCredentialType",
         "genericAuthType": "httpHeaderAuth", "sendBody": True, "specifyBody": "json",
-        "jsonBody": "={{ JSON.stringify({ repos: $json.repos, all: true, wait: true, prune: true, ...($json.simulate ? { simulate: true } : {}) }) }}",
+        "jsonBody": "={{ JSON.stringify({ repos: $json.repos, version: $json.version, enterprise: $json.enterprise, all: true, wait: true, prune: true, ...($json.simulate ? { simulate: true } : {}) }) }}",
         "options": {"timeout": 3600000, "response": {"response": {"fullResponse": True, "neverError": True}}}},
         (960, 620), credentials=CODE_RUNNER, onError="continueRegularOutput",
-        notes="Waits for the sync (a first clone of a big repository takes minutes). A repository without a 20.0 "
-              "branch is reported and does not stop the others.")
+        notes="One request per Odoo version, each waiting for its sync (a first clone of a big repository takes "
+              "minutes). A repository without a branch for that version is reported and does not stop the others.")
     code(wf, "OCA problems", (1200, 620), """
-// Email the admins only when something needs them: a repository that could not be synced, a Python package a
-// module needs that the runner image does not have, or a sync that did not run at all.
+// Email the admins only when something needs them, in one email for every Odoo version synced: a repository that could
+// not be synced, a Python package a module needs that the runner image does not have, Odoo Enterprise that could not
+// be updated, or a sync that did not run at all.
 const s = $('Read settings (OCA)').first().json;
-const ask = $('OCA repositories in use').first().json;
-const r = $input.first().json;
-const status = Number(r.statusCode) || 0, body = r.body && typeof r.body === 'object' ? r.body : {};
-const problems = Object.entries(body.problems ?? {});
-const python = (body.python_packages ?? []).filter((p) => !p.installed && ask.repos.includes(p.repo));
-if (status === 200 && !problems.length && !python.length) return [];
+const asks = $('OCA repositories in use').all().map((i) => i.json);
+const results = $input.all().map((item, i) => {
+  const r = item.json, ask = asks[i] ?? { version: '?', repos: [] };
+  const status = Number(r.statusCode) || 0, body = r.body && typeof r.body === 'object' ? r.body : {};
+  return { ask, status, body, failed: status !== 200, error: body.error ?? r.error?.message ?? `HTTP ${status}`,
+    problems: Object.entries(body.problems ?? {}),
+    python: (body.python_packages ?? []).filter((p) => p.installed === false && ask.repos.includes(p.repo)),
+    enterprise: ask.enterprise && body.enterprise?.configured && body.enterprise?.problem ? body.enterprise.problem : '' };
+});
+const needs = results.filter((x) => x.failed || x.problems.length || x.python.length || x.enterprise);
+if (!needs.length) return [];
 const admins = [...new Set(String(s.admin_emails || s.approver_email || '').split(/[;,\\s]+/).filter(Boolean))];
-const failed = status !== 200;
-const synced = Object.entries(body.synced ?? {});
-const html = emailHtml({ preheader: failed ? 'The OCA library could not be synced.' : `${problems.length} OCA repositor${problems.length === 1 ? 'y' : 'ies'} need attention.`,
-  kicker: 'OCA library', title: failed ? 'The OCA library sync did not run' : 'Some OCA repositories need attention',
-  intro: failed ? 'The weekly sync of the shared OCA library could not run. Runs still use the copies the library already holds; a client whose repository is missing fails at the start of its next stage with the reason.'
-    : "The weekly sync of the shared OCA library finished, but some repositories could not be brought up to date. Runs use the copy the library already holds, if any. A repository without a 20.0 branch is not ported to Odoo 20.0 yet: remove it from the client's OCA repositories (Change OCA repositories form) or wait for OCA.",
-  body: (failed ? callout(esc(body.error ?? r.error?.message ?? `HTTP ${status}`), C.bad, C.bad_soft) : '')
-    + (problems.length ? dataTable(['Repository', 'Problem'], problems.map(([k, v]) => [`OCA/${esc(k)}`, esc(v)])) : '')
-    + (python.length ? `<div style="font-weight:600;margin:16px 0 8px">Python packages not in the runner image</div>`
-      + dataTable(['Repository', 'Package', 'Needed by'], python.map((p) => [`OCA/${esc(p.repo)}`, `<code>${esc(p.requirement)}</code>`, esc((p.modules ?? []).join(', '))]))
-      + `<div style="font-size:13px;margin-top:6px">Gate 2 refuses a dependency on these modules until the package is added to the runner image (and to production). Nothing is installed automatically.</div>` : '')
-    + factsTable([['Repositories in use', esc(ask.repos.join(', ') || 'none')], ['Synced', esc(synced.map(([k, v]) => `${k} ${String(v.commit ?? '').slice(0, 12)}`).join(', ') || 'none')],
-      ['Checked', ask.simulate ? badge('Simulated (automated test)', C.warn, C.warn_soft) : 'Live, against GitHub']]),
+const allFailed = needs.length === results.length && results.every((x) => x.failed);
+const count = needs.reduce((n, x) => n + x.problems.length + (x.enterprise ? 1 : 0), 0);
+const section = (x) => `<div style="font-weight:600;font-size:15px;margin:20px 0 8px">Odoo ${esc(x.ask.version)}</div>`
+  + (x.failed ? callout(esc(x.error), C.bad, C.bad_soft) : '')
+  + (x.problems.length ? dataTable(['Repository', 'Problem'], x.problems.map(([k, v]) => [`OCA/${esc(k)}`, esc(v)])) : '')
+  + (x.enterprise ? dataTable(['Repository', 'Problem'], [['Odoo Enterprise', esc(x.enterprise)]]) : '')
+  + (x.python.length ? `<div style="font-weight:600;margin:16px 0 8px">Python packages not in the Odoo ${esc(x.ask.version)} images</div>`
+    + dataTable(['Repository', 'Package', 'Needed by'], x.python.map((p) => [`OCA/${esc(p.repo)}`, `<code>${esc(p.requirement)}</code>`, esc((p.modules ?? []).join(', '))]))
+    + `<div style="font-size:13px;margin-top:6px">Gate 2 refuses a dependency on these modules until the package is added to the runner image (and to production). Nothing is installed automatically.</div>` : '')
+  + factsTable([['Repositories in use', esc(x.ask.repos.join(', ') || 'none')],
+    ['Synced', esc(Object.entries(x.body.synced ?? {}).map(([k, v]) => `${k} ${String(v.commit ?? '').slice(0, 12)}`).join(', ') || 'none')]]);
+const html = emailHtml({ preheader: allFailed ? 'The OCA library could not be synced.' : `${count || 'Some'} OCA librar${count === 1 ? 'y item needs' : 'y items need'} attention.`,
+  kicker: 'OCA library', title: allFailed ? 'The OCA library sync did not run' : 'Some OCA repositories need attention',
+  intro: allFailed ? 'The weekly sync of the shared OCA library could not run. Runs still use the copies the library already holds; a client whose repository is missing fails at the start of its next stage with the reason.'
+    : "The weekly sync of the shared OCA library finished, but some repositories could not be brought up to date. Runs use the copy the library already holds, if any. Each Odoo version has its own copy, on its own OCA branch: a repository without a branch for a version is not ported to that version yet. Remove it from the clients on that version (Change OCA repositories form) or wait for OCA.",
+  body: needs.map(section).join('')
+    + factsTable([['Checked', asks.some((a) => a.simulate) ? badge('Simulated (automated test)', C.warn, C.warn_soft) : 'Live, against GitHub']]),
   cta: '', ctaNote: '', footer: 'Sent by the code-automation framework (CA – scheduler, weekly OCA library sync).' });
-return [{ json: { to: admins.join(', '), subject: `[OCA library] ${failed ? 'The sync did not run' : 'Repositories need attention'}`, html, sender: s.sender_email } }];
+return [{ json: { to: admins.join(', '), subject: `[OCA library] ${allFailed ? 'The sync did not run' : 'Repositories need attention'}`, html, sender: s.sender_email } }];
 """, lib=True)
     email(wf, "Email the OCA problems", (1440, 620), "={{ $json.to }}", "={{ $json.subject }}", "={{ $json.html }}",
           "={{ $json.sender }}")

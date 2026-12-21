@@ -5,12 +5,13 @@ n8n calls it over HTTP inside Docker (`http://runner:8000`); no port is publishe
 
 | File | Purpose |
 |---|---|
-| `Dockerfile` | Builds the image: Odoo 20 base, Claude Code, git, GitHub CLI, pandoc, pre-commit, coverage, plus the contract files, the stage prompts, `playbooks/` and `adapters/` |
+| `Dockerfile` | Builds the image: Odoo 20 base, the Odoo 16 source (read-only, at `/opt/odoo/16.0/odoo`, from the pinned `odoo:16.0` image), Claude Code, git, GitHub CLI, pandoc, pre-commit, coverage, plus the contract files, the stage prompts, `playbooks/` and `adapters/` |
+| `Dockerfile.gate2-16` | The Odoo 16.0 Gate 2 sandbox (service `odoo-check-16`): the pinned official `odoo:16.0` image with git, coverage and the same two check scripts |
 | `app.py` | Small web service, Python standard library only (endpoints below) |
 | `stages.py` | The real stages: analyse, build, review, retro (Claude Code, headless) and remember |
 | `prompts/` | Built-in instructions for each stage, used where `playbooks/<category>/` has none ([prompts/README.md](prompts/README.md)) |
-| `check_server.py` | The Gate 2 sandbox (service `odoo-check`): runs `adapters/odoo/check.py` away from every secret |
-| `refs_sync.py` | The shared OCA library (service `oca-sync`): clones and updates OCA repositories into the `refs` volume |
+| `check_server.py` | The Gate 2 sandboxes (services `odoo-check` for 20.0, `odoo-check-16` for 16.0): run `adapters/odoo/check.py` away from every secret |
+| `refs_sync.py` | The shared library (service `oca-sync`): clones and updates OCA repositories per Odoo version, and Odoo Enterprise when a token is given, into the `refs` volume |
 | `simulate.py` | Sample results for test runs (request field `simulate`): no AI, no repository, no cost |
 
 ## Endpoints
@@ -18,13 +19,13 @@ n8n calls it over HTTP inside Docker (`http://runner:8000`); no port is publishe
 | Call | Token | What it does |
 |---|---|---|
 | `GET /health` | no | `{"ok": true, "jobs": {"running": n, "queued": n}}`; used by the Docker healthcheck |
-| `POST /selftest` | yes | Checks Claude, the GitHub App (accepted by GitHub, where it is installed), the egress allowlist, the Gate 2 sandbox and test database, the stage settings, and the OCA library (`oca_refs`) |
+| `POST /selftest` | yes | Checks Claude, the GitHub App (accepted by GitHub, where it is installed), the egress allowlist, each version's Gate 2 sandbox (`gate2_sandbox`) and Odoo source (`odoo_versions`), the test database, the stage settings, and the library per version (`oca_refs`, with Enterprise: held, not configured, or its problem) |
 | `POST /stage` | yes | Starts a stage job (`contract/request.schema.json`). Answers `202` at once |
 | `GET /jobs/<request_id>` | yes | State and result of one job, for troubleshooting |
-| `POST /clients/check` | yes | `{code_repo, memory_repo, default_branch, oca_repos?}`: can the app reach both repos with the permissions runs need, is the branch there, does each OCA repository exist with a `20.0` branch? `200 {ok, problems, …, oca_repos}`; `503` when the app is not set up. Used by CA – clients |
-| `POST /refs/check` | yes | `{repos, simulate?}`: does each OCA repository exist on GitHub with a branch for this Odoo version? `200 {ok, problems, repos}`. Used by CA – clients (Change OCA repositories) |
-| `POST /refs/sync` | yes | `{repos, all?, wait?, prune?, simulate?}`: the OCA library fetches or updates these repositories (`all`: and every one it holds; `prune`: the list is complete, forget problems of others). `wait: false` answers `202` at once. `200` the report `{synced: {repo: {commit, changed, modules}}, problems: {repo: reason}, python_packages}`; `503` when the library service cannot be reached. Used by CA – clients, CA – code run (Gate 1) and CA – scheduler (weekly) |
-| `POST /refs/status` | yes | `{repos?}`: what the library holds (commit and module count per repository, what is missing, Python packages not installed) |
+| `POST /clients/check` | yes | `{code_repo, memory_repo, default_branch, oca_repos?, version?, edition?}`: can the app reach both repos with the permissions runs need, is the branch there, does each OCA repository exist with a branch for the client's version (default `20.0`)? For an Enterprise client also `enterprise: {present, commit, problem}` (information, never a refusal). `200 {ok, problems, …, oca_repos}`; `503` when the app is not set up. Used by CA – clients |
+| `POST /refs/check` | yes | `{repos, version?, simulate?}`: does each OCA repository exist on GitHub with a branch for that Odoo version (default `20.0`; `400` for one the runner does not support)? `200 {ok, problems, repos}`. Used by CA – clients (Change OCA repositories) |
+| `POST /refs/sync` | yes | `{repos, version?, all?, wait?, prune?, enterprise?, simulate?}`: that version's OCA library (default `20.0`) fetches or updates these repositories, and with `enterprise: true` that version's Odoo Enterprise (`all`: and every one it holds; `prune`: the list is complete, forget problems of others). `wait: false` answers `202` at once. `200` the report `{synced: {repo: {commit, changed, modules}}, problems: {repo: reason}, python_packages}`; `503` when the library service cannot be reached. Used by CA – clients, CA – code run (Gate 1) and CA – scheduler (weekly) |
+| `POST /refs/status` | yes | `{repos?, version?}`: what that version's library holds, and its Enterprise copy (commit and module count per repository, what is missing, Python packages not installed) |
 | `POST /github/verify` | yes | `{signature, body_base64}`: was this webhook delivery signed with the app's webhook secret? `200 {valid}`. Used by CA – GitHub events |
 | `POST /github/pr-status` | yes | `{repo, pull_number, branch, since, simulate?}`: the pull request now (open, merged, closed; who) and the latest change request submitted after `since` with its line comments; refused (`409`) when the pull request is not on the run branch. Used by CA – GitHub events' missed-event check |
 | `POST /github/review-comments` | yes | `{repo, pull_number, review_id, simulate?}`: the review's comments on lines of code (`pull_requests: read`, at most 50). `200 {simulated, comments:[{path, line, user, body}]}`; `422` app not installed; `503` not set up; `502` GitHub error. Used by CA – GitHub events |
@@ -122,7 +123,7 @@ ran with (`agent`), and the run report shows them per stage.
 | `repo/` | The client's code repository: cloned at analyse, fetched again at every stage |
 | `memory/` | The client's memory repository (read-only for the agent) |
 | `report/` | `ts_draft_v<n>.md` per draft, `ts_approved.md` (the last draft, fixed when the first build starts), `ts_asbuilt.md`, Gate 2 logs |
-| `CLAUDE.md` | The run's facts for the agent, rewritten before every stage: client, versions, paths, the Gate 2 command, Odoo 20 rules |
+| `CLAUDE.md` | The run's facts for the agent, rewritten before every stage: client, versions, paths, the Gate 2 command, the rules of the client's Odoo version and edition |
 | `run.json` | What the runner keeps between stages: module name, agent sessions, build and review counts |
 
 Workspaces are deleted at runner start-up once untouched for 30 days (`JOB_RETENTION_DAYS`).
@@ -147,16 +148,34 @@ with hooks switched off, so a hook written into the repo never runs.
 **Gate 2** (`adapters/odoo/check.py`, a stand-in for the adapter owner's checks with the same output): manifest,
 lint (Python compiles; XML and CSV parse; manifest data files exist), install in a fresh database, the module's own
 tests, coverage of the module's code of 80% or more, no file changed outside the module, and a test for every AC-n of
-the approved spec. Installing a module runs code the agent wrote, so the checks run in the **Gate 2 sandbox**
-(service `odoo-check`, same image): it has no secrets but the test database's password, and no internet. The agent
-and the runner call it through the same script (`ODOO_CHECK_URL`). Each install uses its own database on
+the approved spec. Installing a module runs code the agent wrote, so the checks run in the **Gate 2 sandbox** of the
+client's Odoo version (service `odoo-check`, same image, for 20.0; `odoo-check-16`, the official 16.0 image, for 16.0):
+each has no secrets but the test database's password, and no internet. The agent and the runner call it through the
+same script (`ODOO_CHECK_URL`, or `ODOO_CHECK_URL_16` for a 16.0 client). Gate 2 reports which Odoo it ran on
+(`details.odoo`); the runner refuses a result from the wrong version.
+
+**Versions and editions** (`stages.py` `ODOO_VERSIONS`). The client's `version` picks the Odoo source the agent reads
+(`--add-dir`), the sandbox, the OCA library and the rules in `CLAUDE.md` (Odoo 16: `<tree>`, `attrs`/`states`,
+`security/ir.model.access.csv`, `from odoo import _`; Odoo 20: `<list>`, `invisible="..."`, `security/ir.access.csv`,
+`self.env._`). A version the runner does not have fails at analyse with the reason. For an Enterprise client, when the
+Enterprise source is configured, the runner fetches that version's Enterprise into `/refs/enterprise-<version>/`,
+gives the agent read access to it, and Gate 2 installs the Enterprise modules the build depends on; the pull request
+lists them ("Odoo Enterprise dependencies", `details.enterprise_dependencies`). Without it the agent is told the checks
+have Community only. A Community client never sees the Enterprise folder, and Gate 2 refuses a dependency on an
+Enterprise module with a plain message.
+
+**Odoo Enterprise source.** Private and licensed: `oca-sync` fetches it only with a read-only GitHub token in
+`secrets/odoo-enterprise/token` (mounted into `oca-sync` only; sent as an HTTP header, never in a URL or log), from
+`https://github.com/odoo/enterprise.git` or `ODOO_ENTERPRISE_GIT_URL` (a company mirror). The token's absence is not
+an error: Enterprise clients are then checked with Community only. Each install uses its own database on
 `odoo-test-db` (PostgreSQL 16), dropped afterwards.
 
-**OCA** (`refs_sync.py`, service `oca-sync`). The shared library `/refs/oca-20.0/<repo>/` is a Docker volume that only
-`oca-sync` writes; the runner and the Gate 2 sandbox mount it read-only. `oca-sync` clones each repository with
-`--depth 1 --branch 20.0` through the egress proxy and records in `manifest.json` its commit, its modules (name,
+**OCA** (`refs_sync.py`, service `oca-sync`). The shared library `/refs/oca-<version>/<repo>/` (16.0 and 20.0) is a
+Docker volume that only `oca-sync` writes; the runner and the Gate 2 sandboxes mount it read-only. `oca-sync` clones
+each repository with `--depth 1 --branch <version>` through the egress proxy and records in `manifest.json` its commit, its modules (name,
 summary, licence, dependencies, installable) and the Python packages they need (`external_dependencies`: reported,
-never installed). A repository with no `20.0` branch, or one that does not exist, is reported with the reason and
+never installed; whether the image has them is known for 20.0 only, and the 16.0 install reports a missing one). A
+repository with no branch for the version, or one that does not exist, is reported with the reason and
 never stops the others; an update that fails keeps the copy already there. An update waits until no Gate 2 install
 is reading the library (a file lock across containers). It syncs at runner start-up (everything it holds), when a
 stage needs a repository it does not hold yet, and weekly from CA – scheduler. Only the runner can reach `oca-sync`
@@ -171,7 +190,7 @@ before Claude is called), and then:
 - lists them in `CLAUDE.md` with their commit and ported modules, with the rule "depend only on these";
 - writes `oca.json` into the workspace, which Gate 2 reads: the agent cannot change it;
 - after analyse, checks each repository the agent proposes (`details.oca.proposals`: fetched, the modules exist and
-  are installable on 20.0) so Gate 1 can offer it; a proposal is only probed, so a wrong one leaves no trace;
+  are installable on the client's version) so Gate 1 can offer it; a proposal is only probed, so a wrong one leaves no trace;
 - after build and review, reports every OCA module the change depends on with its commit (`details.oca_dependencies`)
   and lists them in the pull request ("OCA dependencies", with the licences: most OCA modules are AGPL-3).
 
@@ -180,9 +199,9 @@ standard Odoo, then the client's repository, then the client's OCA repositories.
 with what to do, for example "partner_firstname is in OCA repository partner-contact, which is not one of this
 client's OCA repositories (none). Do not depend on it: build what is needed inside x_module, or propose
 partner-contact at Gate 1". A module marked not installable, or one needing a Python package the image lacks, fails
-the same way. For an Enterprise client the message says the module may be an Odoo Enterprise module, which the checks
-cannot install (they have Odoo Community only), and `CLAUDE.md` tells the agent so before it designs anything: an
-Enterprise need becomes an open point at Gate 1. Only the OCA repositories the module needs go on the addons path; coverage and "no change outside the
+the same way. For an Enterprise client without the Enterprise source, the message says the module may be an Odoo
+Enterprise module, which the checks cannot install (they have Odoo Community only), and `CLAUDE.md` tells the agent so
+before it designs anything: an Enterprise need becomes an open point at Gate 1. Only the OCA repositories the module needs go on the addons path; coverage and "no change outside the
 module" still judge only the client's module. The self-test's `oca_refs` lists the synced repositories with their
 commits and anything missing.
 
@@ -194,8 +213,9 @@ n8n sent the right input. Every simulated result carries `details.simulated: tru
 a sample `cost_usd`.
 
 **Tests.** `python runner/tests/test_github_app.py` (GitHub App code, pretend GitHub). The stages, inside the runner
-(a scripted stand-in for Claude, local git remotes and a fake OCA library made of local git repositories; the Gate 2
-checks are real, in the sandbox; about 10 minutes):
+(a scripted stand-in for Claude, local git remotes, a fake OCA library and a stand-in Odoo Enterprise made of local
+git repositories, never the real ones; the Gate 2 checks are real, in the sandbox of each version: an Odoo 16.0 client
+is installed and tested on real Odoo 16; about 12 minutes):
 
     docker cp runner/tests/test_stages.py code-automation-runner-1:/tmp/test_stages.py
     docker exec -e RUNNER_DIR=/runner code-automation-runner-1 python3 /tmp/test_stages.py

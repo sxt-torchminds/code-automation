@@ -214,7 +214,10 @@ secret is entered anywhere: GitHub access is the app's, with a token limited to 
 **People:** the **Add a client** form (`/form/ca-add-client`, n8n login, only `admin_emails`): client name, short name,
 code repository, memory repository, default branch (optional, `main`), Odoo version, edition, and the OCA repositories
 the client runs in production (optional). The form offers only the Odoo versions the runner builds and tests on (20.0
-for now: `ODOO_VERSIONS` in `build_workflows.py`); the API refuses any other with the reason. The page then says "Client added" or lists every problem. The **Change OCA
+and 16.0: `ODOO_VERSIONS` in `build_workflows.py`), Community or Enterprise; the API refuses any other version with the
+reason. The page then says "Client added" or lists every problem. For an Enterprise client the *Client added* email
+also says whether Odoo Enterprise is available to the checks (it needs a read-only token on the runner,
+`secrets/odoo-enterprise/token`); without it the client's runs are checked with Community only. The **Change OCA
 repositories** form (`/form/ca-client-oca`, same people) replaces a client's OCA list.
 
 **Systems:** `POST <n8n>/webhook/ca/clients` with header `X-CA-Admin-Token` (value in `secrets/ca_admin_token`):
@@ -233,11 +236,11 @@ repositories** form (`/form/ca-client-oca`, same people) replaces a client's OCA
 | `422` | The GitHub App cannot reach a repo: not installed, a missing permission, an archived repo, or no such branch |
 | `502` / `503` | GitHub could not be asked (unreachable), or the GitHub App is not set up on the runner yet |
 
-`"oca_repos"` (optional, Odoo 20.0 clients) is a list or comma-separated text of OCA repositories, by name
+`"oca_repos"` (optional) is a list or comma-separated text of OCA repositories, by name
 (`partner-contact`), `OCA/partner-contact` or GitHub address. `{"action": "set_oca", "client": "acme", "oca_repos":
 "partner-contact, server-ux"}` replaces the list (`200`; an empty list removes them all). Each repository is checked on
-GitHub before it is saved (it exists under OCA and has a `20.0` branch; `422` with the reason otherwise), the OCA
-library fetches it at once, and the admins get an email with the list before and after.
+GitHub before it is saved (it exists under OCA and has a branch for the client's Odoo version; `422` with the reason
+otherwise), that version's OCA library fetches it at once, and the admins get an email with the list before and after.
 
 `{"action": "deactivate", "client": "acme"}` takes a client off the intake form and refuses new runs for it (`200`);
 runs already started go on, and its history stays. Small edits (name, default branch, version) can be made in the table;
@@ -260,7 +263,8 @@ In n8n:
   every stage request carries (`client_profile.oca_repos`, only when the client has some: a client without OCA sends
   exactly the same request as before). The run's record keeps the list (`ca_runs.oca_repos`).
 - **Gate 1.** The page shows the client's OCA repositories with the commits the agent read, and any repository the
-  agent proposes, with the modules, why, the fallback if it is not added, and whether the runner found it for 20.0.
+  agent proposes, with the modules, why, the fallback if it is not added, and whether the runner found it for the
+  client's Odoo version.
   Each proposal found is a required choice with Approve: *Add to the client* or *Do not add* (one that was not found
   cannot be added). An added repository is saved to the client in `ca_clients` (`changed_by` names the run), the
   library fetches it, and the build may depend on it; a declined one reaches the build and review as a decision to
@@ -270,10 +274,12 @@ In n8n:
   be sent, the run goes on.
 - **Gate 3 and the run report** list every OCA module the change depends on, with its repository, commit and licence
   (`ca_runs.oca_dependencies`); the run report also lists the client's repositories and the Gate 1 proposals.
-- **Weekly sync.** CA – scheduler, every Monday at 03:00, asks the runner to update the library with every active
-  client's repositories (`POST /refs/sync`, `prune`: problems of repositories no client uses are forgotten). It emails
-  the admins ("[OCA library] Repositories need attention") only when a repository could not be synced or an OCA module
-  needs a Python package the image lacks. Run it now: `POST <n8n>/webhook/ca/admin/oca-sync` with `X-CA-Token`
+- **Weekly sync.** CA – scheduler, every Monday at 03:00, asks the runner to update the library once per Odoo version in
+  use (20.0 always), each time with the repositories of the active clients on that version (`POST /refs/sync` with
+  `version`; `prune`: problems of repositories no client uses are forgotten; `enterprise: true` when the version has
+  Enterprise clients). It emails the admins once, with a section per version ("[OCA library] Repositories need
+  attention"), only when a repository could not be synced, an OCA module needs a Python package the image lacks, or a
+  configured Odoo Enterprise could not be updated. Run it now: `POST <n8n>/webhook/ca/admin/oca-sync` with `X-CA-Token`
   (`{"simulate": true}` in tests).
 
 ## Run report
@@ -334,9 +340,9 @@ step:
    (`odoo-test-db`) and the egress proxy.
 2. **Self-test**: `docker exec code-automation-runner-1 python3 /runner/app.py selftest`. Every part must say
    `"ok": true`: `claude` (a tiny real call, under USD 0.01), `github` (the app and where it is installed), `egress`
-   (a site off the allowlist is refused), `test_db`, `gate2_sandbox`.
+   (a site off the allowlist is refused), `test_db`, `gate2_sandbox` (one sandbox per Odoo version), `odoo_versions`.
 3. **The client**: registered in `ca_clients` (the Add a client form checks it), the GitHub App installed on its
-   code repository and its memory repository, the Odoo version `20.0` (the runner tests on Odoo 20). For the first
+   code repository and its memory repository, the client's Odoo version (`20.0` or `16.0`) and edition. For the first
    run use `test-client` (`test-client-addons`, `memory-test-client`), not a real client.
 4. **The cost limit**: `max_run_cost_usd` in `ca_settings` (USD 250). Each stage also has its own cap (runner
    README, Stages). When the run reaches the limit, the next stage waits for a Cost limit decision.
@@ -402,7 +408,7 @@ record through the n8n API. The runner's GitHub App code has its own unit tests 
 
 | Scenario | Proves |
 |---|---|
-| `form` | The generated forms: no base branch field, run mode on the laptop form only, "Project name"; the Add a client form (with its OCA field, offering only Odoo 20.0) and the Change OCA repositories form need a login and ask for no secret; the deployed intake form lists exactly the active clients; the API's own base branch is used |
+| `form` | The generated forms: no base branch field, run mode on the laptop form only, "Project name"; the Add a client form (with its OCA field, offering Odoo 20.0 and 16.0) and the Change OCA repositories form need a login and ask for no secret; the deployed intake form lists exactly the active clients; the API's own base branch is used |
 | `clients` | Admin token required; every bad field listed; an Odoo version the runner cannot build refused with the reason; duplicate name or repo refused; a repo the app cannot reach refused; a new client is saved, put on the intake form, confirmed by email, and starts runs from its own branch with its own profile; deactivated, it is off the form and refused (GitHub check simulated) |
 | `category` | "Not sure": analyse suggests the category, Gate 1 shows why and preselects it, the approver changes it, the build gets the confirmed one; a chosen category the agent agrees with is a fact, not a field; one it disputes is asked, the requester's preselected |
 | `happy` | Every gate by its page, Gate 4 released, a lesson kept with edited wording; record, events, memory decisions, closing email with the run report summary and the full report attached (every section), cost per stage in the record; the FS file reaches the runner byte for byte (SHA-256) |
@@ -424,9 +430,10 @@ record through the n8n API. The runner's GitHub App code has its own unit tests 
 | `reminders` | One reminder after `reminder_hours`, at most one a day, logged, link works |
 | `priority` | With the runner busy, a high-priority stage that arrived later starts before a waiting low-priority one |
 | `expiry` | An unanswered gate: the link says expired and the run closes as expired |
-| `oca_client` | A client's OCA list: bad names and OCA on another Odoo version refused (400); a repository with no 20.0 branch refused with the reason (422) and nothing saved; names cleaned (`OCA/x`, GitHub address, duplicates); saved, in the confirmation email with each check; in every stage request and the run's record; Gate 1 lists it and asks nothing; Gate 3 and the run report list the OCA dependencies; `set_oca` changes it (checked, emailed before and after), refuses an unported one, 404 for an unknown client, empties it, after which runs send no OCA list |
-| `oca_gate1` | The agent proposes OCA repositories: Gate 1 shows them, only the one found for 20.0 can be added, Approve without the choice is refused; *Do not add* reaches build as a decision, leaves the client unchanged, is logged and emails no one; *Add to the client* saves it to the client (named after the run), emails the admins (before and after, who decided), reaches build and review, is logged and in the run report; the next run starts with it and is not asked again |
-| `oca_sync` | The weekly OCA sync run now: a repository a client uses that cannot be synced is emailed to the admins with the reason; nothing to report sends nothing; the webhook needs its token |
+| `oca_client` | A client's OCA list: bad names and OCA on another Odoo version refused (400); a repository with no branch for the client's version refused with the reason (422) and nothing saved; names cleaned (`OCA/x`, GitHub address, duplicates); saved, in the confirmation email with each check; in every stage request and the run's record; Gate 1 lists it and asks nothing; Gate 3 and the run report list the OCA dependencies; `set_oca` changes it (checked, emailed before and after), refuses an unported one, 404 for an unknown client, empties it, after which runs send no OCA list |
+| `oca_gate1` | The agent proposes OCA repositories: Gate 1 shows them, only the one found for the client's version can be added, Approve without the choice is refused; *Do not add* reaches build as a decision, leaves the client unchanged, is logged and emails no one; *Add to the client* saves it to the client (named after the run), emails the admins (before and after, who decided), reaches build and review, is logged and in the run report; the next run starts with it and is not asked again |
+| `oca_sync` | The weekly OCA sync run now: one sync per Odoo version in use, with that version's clients' repositories, in one email with a section per version; a repository a client uses that cannot be synced is emailed to the admins with the reason; nothing to report sends nothing; the webhook needs its token |
+| `odoo16` | An Odoo 16.0 Enterprise client: OCA checked on the 16.0 branch (unported refused with the 16.0 reason), the *Client added* email shows 16.0 and whether Enterprise is available to the checks, runs reach the runner as 16.0 Enterprise with the OCA list, Gate 1 shows the client's OCA and a proposal checked for 16.0, `set_oca` checks on 16.0 |
 | `drive` | Drive on without a folder ID, and with Google refusing: the gate still goes out, says why there is no copy, logs it, no attachment; the closing email says the same for the run report and attaches it as a web page. With `CA_DRIVE_ROOT` set and the credential connected: the draft is saved, linked, attached as Word (v1, then v2), the folder is kept and the decision names the Drive revision |
 
 Not covered by these tests (check by hand): the Drive success path until the Google credential is connected (then
