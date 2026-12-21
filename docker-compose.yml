@@ -42,6 +42,21 @@ services:
       ODOO_CHECK_URL: http://odoo-check:8070
       ODOO_TEST_DB_HOST: odoo-test-db
       ODOO_TEST_DB_USER: odoo
+      # Model, effort and spending cap per stage. Empty: the runner's defaults (runner/README.md, "Stages"):
+      # Opus with high effort for analyse, build and review, Sonnet with medium effort for the retro.
+      CLAUDE_MODEL: ${CLAUDE_MODEL:-}
+      STAGE_MODEL_ANALYSE: ${STAGE_MODEL_ANALYSE:-}
+      STAGE_MODEL_BUILD: ${STAGE_MODEL_BUILD:-}
+      STAGE_MODEL_REVIEW: ${STAGE_MODEL_REVIEW:-}
+      STAGE_MODEL_RETRO: ${STAGE_MODEL_RETRO:-}
+      STAGE_EFFORT_ANALYSE: ${STAGE_EFFORT_ANALYSE:-}
+      STAGE_EFFORT_BUILD: ${STAGE_EFFORT_BUILD:-}
+      STAGE_EFFORT_REVIEW: ${STAGE_EFFORT_REVIEW:-}
+      STAGE_EFFORT_RETRO: ${STAGE_EFFORT_RETRO:-}
+      STAGE_BUDGET_ANALYSE: ${STAGE_BUDGET_ANALYSE:-10}
+      STAGE_BUDGET_BUILD: ${STAGE_BUDGET_BUILD:-40}
+      STAGE_BUDGET_REVIEW: ${STAGE_BUDGET_REVIEW:-15}
+      STAGE_BUDGET_RETRO: ${STAGE_BUDGET_RETRO:-5}
     secrets: [claude_credential, runner_token, odoo_test_db_password]
     volumes:
       - work_data:/work                        # jobs/ (job state, kept 30 days) + one workspace per run

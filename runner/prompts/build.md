@@ -14,6 +14,9 @@ branch that is already checked out. Work tests first:
 Change files inside the module folder only. Do not commit: the runner commits and pushes your work, and runs the
 checks once more for Gate 2.
 
+Your summary is shown to the approver: say what you found and
+changed, in plain words. Do not mention committing, pushing or the pull request; the runner adds those facts.
+
 Return status "done" when the full checks pass, "failed" when they still fail after your attempts (say what fails
 and why), or "needs_input" when the spec cannot be built as written (questions). In report, list what you built
 and any decision you had to take that the spec did not settle.

@@ -348,10 +348,11 @@ def t_happy():
     check(row["files_changed"].count("\n") == 2 and row["agent_minutes"] is not None, f"files/agent time: {row}")
     check("Time and agent cost by stage" in body and "sample figures" in body and "Release notes" in body
           and "Files changed" in body, "the done email lacks the run report summary")
+    check("Opus 5.5, high" in body and "Sonnet 5.5, medium" in body, "the done email lacks the model and effort per stage")
     report = attachment_text(done[-1], f"{run} run report.html")
     for part in ("RUN REPORT", "What changed", "Gate 2: automated checks", "Decisions", "Time and agent cost",
                  "Lessons (Gate 5)", "Review findings", "Release notes", "As-built technical specification",
-                 "/models/sale_order.py", "USD 4.23"):
+                 "/models/sale_order.py", "USD 4.23", "Opus&nbsp;5.5,&nbsp;high", "Model"):
         check(part in report, f"the run report lacks {part!r}")
     # the document arrived intact on the runner
     _, sha = spec_doc()
@@ -463,13 +464,17 @@ def t_drive():
     wait_for(other, "waiting: Gate 1", timeout=180)
     msg, link = decision_link(other, "gate1")
     if not DRIVE_ROOT:
-        check("not connected to the automation yet" in strip(mail_html(msg)) and not attachments(msg), "Google's refusal is not reported")
+        # Google refuses the fake folder: "not connected" while the credential is not connected, "not found" once it is
+        said = strip(mail_html(msg))
+        check(("not connected to the automation yet" in said or "Drive folder for the client folders was not found" in said)
+              and not attachments(msg), f"Google's refusal is not reported in plain words: {said[:300]}")
         check(any(k[0] == "document not saved" for k in kinds(other)), "Google's refusal is not logged")
         close(other)
-        end = strip(mail_html(mails(other, "closed at Gate 3")[-1]))
-        check("run report could not be saved" in end and "not connected to the automation yet" in end, "the report's Drive refusal is not explained")
+        end = strip(mail_html(mail_waiting(other, "closed at Gate 3")))
+        check("run report could not be saved" in end and ("not connected to the automation yet" in end
+              or "Drive folder for the client folders was not found" in end), "the report's Drive refusal is not explained")
         with PRINT:
-            print("       drive: the success path needs a connected Google Drive credential: "
+            print("       drive: the success path needs a real Drive folder: "
                   "set CA_DRIVE_ROOT=<folder id> and run this scenario again", flush=True)
         return
     body = strip(mail_html(msg))
@@ -648,8 +653,14 @@ def t_github():
     wait_for(run, "waiting: Gate 1")
     decide(run, "gate1", {"decision": "Approve", "comment": ""})
     wait_for(run, "waiting: Gate 3")
-    msg, _ = decision_link(run, "gate3")
+    msg, link = decision_link(run, "gate3")
     check("peer review" in strip(mail_html(msg)), "Gate 3 email is not the GitHub version")
+    # the page records nothing GitHub does not confirm: no outcome to pick, a hand-made answer is not trusted
+    _, page = http("GET", link)
+    check('name="outcome"' not in page and "Check GitHub now" in page, "the Gate 3 page still offers a hand-made outcome")
+    _, page = decide(run, "gate3", {"outcome": "Merged", "comment": "Trust me."})
+    check("is still open" in strip(page) and "Nothing was recorded" in strip(page), f"a hand-made Merged was not refused: {strip(page)[:300]}")
+    check(run_row(run)["status"] == "waiting: Gate 3", "a hand-made Merged moved the run")
     for name, ev, payload, reason in [
         ("wrong repo", "pull_request", pr_payload(run, "closed", True, repo="someone/else"), "not the code repo of a client"),
         ("not a run branch", "pull_request", pr_payload(run, "closed", True, branch="feature/x"), "not a run branch"),
@@ -683,8 +694,9 @@ def t_github():
 
 
 def t_github_missed():
-    """Webhook deliveries that never arrived: the 10-minute check finds a change request (with its line comments)
-    and a merge on GitHub and decides Gate 3; an open pull request, or a gate that opened only just now, is left."""
+    """Webhook deliveries that never arrived: the 10-minute check finds a change request (with its line comments) on
+    GitHub and decides Gate 3; an open pull request, or a gate that opened only just now, is left. The merge is then
+    found at once with Check GitHub now on the Gate 3 page."""
     run = start("sim-github", "Missed GitHub events")
     wait_for(run, "waiting: Gate 1")
     decide(run, "gate1", {"decision": "Approve", "comment": ""})
@@ -699,10 +711,12 @@ def t_github_missed():
     fb = runner_request(f"{run}-build-2")["input"]["feedback"][-1]["comment"]
     check("credit limit" in fb and "Line comments:" in fb and "x_module/models/sale_order.py:18" in fb, f"build feedback: {fb[:300]}")
     check(("github event caught up", "", "gate3", "Changes requested") in kinds(run), f"not logged: {kinds(run)}")
-    github_check({run: "merged"})
+    # the merge, found at once with Check GitHub now on the Gate 3 page
+    _, page = decide(run, "gate3", {"simulate": "merged"})
+    check("GitHub confirms: merged" in strip(page) and "by dev-c" in strip(page), f"confirmation page: {strip(page)[:300]}")
     wait_for(run, "waiting: Gate 4")
-    check("merged" in run_row(run)["gate3"].split(" | ")[-1], run_row(run)["gate3"])
-    check(sum(1 for k in kinds(run) if k[0] == "github event caught up") == 2, "the merge was not logged as caught up")
+    g3 = run_row(run)["gate3"].split(" | ")[-1]
+    check(g3.startswith("merged") and "confirmed with Check GitHub now" in g3, run_row(run)["gate3"])
     decide(run, "gate4", {"outcome": "Released", "defects": "0", "comment": ""})
     to_gate5_and_done(run)
 
@@ -958,7 +972,15 @@ def t_category():
     wait_for(own, "waiting: Gate 1")
     _, page = http("GET", decision_link(own, "gate1")[1])
     check("chosen by the requester; the agent agrees" in strip(page), "a chosen category is not shown as the requester's")
+    check('name="category"' not in page, "Gate 1 asks for the category although requester and agent agree")
     close(own)
+    # the agent disagrees with the requester: the approver decides, the requester's choice preselected
+    odd = start("sim-pass", "Monthly sales report", category="enhancement")
+    wait_for(odd, "waiting: Gate 1")
+    _, page = http("GET", decision_link(odd, "gate1")[1])
+    check("but the agent thinks it is Report" in strip(page), "the agent's different view is not shown")
+    check(re.search(r'name="category" value="Enhancement"[^>]*checked', page), "a disputed category is not asked, with the requester's preselected")
+    close(odd)
 
 
 def t_priority():

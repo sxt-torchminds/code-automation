@@ -188,8 +188,10 @@ FS document, at most 4 documents of different kinds, .pdf/.docx/.md/.txt only, n
 
 `category` is `enhancement`, `report` or `auto`. With `auto` (the form's "Not sure, let the AI suggest") the analyse
 stage decides which category the specification fits and says why. Gate 1 shows the category with where it came from
-(the requester, or the agent and its reason; the agent's view is shown when it disagrees with the requester), and the
-approver confirms or changes it. Later stages get the confirmed category, which picks their playbook. `ca_runs.category`
+(the requester, or the agent and its reason; the agent's view is shown when it disagrees with the requester). The
+approver is asked to confirm or change it only when something is open: the requester was not sure, or the agent
+disagrees. When requester and agent agree, the category is a fact on the page, not a field (Request changes with a
+comment can still change it). Later stages get the confirmed category, which picks their playbook. `ca_runs.category`
 always holds the current value; `ca_run_events` records "category suggested" and "category changed".
 
 `priority` (`low`, `normal`, `high`) orders the runner's queue: a free runner takes the highest-priority waiting stage
@@ -247,7 +249,8 @@ Every run that ends (done, rejected, closed, expired, failed) gets a run report,
 the decisions made, time and token cost. The closing email carries a summary (files changed, release notes, time and
 cost by stage, every decision) and the full report as an attachment: a web page, or a Word copy with a Google Doc link
 when Google Drive is on. The report holds the run's facts and outcome, lead time and agent time, the files changed and
-the Gate 2 checks, every decision with its comment, attempts, time and cost per stage, the Gate 5 lessons, the review
+the Gate 2 checks, every decision with its comment, the model and effort, attempts, time and cost per stage (from the
+runner's result, `agent`; see `runner/README.md`, "Stages"), the Gate 5 lessons, the review
 findings, the release notes and the as-built spec. `ca_runs` keeps the figures (`cost_usd`, `cost_by_stage`,
 `agent_minutes`, `files_changed`) for the metrics. On test runs the costs are sample figures and say so.
 
@@ -271,6 +274,12 @@ CA – GitHub events compares each live run that has waited at Gate 3 for more t
 not followed by an approval) decides Gate 3 as the webhook would have, with the line comments, and the run log says
 `github event caught up`. When GitHub cannot be asked, `github check failed` is logged at most every 6 hours per run
 and the run keeps waiting (the Gate 3 reminders still go out).
+
+**Check GitHub now.** On a live run, the Gate 3 page records nothing by hand: Merged typed on a page while the pull
+request is still open would let the run go on with code that is not in the client's branch. Its one button,
+**Check GitHub now**, asks GitHub at once (the same runner call); merged, closed or a change request decides Gate 3
+right away ("confirmed with Check GitHub now" in the record), an open pull request shows the page again with what
+GitHub says, and nothing is recorded. Test runs without GitHub (`sim-pass`) keep the outcome form.
 
 ## Environments
 
@@ -362,7 +371,7 @@ record through the n8n API. The runner's GitHub App code has its own unit tests 
 |---|---|
 | `form` | The generated forms: no base branch field, run mode on the laptop form only, "Project name"; the Add a client form needs a login and asks for no secret; the deployed intake form lists exactly the active clients; the API's own base branch is used |
 | `clients` | Admin token required; every bad field listed; duplicate name or repo refused; a repo the app cannot reach refused; a new client is saved, put on the intake form, confirmed by email, and starts runs from its own branch with its own profile; deactivated, it is off the form and refused (GitHub check simulated) |
-| `category` | "Not sure": analyse suggests the category, Gate 1 shows why and preselects it, the approver changes it, the build gets the confirmed one; a chosen category is shown as the requester's |
+| `category` | "Not sure": analyse suggests the category, Gate 1 shows why and preselects it, the approver changes it, the build gets the confirmed one; a chosen category the agent agrees with is a fact, not a field; one it disputes is asked, the requester's preselected |
 | `happy` | Every gate by its page, Gate 4 released, a lesson kept with edited wording; record, events, memory decisions, closing email with the run report summary and the full report attached (every section), cost per stage in the record; the FS file reaches the runner byte for byte (SHA-256) |
 | `questions_reject` | Questions loop; the answers reach analyse; Gate 1 Request changes needs a comment, reaches analyse as feedback (not a note), the next draft is v2 and the record names v1; closed at Gate 3 |
 | `gate1_reject` | Gate 1 Reject needs a comment; the run closes as `rejected: Gate 1` without building; the page and the email give the reason |
@@ -374,9 +383,9 @@ record through the n8n API. The runner's GitHub App code has its own unit tests 
 | `slow` | No result within the wait limit opens the retry gate; the late result of the first attempt is ignored |
 | `live_preflight` | Live mode reaches the real runner stages: for a client whose repository the GitHub App cannot reach, analyse stops before Claude is called (nothing spent) and the run fails with the plain reason |
 | `security` | API token required; every bad field reported; forged, other-gate and used links refused; the resume URL alone cannot wake a run; bad answers re-shown; client data never global |
-| `github_missed` | Missed deliveries: a gate opened moments ago and an open pull request are left alone; a change request found on GitHub (with its line comment) and then a merge decide Gate 3, recorded as found by the check and logged as caught up |
+| `github_missed` | Missed deliveries: a gate opened moments ago and an open pull request are left alone; a change request found on GitHub (with its line comment) decides Gate 3, recorded as found by the check and logged as caught up; the merge is then found at once with Check GitHub now |
 | `cost_limit` | The limit reached before review opens the Cost limit gate (review not sent); a limit at or below the amount spent, or none, is refused; Continue goes on with the new limit (logged, the comment reaches the agent); Stop ends as `failed: cost limit` with an email |
-| `github` | GitHub's ping answered; unsigned, wrongly signed and malformed deliveries refused (401); events from other repos, other branches, unknown runs and approvals ignored and logged; changes requested (with the review's line comments, simulated) and merge wake the run; a late event is ignored |
+| `github` | The Gate 3 page offers no hand-made outcome, and a Merged posted to it anyway is refused while the pull request is open; GitHub's ping answered; unsigned, wrongly signed and malformed deliveries refused (401); events from other repos, other branches, unknown runs and approvals ignored and logged; changes requested (with the review's line comments, simulated) and merge wake the run; a late event is ignored |
 | `stopped` | A run stopped in n8n is detected by the next answer and marked stopped |
 | `large_spec` | A 240 KB technical spec draft renders in the email and on the page |
 | `reminders` | One reminder after `reminder_hours`, at most one a day, logged, link works |

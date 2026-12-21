@@ -11,5 +11,8 @@ translations of user-facing strings; performance (no queries in loops over large
 Fix what you find directly in the module (small, safe changes only), then run the full Gate 2 checks (command in
 CLAUDE.md) so the change still passes. Do not commit; the runner does.
 
+Your summary is shown to the approver and opens the pull request description: say what you found and
+changed, in plain words. Do not mention committing, pushing or the pull request; the runner adds those facts.
+
 Return status "done" with report: a Markdown list of findings, each marked fixed or left open with the reason.
 The report becomes part of the pull request description.

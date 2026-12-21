@@ -23,7 +23,8 @@ Who does what:
   - Gate 2 is judged by the runner's own run of the checks after the agent has finished (adapters/odoo/check.py).
 
 Instructions: playbooks/<category>/system.md and stages/<stage>.md when the playbook has them, otherwise the
-built-in prompts in runner/prompts/. Each stage's spend is capped by Claude Code (--max-budget-usd, STAGE_BUDGET_USD);
+built-in prompts in runner/prompts/. Model and effort per stage: STAGE_DEFAULTS (Opus, high effort, for analyse,
+build and review; Sonnet, medium, for the retro), overridable with STAGE_MODEL_* / STAGE_EFFORT_*. Each stage's spend is capped by Claude Code (--max-budget-usd, STAGE_BUDGET_USD);
 n8n caps the whole run (max_run_cost_usd).
 """
 import glob
@@ -35,7 +36,17 @@ import subprocess
 from datetime import datetime, timezone
 
 GIT_BASE_URL = os.environ.get("GIT_BASE_URL", "https://github.com").rstrip("/")   # tests point this at local repos
-CLAUDE_MODEL = os.environ.get("CLAUDE_MODEL", "")                                 # empty: Claude Code's default
+# Model and effort of each stage. Thinking and checking (analyse, review) and writing the code (build) get the
+# strongest model; the retro only summarises. STAGE_MODEL_<STAGE> / STAGE_EFFORT_<STAGE> override one stage;
+# CLAUDE_MODEL, when set, replaces the default model of every stage that has no STAGE_MODEL_ of its own.
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
+STAGE_DEFAULTS = {"analyse": ("claude-opus-5-5", "high"), "build": ("claude-opus-5-5", "high"),
+                  "review": ("claude-opus-5-5", "high"), "retro": ("claude-sonnet-5-5", "medium")}
+CLAUDE_MODEL = os.environ.get("CLAUDE_MODEL", "").strip()
+STAGE_MODEL = {s: os.environ.get(f"STAGE_MODEL_{s.upper()}", "").strip() or CLAUDE_MODEL or m
+               for s, (m, _) in STAGE_DEFAULTS.items()}
+STAGE_EFFORT = {s: os.environ.get(f"STAGE_EFFORT_{s.upper()}", "").strip().lower() or e
+                for s, (_, e) in STAGE_DEFAULTS.items()}
 STAGE_BUDGET_USD = {s: float(os.environ.get(f"STAGE_BUDGET_{s.upper()}", d))
                     for s, d in (("analyse", 10), ("build", 40), ("review", 15), ("retro", 5))}
 RUNNER_DIR = os.environ.get("RUNNER_DIR", "/runner")
@@ -99,11 +110,23 @@ def claude_argv(stage, prompt, system, kind, resume=None):
             "--allowedTools", *tools(stage), "--disallowedTools", *DENIED]
     if kind == "api_key":
         argv.insert(1, "--bare")       # no local hooks or settings: every run starts the same way
-    if CLAUDE_MODEL:
-        argv += ["--model", CLAUDE_MODEL]
+    argv += ["--model", STAGE_MODEL[stage], "--effort", STAGE_EFFORT[stage]]
     if resume:
         argv += ["--resume", resume]
     return argv
+
+
+def stage_settings_errors():
+    """Model and effort settings that Claude Code would refuse. Shown by the self-test; a stage refuses to start."""
+    return [f"STAGE_EFFORT_{s.upper()}={e!r} is not one of {', '.join(EFFORTS)}"
+            for s, e in STAGE_EFFORT.items() if e not in EFFORTS]
+
+
+def agent_used(reply, stage):
+    """The model and effort a stage ran with, for its result: the configured model, or what Claude Code reports."""
+    used = list((reply or {}).get("modelUsage") or {})
+    model = STAGE_MODEL[stage] if not used or STAGE_MODEL[stage] in used else used[0]
+    return {"model": model[:100], "effort": STAGE_EFFORT[stage]}
 
 
 class AgentFailed(Exception):
@@ -293,12 +316,15 @@ Prints JSON; every check must be ok.
     def agent(job, stage, prompt, resume=None):
         """One headless Claude Code call. Returns (structured answer, session id, cost)."""
         r = job["request"]
+        problems = stage_settings_errors()
+        if problems:
+            raise AgentFailed("The runner's model settings are wrong: " + "; ".join(problems), False)
         auth, kind = h.claude_auth()
         env = {**h.base_env(), **auth, **check_env()}
         argv = claude_argv(stage, prompt, instructions(r["category"], "system"), kind, resume)
         timeout = max(300, h.stage_timeout_seconds(r) - SECONDS_KEPT_FOR_RUNNER)
         h.log("agent_started", request_id=r["request_id"], stage=stage, resume=bool(resume),
-              budget_usd=STAGE_BUDGET_USD[stage])
+              budget_usd=STAGE_BUDGET_USD[stage], model=STAGE_MODEL[stage], effort=STAGE_EFFORT[stage])
         code, out, err = h.run_process(job, argv, env, timeout, cwd=workspace(r))
         try:
             reply = json.loads(out[out.index("{"):])
@@ -307,6 +333,7 @@ Prints JSON; every check must be ok.
         if not isinstance(reply, dict):
             raise AgentFailed(f"Claude Code gave no readable answer (exit {code}): {(err or out).strip()[-400:]}", True)
         cost, session = reply.get("total_cost_usd"), reply.get("session_id")
+        job["agent"] = agent_used(reply, stage)
         h.log("agent_finished", request_id=r["request_id"], stage=stage, cost_usd=cost, turns=reply.get("num_turns"),
               outcome=reply.get("subtype"))
         if reply.get("is_error") or code != 0:
@@ -515,8 +542,10 @@ Prints JSON; every check must be ok.
         attempt = state(f["ws"]).get("reviews", 0) + 1
         state(f["ws"], reviews=attempt)
         checks, _ = run_checks(job, f, f"review-{attempt}")
+        kept = None                    # the reviewer's own changes: None (none), True (committed), False (dropped)
         if git(job, f["repo"], "status", "--porcelain"):
-            if all(c["ok"] for c in checks.values()):
+            kept = all(c["ok"] for c in checks.values())
+            if kept:
                 commit_and_push(job, f, f"{r['run_id']}: review fixes")
             else:
                 git(job, f["repo"], "checkout", "-q", "--", ".")
@@ -526,7 +555,9 @@ Prints JSON; every check must be ok.
                            "The findings above that say fixed are therefore still open.")
                 checks, _ = run_checks(job, f, f"review-{attempt}-kept")
         pr = open_pull_request(job, f, answer["summary"], checks, report)
-        return {"status": "done", "summary": f"{answer['summary']} Pull request #{pr['number']} is open."[:4000],
+        done = {None: "", True: "The runner committed the reviewer's fixes. ",
+                False: "The reviewer's fixes broke Gate 2, so the runner did not keep them. "}[kept]
+        return {"status": "done", "summary": f"{answer['summary']} {done}Pull request #{pr['number']} is open."[:4000],
                 "branch": f["branch"], "commit": git(job, f["repo"], "rev-parse", "HEAD"), "pull_request": pr,
                 "files_changed": changed_files(job, f)[:500], "report": report[:100000] or None,
                 "session_id": session, "cost_usd": cost}

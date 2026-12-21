@@ -91,8 +91,24 @@ Job files are kept 30 days after delivery (`JOB_RETENTION_DAYS`), then deleted a
 | `remember` | Appends the lessons kept at Gate 5 to the memory repo (`global/`, `client/` or `projects/<project>/lessons.md`) and commits | no | - |
 
 The caps are Claude Code's `--max-budget-usd` per stage (`STAGE_BUDGET_ANALYSE`, `_BUILD`, `_REVIEW`, `_RETRO`); n8n's
-cost limit (`max_run_cost_usd`, USD 250) covers the whole run. `CLAUDE_MODEL` picks the model (empty: Claude Code's
-default). A stage that hits its cap fails with the cost kept, and n8n counts it.
+cost limit (`max_run_cost_usd`, USD 250) covers the whole run. A stage that hits its cap fails with the cost kept, and
+n8n counts it.
+
+**Model and effort per stage.** Thinking and checking need the strongest model, and so does the code: a weaker
+build costs more rounds of Gate 2 fixes and review findings than it saves.
+
+| Stage | Model | Effort | Setting to change it |
+|---|---|---|---|
+| `analyse` | `claude-opus-5-5` | high | `STAGE_MODEL_ANALYSE`, `STAGE_EFFORT_ANALYSE` |
+| `build` | `claude-opus-5-5` | high | `STAGE_MODEL_BUILD`, `STAGE_EFFORT_BUILD` |
+| `review` | `claude-opus-5-5` | high | `STAGE_MODEL_REVIEW`, `STAGE_EFFORT_REVIEW` |
+| `retro` | `claude-sonnet-5-5` | medium | `STAGE_MODEL_RETRO`, `STAGE_EFFORT_RETRO` |
+
+Set them in `.env` (compose passes them on); effort is `low`, `medium`, `high`, `xhigh` or `max`. `CLAUDE_MODEL`, when
+set, replaces the default model of every stage without a `STAGE_MODEL_` of its own. Models are pinned ids, so a new
+Claude model is a deliberate change, tested before it reaches a client; an alias (`opus`) follows the latest instead.
+The self-test lists each stage's settings (`agent_settings`), each result carries the model and effort the stage
+ran with (`agent`), and the run report shows them per stage.
 
 **The run's workspace**, `/work/<run-id>/`, carries the run across gates (days apart):
 
@@ -143,7 +159,7 @@ a sample `cost_usd`.
 (a scripted stand-in for Claude, local git remotes; the Gate 2 checks are real, in the sandbox; about 10 minutes):
 
     docker cp runner/tests/test_stages.py code-automation-runner-1:/tmp/test_stages.py
-    docker exec code-automation-runner-1 python3 /tmp/test_stages.py
+    docker exec -e RUNNER_DIR=/runner code-automation-runner-1 python3 /tmp/test_stages.py
 
 ## Logs
 

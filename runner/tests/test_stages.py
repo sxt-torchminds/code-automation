@@ -253,6 +253,9 @@ class Stages(unittest.TestCase):
         self.assertNotIn("--resume", first["argv"])
         self.assertNotIn("--bare", first["argv"], "a subscription token is never used with --bare")
         self.assertIn("--max-budget-usd", first["argv"])
+        a = first["argv"]
+        self.assertEqual((a[a.index("--model") + 1], a[a.index("--effort") + 1]), ("claude-opus-5-5", "high"))
+        self.assertEqual(r["agent"], {"model": "claude-opus-5-5", "effort": "high"}, "the result names the model")
         tools = first["argv"][first["argv"].index("--allowedTools") + 1:]
         self.assertNotIn("Edit", tools, "analyse only reads")
         self.assertFalse([k for k in first["env"] if k.startswith("GH_") or "GITHUB" in k], "the agent never gets a GitHub token")
@@ -297,6 +300,7 @@ class Stages(unittest.TestCase):
         r = self.run_stage(request(run, "review"))
         self.assertEqual(r["status"], "done")
         self.assertEqual(r["pull_request"]["number"], 1)
+        self.assertEqual(r["summary"], "One finding, fixed. The runner committed the reviewer's fixes. Pull request #1 is open.")
         pr = GH.pulls[1]
         self.assertEqual((pr["head"], pr["base"]), (f"run/{run}", "main"))
         self.assertIn("Gate 2: automated checks", pr["body"])
@@ -328,6 +332,38 @@ class Stages(unittest.TestCase):
         self.assertIn("(edited)", shown)
         self.assertIn("Module names start with x_.", sh("git", "--git-dir", os.path.join(REMOTES, "our-co/memory-acme.git"),
                                                        "show", "main:client/conventions.md"), "earlier memory is kept")
+        self.assertNotIn("agent", r, "remember calls no agent, so its result names no model")
+        used = {c["stage"]: (c["argv"][c["argv"].index("--model") + 1], c["argv"][c["argv"].index("--effort") + 1])
+                for c in calls()}
+        self.assertEqual(used, {"analyse": ("claude-opus-5-5", "high"), "build": ("claude-opus-5-5", "high"),
+                                "review": ("claude-opus-5-5", "high"), "retro": ("claude-sonnet-5-5", "medium")})
+
+    def test_6_model_settings(self):
+        saved = dict(stages.STAGE_MODEL), dict(stages.STAGE_EFFORT)
+        try:
+            stages.STAGE_MODEL["build"], stages.STAGE_EFFORT["build"] = "claude-sonnet-5-5", "xhigh"
+            a = stages.claude_argv("build", "p", "s", "oauth")
+            self.assertEqual((a[a.index("--model") + 1], a[a.index("--effort") + 1]), ("claude-sonnet-5-5", "xhigh"))
+            self.assertEqual(stages.stage_settings_errors(), [])
+            self.assertEqual(stages.agent_used({"modelUsage": {"claude-haiku-5-5": {}, "claude-sonnet-5-5": {}}}, "build"),
+                             {"model": "claude-sonnet-5-5", "effort": "xhigh"}, "the configured model when it ran")
+            self.assertEqual(stages.agent_used({"modelUsage": {"claude-opus-5-5-20270101": {}}}, "build")["model"],
+                             "claude-opus-5-5-20270101", "what Claude Code reports when an alias or another id ran")
+            stages.STAGE_EFFORT["build"] = "extreme"
+            self.assertEqual(len(stages.stage_settings_errors()), 1)
+            self.assertFalse(app.check_agent_settings()["ok"])
+            run = "R-20261220-0006"
+            self.prepared(run)
+            scenario(build="done")
+            n = len(calls())
+            r = self.run_stage(request(run, "build"))
+            self.assertEqual(r["status"], "failed")
+            self.assertIn("STAGE_EFFORT_BUILD", r["summary"])
+            self.assertEqual(len(calls()), n, "Claude is not called with a setting it would refuse")
+        finally:
+            stages.STAGE_MODEL.update(saved[0])
+            stages.STAGE_EFFORT.update(saved[1])
+        self.assertTrue(app.check_agent_settings()["ok"])
 
     def prepared(self, run):
         """A workspace as analyse leaves it, without calling analyse."""
@@ -369,6 +405,7 @@ class Stages(unittest.TestCase):
         r = self.run_stage(request(run, "review"))
         self.assertEqual(r["status"], "done")
         self.assertIn("were not kept", r["report"])
+        self.assertIn("broke Gate 2, so the runner did not keep them. Pull request #", r["summary"])
         self.assertNotIn("review fixes", self.remote_log("acme-co/acme-addons", f"run/{run}"))
 
     def test_4_agent_failures_keep_the_cost(self):

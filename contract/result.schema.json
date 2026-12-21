@@ -105,6 +105,15 @@
     "finished_at": { "type": "string", "description": "ISO 8601, UTC." },
     "duration_seconds": { "type": ["number", "null"] },
     "cost_usd": { "type": ["number", "null"], "description": "Claude cost of the stage; null when Claude was not called." },
+    "agent": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "properties": {
+        "model": { "type": "string", "maxLength": 100 },
+        "effort": { "type": "string", "maxLength": 20 }
+      },
+      "description": "The model and effort the stage's agent ran with. Absent when Claude was not called."
+    },
     "runner_version": { "type": "string" }
   }
 }

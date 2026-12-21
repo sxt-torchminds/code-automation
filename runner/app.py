@@ -618,9 +618,17 @@ def check_egress():
     return {"ok": False, "error": f"{NOT_ALLOWED_URL} was reachable: the runner is not limited to the allowlist"}
 
 
+def check_agent_settings():
+    """The model, effort and spending cap of each stage, and whether Claude Code accepts the settings."""
+    problems = stages.stage_settings_errors()
+    result = {"ok": not problems, **{s: f"{stages.STAGE_MODEL[s]}, {stages.STAGE_EFFORT[s]} effort, "
+                                        f"cap USD {stages.STAGE_BUDGET_USD[s]:g}" for s in stages.STAGE_DEFAULTS}}
+    return {**result, "error": "; ".join(problems)} if problems else result
+
+
 def selftest():
     checks = {"claude": check_claude(), "github": check_github(), "egress": check_egress(), "test_db": check_database(),
-              "gate2_sandbox": check_sandbox()}
+              "gate2_sandbox": check_sandbox(), "agent_settings": check_agent_settings()}
     result = {"ok": all(c["ok"] for c in checks.values()), "version": VERSION, **checks}
     log("selftest", ok=result["ok"], **{name: c["ok"] for name, c in checks.items()})
     return result
@@ -746,6 +754,8 @@ def run_simulated(job):
     (queue, job file, call-back) as a real stage. No Claude call, no repository access, no cost."""
     request = job["request"]
     time.sleep(SIMULATED_SLOW_SECONDS if request["simulate"] == "slow" else SIMULATED_SECONDS)
+    if request["stage"] in stages.STAGE_DEFAULTS:       # what a live run would use, so the report shows it
+        job["agent"] = {"model": stages.STAGE_MODEL[request["stage"]], "effort": stages.STAGE_EFFORT[request["stage"]]}
     return simulate.run(request, request["client_profile"]["code_repo"])
 
 
@@ -804,7 +814,7 @@ def make_result(job, fields):
     result = {"contract_version": CONTRACT_VERSION, "request_id": request["request_id"],
               "run_id": request["run_id"], "stage": request["stage"], "started_at": started,
               "finished_at": finished, "duration_seconds": duration, "cost_usd": None,
-              "runner_version": VERSION, **fields}
+              "runner_version": VERSION, **({"agent": job["agent"]} if job.get("agent") else {}), **fields}
     errors = schema_errors(result, RESULT_SCHEMA)
     if errors:
         log("invalid_result", request_id=request["request_id"], errors=errors[:10])

@@ -286,7 +286,7 @@ function drivePlain(reason, notSetUp) {
   const r = String(reason ?? '').toLowerCase();
   if (notSetUp) return 'Google Drive is switched on, but no Drive folder is set for the client folders.';
   if (/access token|credential|unauthori[sz]ed|invalid_grant|401/.test(r)) return 'Google Drive is not connected to the automation yet, or its sign-in has expired.';
-  if (/404|not found|file ?not ?found/.test(r)) return 'The Drive folder for the client folders was not found, or the automation has no access to it.';
+  if (/404|not (be )?found|notfound/.test(r)) return 'The Drive folder for the client folders was not found, or the automation has no access to it.';
   if (/403|permission|insufficient|forbidden/.test(r)) return 'The automation is not allowed to write to the Drive folder.';
   return 'Google Drive did not answer as expected.';
 }
@@ -344,14 +344,22 @@ function runsOf(name) {
   }
   return out;
 }
-// Per stage, in the order the stages first ran: attempts, agent minutes and agent cost.
+// "claude-opus-5-5" -> "Opus 5.5"; anything else (an alias) as it is.
+function modelName(id) {
+  const m = /^claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?(?:-\d{8})?$/.exec(String(id ?? ''));
+  return m ? `${m[1][0].toUpperCase()}${m[1].slice(1)} ${m[2]}${m[3] ? '.' + m[3] : ''}` : String(id ?? '');
+}
+// Per stage, in the order the stages first ran: attempts, agent minutes, agent cost, and the model and effort the
+// agent ran with (the latest attempt's; '-' when no agent ran, e.g. a test run or the memory commit).
 function stageFigures(results) {
   const out = [];
   for (const r of results) {
     if (!r.stage) continue;
     let s = out.find((x) => x.stage === r.stage);
-    if (!s) out.push(s = { stage: r.stage, attempts: 0, seconds: 0, minutes: 0, cost_usd: 0 });
+    if (!s) out.push(s = { stage: r.stage, attempts: 0, seconds: 0, minutes: 0, cost_usd: 0, agent: '-' });
     s.attempts += 1;
+    const a = r.body?.agent;
+    if (a?.model) s.agent = `${modelName(a.model)}${a.effort ? ', ' + a.effort : ''}`;
     s.seconds = Math.round(s.seconds + (Number(r.body?.duration_seconds) || 0));
     s.minutes = Math.round(s.seconds / 6) / 10;
     s.cost_usd = Math.round((s.cost_usd + (Number(r.body?.cost_usd) || 0)) * 100) / 100;
@@ -780,6 +788,18 @@ const row = $input.first().json;
 if (!linkValid(row, b)) return [{ json: { ok: false, ...(expiredRun(row, b) ? expiredPage() : invalidPage()) } }];
 if (linkExpired(row)) return [{ json: { ok: false, ...expiredPage() } }];
 const gatePage = JSON.parse(row.gate_page);
+// Gate 3 of a run GitHub decides: the page records nothing itself. It asks GitHub (through the runner) where the
+// pull request stands; "What GitHub says" turns the answer into the decision, or shows that it is still open.
+// Test runs in the GitHub mode name GitHub's answer (simulate); without one, the pull request counts as open.
+if (gatePage.github_check) {
+  const since = DateTime.fromISO(String(row.pending_since));
+  return [{ json: { ok: false, github: true, gate: b.gate, run_id: row.run_id, token: b.token,
+    resume: String(row.resume_url).replace(/^https?:\/\/[^/]+/, 'http://127.0.0.1:5678'),
+    ask: { repo: String(row.code_repo ?? '').replace(/^https:\/\/github\.com\//, '').replace(/\.git$/, ''),
+      pull_number: Number(String(row.pr_url ?? '').match(/\/pull\/(\d+)/)?.[1]) || (row.mode === 'live' ? 0 : 1),
+      branch: `run/${row.run_id}`, since: since.isValid ? since.toUTC().toISO() : '',
+      ...(row.mode === 'live' ? {} : { simulate: String(b.simulate || 'open') }) } } }];
+}
 const val = (k) => String(b[k] ?? '').trim();
 const errors = [];
 const answer = { gate: b.gate, decided_at: $now.toISO(), actor: gatePage.recipient, source: 'decision page' };
@@ -829,6 +849,41 @@ return [{ json: { ok: true, answer, gate: b.gate, run_id: row.run_id, token: b.t
       + (closes ? 'The run is closed. The requester and the approver get an email with the reason. You can close this page.'
         : 'The run continues on its own. The next email arrives when it needs you again. You can close this page.'), run: row }) } } }];
 """)
+    if_true(wf, "Ask GitHub first?", (600, 540), "={{ $json.github === true }}")
+    wf.add("Ask GitHub", "n8n-nodes-base.httpRequest", 4.2, {
+        "method": "POST", "url": f"{RUNNER}/github/pr-status", "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth", "sendBody": True, "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.ask) }}", "options": {"timeout": 30000}}, (840, 600),
+        credentials=CODE_RUNNER, onError="continueRegularOutput",
+        notes="Check GitHub now (Gate 3 of a live run): the runner reads the pull request with the GitHub App.")
+    code(wf, "What GitHub says", (1080, 600), onError="continueErrorOutput", lib=True, js=PAGE_JS + GITHUB_OUTCOME_JS + r"""
+// GitHub's answer as the Gate 3 decision (merged, closed, changes requested), or the page again with what GitHub says.
+const s = $('Check the answer').first().json, g = $input.first().json ?? {};
+const b = $('Decision link').first().json.body ?? {};
+const row = $('Find the run again').first().json;
+const gatePage = JSON.parse(row.gate_page);
+const pr = `pull request #${s.ask.pull_number}`;
+const again = (notice) => [{ json: { ok: false, code: 200, html: pageHtml({ kicker: gatePage.kicker, title: gatePage.title,
+  intro: gatePage.intro, run: row, contentHtml: gatePage.content_html, formHtml: decisionForm(b, gatePage, b), notice }) } }];
+if (g.error || !g.state) {
+  const why = typeof g.error === 'string' ? g.error : (g.error?.message ?? g.message ?? 'no answer');
+  return again(callout(`GitHub could not be asked just now (${esc(String(why).slice(0, 300))}). Nothing was recorded. Try again in a few minutes; the run also checks GitHub by itself every 10 minutes.`, C.bad, C.bad_soft));
+}
+const { outcome, actor, comment, lines, label } = githubOutcome(g);
+if (!outcome) return again(callout(`GitHub says ${pr} is still open, with no change request since the gate opened. Nothing was recorded. Merge it, request changes or close it on GitHub, then press Check GitHub now again.`, C.warn, C.warn_soft));
+const by = actor || 'unknown';
+const answer = { gate: 'gate3', outcome, comment, actor: actor ? `${actor} (GitHub)` : 'GitHub', source: 'github (checked from the decision page)',
+  decided_at: $now.toISO(), label, line_comments: g.review ? lines : null,
+  record: `${label} ${$now.toFormat('yyyy-MM-dd HH:mm')} by ${by} on GitHub, confirmed with Check GitHub now by ${gatePage.recipient}`
+    + (lines ? ` (+${lines} line comment${lines === 1 ? '' : 's'})` : '') + (comment ? ': ' + comment.split('\n')[0].slice(0, 300) : '') };
+const closes = outcome === 'Closed without merging';
+return [{ json: { ok: true, answer, gate: 'gate3', run_id: s.run_id, token: s.token, resume: s.resume,
+  done: { code: 200, html: pageHtml({ kicker: gatePage.kicker, title: `GitHub confirms: ${label}`,
+    intro: `${esc(cap(pr))} was ${esc(label)} on GitHub by ${esc(by)}.<br>`
+      + (closes ? 'The run is closed. The requester and the approver get an email. You can close this page.'
+        : outcome === 'Changes requested' ? 'The agent now works on the requested changes. The next email arrives when it needs you again. You can close this page.'
+        : 'The run continues on its own. The next email arrives when it needs you again. You can close this page.'), run: row }) } } }];
+""")
     if_true(wf, "Answer valid?", (720, 380), "={{ $json.ok }}")
     wf.add("Resume the run", "n8n-nodes-base.httpRequest", 4.2, {
         "method": "POST", "url": "={{ $json.resume }}", "authentication": "genericCredentialType",
@@ -839,7 +894,8 @@ return [{ json: { ok: true, answer, gate: b.gate, run_id: row.run_id, token: b.t
               "longer waiting, so nothing is decided twice.")
     a = "$('Check the answer').first().json"
     respond(wf, "Send the page", (720, 100), "={{ $json.html }}", "={{ $json.code }}")
-    respond(wf, "Send the confirmation", (1200, 220), f"={{{{ {a}.done.html }}}}", f"={{{{ {a}.done.code }}}}")
+    v = "$('Answer valid?').first().json"         # from Check the answer, or from What GitHub says
+    respond(wf, "Send the confirmation", (1200, 220), f"={{{{ {v}.done.html }}}}", f"={{{{ {v}.done.code }}}}")
     respond(wf, "Send the problem", (960, 480), "={{ $json.html }}", "={{ $json.code }}")
     code(wf, "Problem page", (720, 700), lib=True, js=PAGE_JS + r"""
 // Shown instead of a raw n8n error. The details stay in the n8n execution (and the error alert email).
@@ -849,7 +905,7 @@ return [{ json: { code: 500, html: pageHtml({ kicker: 'Something went wrong', ti
     respond(wf, "Send the problem page", (960, 700), "={{ $json.html }}", "={{ $json.code }}")
     wf.add("Alert the team", "n8n-nodes-base.stopAndError", 1, {
         "errorType": "errorMessage",
-        "errorMessage": "={{ 'Decision page failed: ' + ($('Check the answer').isExecuted ? $('Check the answer').first().json.error : $('Show the decision page').first().json.error) }}"},
+        "errorMessage": "={{ 'Decision page failed: ' + ($('What GitHub says').isExecuted ? $('What GitHub says').first().json.error : $('Check the answer').isExecuted ? $('Check the answer').first().json.error : $('Show the decision page').first().json.error) }}"},
         (1200, 700), notes="After the friendly page is sent: fail the execution so CA – error alert emails the team.")
 
     # The run did not accept the answer. Either it is busy for a moment (a double click), or it was stopped
@@ -887,7 +943,11 @@ return [{{ json: {{ stopped, run_id: sent.run_id, gate: sent.gate, code: 409, ht
     wf.link("Decision link", "Find the run", 0)
     wf.link("Decision link", "Find the run again", 1)
     wf.chain("Find the run", "Show the decision page", "Send the page")
-    wf.chain("Find the run again", "Check the answer", "Answer valid?")
+    wf.link("What GitHub says", "Problem page", 1)
+    wf.chain("Find the run again", "Check the answer", "Ask GitHub first?")
+    wf.link("Ask GitHub first?", "Ask GitHub", 0)
+    wf.link("Ask GitHub first?", "Answer valid?", 1)
+    wf.chain("Ask GitHub", "What GitHub says", "Answer valid?")
     wf.link("Answer valid?", "Resume the run", 0)
     wf.link("Answer valid?", "Send the problem", 1)
     wf.link("Resume the run", "Send the confirmation", 0)
@@ -1160,7 +1220,14 @@ if (gate === 'questions') {
     submit: 'Send the answers', button: 'Answer the questions' };
 } else if (gate === 'gate1') {
   const docs = (ctx.documents ?? []).map((d) => `${esc(d.kind)}: ${esc(d.name)} (${Math.round(d.bytes / 1024)} KB)`).join('<br>');
-  const catSource = ctx.category_source === 'agent' ? `suggested by the agent: ${ctx.category_reason || 'no reason given'}`
+  // The category is asked only when something is open: the requester was not sure (the agent suggests one, or could
+  // not), or the agent disagrees with the requester. Otherwise it is a fact on the page (Request changes can still
+  // change it), and the run keeps the requester's choice.
+  const undecided = !['enhancement', 'report'].includes(ctx.category);
+  const askCategory = ctx.category_source !== 'gate1' && (undecided || ctx.category_source === 'agent'
+    || !!(ctx.category_agent && ctx.category_agent !== ctx.category));
+  const catSource = undecided ? 'not decided: the requester was not sure and the agent made no suggestion'
+    : ctx.category_source === 'agent' ? `suggested by the agent: ${ctx.category_reason || 'no reason given'}`
     : ctx.category_source === 'gate1' ? 'set at an earlier Gate 1'
     : ctx.category_agent && ctx.category_agent !== ctx.category
       ? `chosen by the requester, but the agent thinks it is ${cap(ctx.category_agent)}: ${ctx.category_reason || 'no reason given'}`
@@ -1173,8 +1240,9 @@ if (gate === 'questions') {
       + '<div style="height:12px"></div>' + md(ctx.ts_draft),
     fields: [{ name: 'decision', type: 'radio', label: 'Decision', options: ['Approve', 'Request changes', 'Reject'], required: true,
         hint: 'Request changes: the agent writes a new draft with your comment. Reject: the request is not needed or not right, so the run closes and the requester is told why.' },
-      { name: 'category', type: 'radio', label: 'Category', options: ['Enhancement', 'Report'], value: cap(ctx.category), required: true,
-        hint: 'Confirm the category or change it. It picks the playbook (rules, checklist and tests) the build follows.' },
+      ...(askCategory ? [{ name: 'category', type: 'radio', label: 'Category', options: ['Enhancement', 'Report'],
+        value: undecided ? '' : cap(ctx.category), required: true,
+        hint: 'Confirm the category or change it. It picks the playbook (rules, checklist and tests) the build follows.' }] : []),
       { name: 'comment', type: 'textarea', label: 'Comment', placeholder: 'What must change, why it is rejected, or a note for the agent',
         required_if: { field: 'decision', values: ['Request changes', 'Reject'] },
         hint: 'Required for Request changes and Reject. With Approve, an optional note the agent follows while it builds. If the specification itself must change, choose Request changes instead, so the spec is updated before anything is built.' }],
@@ -1184,15 +1252,16 @@ if (gate === 'questions') {
   const viaGitHub = ctx.source === 'github';
   page = { kicker: 'Gate 3 · pull request', title: viaGitHub ? 'The pull request is ready for peer review' : 'Review and merge the pull request',
     intro: viaGitHub
-      ? 'A developer other than the requester reviews and merges it in GitHub. The run continues by itself when GitHub reports the merge, a change request or the closing. You do not need to act.'
+      ? 'A developer other than the requester reviews the pull request and merges it in GitHub (or requests changes, or closes it there). The run continues by itself when GitHub reports it, at the latest within about 10 minutes. To continue at once, press <strong>Check GitHub now</strong>: it reads the pull request on GitHub, and only what GitHub confirms is recorded.'
       : 'Review the change, then record what happened: merged, changes requested, or closed.',
     content_html: callout(esc(ctx.summary), C.accent, C.accent_soft)
       + factsTable([['Pull request', prLink], ['Branch', `<code>${esc(ctx.branch)}</code>`]])
       + `<div style="font-weight:600;margin:16px 0 8px">Gate 2: automated checks</div>` + checksTable(ctx.checks),
-    fields: [{ name: 'outcome', type: 'radio', label: 'Outcome', options: ['Merged', 'Changes requested', 'Closed without merging'], required: true },
+    fields: viaGitHub ? [] : [{ name: 'outcome', type: 'radio', label: 'Outcome', options: ['Merged', 'Changes requested', 'Closed without merging'], required: true },
       { name: 'comment', type: 'textarea', label: 'Comment', placeholder: 'What must change? (required when you ask for changes)', required_if: { field: 'outcome', values: ['Changes requested'] },
         hint: 'Required for Changes requested. With Merged, an optional note the agent reads in the next stages (for example what to remember from this change).' }],
-    submit: 'Record the outcome', button: viaGitHub ? 'Record the outcome by hand' : 'Record the outcome' };
+    ...(viaGitHub ? { github_check: true } : {}),
+    submit: viaGitHub ? 'Check GitHub now' : 'Record the outcome', button: viaGitHub ? 'Check GitHub now' : 'Record the outcome' };
   primary = !viaGitHub;
 } else if (gate === 'gate4') {
   page = { kicker: 'Gate 4 · release', title: 'Record the UAT result and the release',
@@ -1229,8 +1298,8 @@ if (gate === 'questions') {
   page = { kicker: 'Cost limit', title: 'The run has reached its cost limit',
     intro: `The agent has spent <strong>USD ${Number(ctx.spent).toFixed(2)}</strong> on this run, and its limit is USD ${Number(ctx.limit).toFixed(2)}. The <strong>${esc(ctx.stage)}</strong> stage has not started. Raise the limit for this run to go on, or stop the run.`,
     content_html: (sample ? callout('Test run: these are sample figures. Nothing was charged.', C.warn, C.warn_soft) : '')
-      + dataTable(['Stage', 'Attempts', 'Agent time', 'Cost'], (ctx.by_stage ?? []).map((x) => [esc(cap(x.stage)), String(x.attempts),
-          dur(x.seconds), `USD ${Number(x.cost_usd).toFixed(2)}`]).concat([['<strong>Total</strong>', '', '', `<strong>USD ${Number(ctx.spent).toFixed(2)}</strong>`]]))
+      + dataTable(['Stage', 'Model', 'Attempts', 'Agent time', 'Cost'], (ctx.by_stage ?? []).map((x) => [esc(cap(x.stage)), esc(x.agent ?? '-'),
+          String(x.attempts), dur(x.seconds), `USD ${Number(x.cost_usd).toFixed(2)}`]).concat([['<strong>Total</strong>', '', '', '', `<strong>USD ${Number(ctx.spent).toFixed(2)}</strong>`]]))
       + factsTable([['Next stage', esc(cap(ctx.stage))], ['Limit now', `USD ${Number(ctx.limit).toFixed(2)}`],
           ['Usual limit', run.max_run_cost_usd ? `USD ${Number(run.max_run_cost_usd).toFixed(2)} (max_run_cost_usd in ca_settings)` : 'none']]),
     fields: [{ name: 'decision', type: 'radio', label: 'Decision', options: ['Continue', 'Stop'], required: true },
@@ -1255,7 +1324,8 @@ const html = emailHtml({
   footer: runFooter(run, run.execution_url),
 });
 const gatePage = { gate, kicker: page.kicker, title: page.title, intro: page.intro, content_html: page.content_html,
-  fields: page.fields, submit: page.submit, recipient: to, button: page.button, document: page.document ?? null };
+  fields: page.fields, submit: page.submit, recipient: to, button: page.button, document: page.document ?? null,
+  ...(page.github_check ? { github_check: true } : {}) };
 // Gate 1's draft also goes to Google Drive when that is switched on (ca_settings.drive_enabled); "Gate with
 // document" then fills %%DRIVE%% with the link, or with why the copy could not be saved.
 const driveRootOk = /^[A-Za-z0-9_-]{10,200}$/.test(run.drive_root_folder_id ?? '');
@@ -1305,10 +1375,10 @@ const doneFiles = results.filter((r) => r.stage === 'build' && r.body?.status ==
 const files = [...new Set(doneFiles.length ? doneFiles : (lastBuild?.files_changed ?? []))];
 const lead = run.started_at ? dur(DateTime.fromISO($now.toISO()).diff(DateTime.fromISO(run.started_at), 'seconds').seconds) : '';
 const agentTime = dur(figures.reduce((m, x) => m + x.seconds, 0));
-const stageRows = figures.map((x) => [esc(cap(x.stage)), String(x.attempts), dur(x.seconds), `USD ${x.cost_usd.toFixed(2)}`]);
-const stageTotal = ['<strong>Total</strong>', String(figures.reduce((a, x) => a + x.attempts, 0)), `<strong>${agentTime}</strong>`, `<strong>USD ${cost.toFixed(2)}</strong>`];
+const stageRows = figures.map((x) => [esc(cap(x.stage)), esc(x.agent).replace(/ /g, '&nbsp;'), String(x.attempts), dur(x.seconds), `USD ${x.cost_usd.toFixed(2)}`]);
+const stageTotal = ['<strong>Total</strong>', '', String(figures.reduce((a, x) => a + x.attempts, 0)), `<strong>${agentTime}</strong>`, `<strong>USD ${cost.toFixed(2)}</strong>`];
 const costHtml = figures.length
-  ? `<div style="font-weight:600;margin:20px 0 8px">Time and agent cost by stage</div>` + dataTable(['Stage', 'Attempts', 'Agent time', 'Cost'], [...stageRows, stageTotal])
+  ? `<div style="font-weight:600;margin:20px 0 8px">Time and agent cost by stage</div>` + dataTable(['Stage', 'Model', 'Attempts', 'Agent time', 'Cost'], [...stageRows, stageTotal])
     + (run.mode !== 'live' ? `<div style="font-size:12px;color:${C.muted};margin-top:6px">Test run: sample figures, nothing was charged.</div>` : '')
   : '';
 const STATUS_WORDS = { done: 'Done', gate1_rejected: 'Rejected at Gate 1', closed: 'Closed at Gate 3 without merging', expired: 'Expired', failed: 'Failed' };
@@ -1321,7 +1391,7 @@ if (finishing) {
     + `<h2>What changed</h2>` + (files.length ? `<ul>${files.map((f) => `<li><code style="font-family:Consolas,monospace">${esc(f)}</code></li>`).join('')}</ul>` : '<p>No code was changed.</p>')
     + (checks.length ? `<h3>Gate 2: automated checks</h3>` + docTable(['Check', 'Result', 'Details'], checks.map(([k, c]) => [esc(k.replace(/_/g, ' ')), c.ok ? 'Passed' : '<b>Failed</b>', esc(c.summary)])) : '')
     + `<h2>Decisions</h2>` + (entries.length ? docTable(['Gate', 'Decision', 'When', 'By', 'Comment'], entries.map((e) => [esc(GATE_NAMES[e.gate] ?? e.gate), esc(cap(e.label)), esc(when(e.at)), esc(e.by), esc(String(e.comment).slice(0, 1500))])) : '<p>None.</p>')
-    + `<h2>Time and agent cost</h2>` + (figures.length ? docTable(['Stage', 'Attempts', 'Agent time', 'Cost'], [...stageRows, stageTotal]) : '<p>No stage ran.</p>')
+    + `<h2>Time and agent cost</h2>` + (figures.length ? docTable(['Stage', 'Model', 'Attempts', 'Agent time', 'Cost'], [...stageRows, stageTotal]) : '<p>No stage ran.</p>')
     + (run.mode !== 'live' ? '<p style="color:#6b7280;font-size:9pt">Test run: sample results and sample cost figures, nothing was charged.</p>' : '')
     + (lessons.length ? `<h2>Lessons (Gate 5)</h2>` + docTable(['Lesson', 'Decision', 'Level', 'Statement'], lessons.map((l) => [esc(l.id), l.decision === 'Keep' ? (l.edited ? 'Kept, edited' : 'Kept') : 'Rejected', esc(l.decision === 'Keep' ? l.level : ''), esc(l.statement)])) : '')
     + (review?.report ? `<h2>Review findings</h2>` + docMd(review.report, 2) : '')
@@ -2170,12 +2240,11 @@ return out;
         "jsonBody": "={{ JSON.stringify($json.ask) }}", "options": {"timeout": 30000}}, (720, YC + 100),
         credentials=CODE_RUNNER, onError="continueRegularOutput",
         notes="The runner reads the pull request and its reviews with the GitHub App (pull_requests: read).")
-    code(wf, "Decided on GitHub?", (960, YC + 100), r"""
+    code(wf, "Decided on GitHub?", (960, YC + 100), GITHUB_OUTCOME_JS + r"""
 // GitHub's answer for each run, as the Gate 3 decision the webhook would have brought, or a failure to log.
 const asked = $('Pull requests to check').all().map((i) => i.json);
 const memo = $getWorkflowStaticData('global');
 memo.failed_at = memo.failed_at ?? {};
-const PAST = { Merged: 'merged', 'Changes requested': 'changes requested', 'Closed without merging': 'closed without merging' };
 const out = [];
 $input.all().forEach((item, i) => {
   const a = asked[i], g = item.json ?? {};
@@ -2190,21 +2259,10 @@ $input.all().forEach((item, i) => {
     return;
   }
   delete memo.failed_at[a.run_id];
-  let outcome = '', actor = g.by || '', comment = '', lines = 0;
-  if (g.state === 'merged') outcome = 'Merged';
-  else if (g.state === 'closed') outcome = 'Closed without merging';
-  else if (g.review) {
-    outcome = 'Changes requested';
-    actor = g.review.user || '';
-    const list = g.review.comments ?? [];
-    lines = list.length;
-    comment = (String(g.review.body ?? '').trim() || 'Changes requested in GitHub (no comment).')
-      + (list.length ? '\n\nLine comments:\n' + list.map((x) => `- ${x.path}${x.line ? ':' + x.line : ''} (${x.user}): ${x.body}`).join('\n') : '');
-  }
+  const { outcome, actor, comment, lines, label } = githubOutcome(g);
   if (!outcome) return;
-  const label = PAST[outcome];
   out.push({ json: { kind: 'resume', run_id: a.run_id, resume: a.resume, outcome,
-    answer: { gate: 'gate3', outcome, comment: comment.slice(0, 12000), actor: actor ? `${actor} (GitHub)` : 'GitHub',
+    answer: { gate: 'gate3', outcome, comment, actor: actor ? `${actor} (GitHub)` : 'GitHub',
       source: 'github (caught up)', decided_at: $now.toISO(), label, line_comments: g.review ? lines : null,
       record: `${label} ${$now.toFormat('yyyy-MM-dd HH:mm')} by ${actor || 'unknown'} on GitHub, found by the 10-minute check (the webhook delivery did not arrive)`
         + (lines ? ` (+${lines} line comment${lines === 1 ? '' : 's'})` : '') + (comment ? ': ' + comment.split('\n')[0].slice(0, 300) : '') } } });
@@ -2237,6 +2295,27 @@ return $input.all().map((item, i) => {
     wf.link("Resume?", "Log the check", 1)
     wf.chain("Resume the waiting run", "Caught up", "Log the check")
     return wf.done({"errorWorkflow": WF_ERROR})
+
+
+GITHUB_OUTCOME_JS = r"""
+// GitHub's answer about a run's pull request (runner POST /github/pr-status) as the Gate 3 outcome it means:
+// merged, closed without merging, or a change request submitted after the gate opened; '' while it is just open.
+const GITHUB_PAST = { Merged: 'merged', 'Changes requested': 'changes requested', 'Closed without merging': 'closed without merging' };
+function githubOutcome(g) {
+  let outcome = '', actor = g.by || '', comment = '', lines = 0;
+  if (g.state === 'merged') outcome = 'Merged';
+  else if (g.state === 'closed') outcome = 'Closed without merging';
+  else if (g.review) {
+    outcome = 'Changes requested';
+    actor = g.review.user || '';
+    const list = g.review.comments ?? [];
+    lines = list.length;
+    comment = (String(g.review.body ?? '').trim() || 'Changes requested in GitHub (no comment).')
+      + (list.length ? '\n\nLine comments:\n' + list.map((x) => `- ${x.path}${x.line ? ':' + x.line : ''} (${x.user}): ${x.body}`).join('\n') : '');
+  }
+  return { outcome, actor, comment: comment.slice(0, 12000), lines, label: GITHUB_PAST[outcome] ?? '' };
+}
+"""
 
 
 # ================================================================ CA – clients (the client register)
