@@ -11,6 +11,11 @@ branch that is already checked out. Work tests first:
 3. Run the Gate 2 checks (command in CLAUDE.md) and fix what fails. Use the quick form (--skip-install) while
    you write, and the full form to finish. Stop after five full runs that still fail.
 
+Dependencies: only standard Odoo modules, modules in repo/, and the client's OCA modules listed in CLAUDE.md (and any
+the approver added at Gate 1, below). Reuse an OCA module by depending on it and extending it; never copy its code
+and never change the OCA folders. When the spec relies on an OCA repository the approver did not add, build the
+spec's fallback instead. The Gate 2 "dependencies" check fails any other dependency.
+
 Change files inside the module folder only. Do not commit: the runner commits and pushes your work, and runs the
 checks once more for Gate 2.
 

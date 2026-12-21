@@ -15,6 +15,9 @@ the job file keeps only their metadata.
   POST /clients/check   can the GitHub App reach a new client's code and memory repos? (CA – clients)
   POST /github/verify   is a GitHub webhook delivery signed with the app's webhook secret? (CA – GitHub events)
   POST /github/review-comments, /github/pr-status   read a pull request's review comments / state (CA – GitHub events)
+  POST /refs/sync       bring OCA repositories into the shared library now (asks the oca-sync service)
+  POST /refs/status     what the OCA library holds: each repository's commit, modules, problems
+  POST /refs/check      do these OCA repositories exist on GitHub with a branch for this Odoo series?
   Every path but /health needs the header  X-Runner-Token: <secrets/runner_token>
 
 How a stage job runs:
@@ -68,6 +71,7 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import refs_sync
 import simulate
 import stages
 
@@ -109,6 +113,8 @@ MEMORY_REPO_PERMISSIONS = {"contents": "write"}
 REPO_URL = re.compile(r"^https://github\.com/([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))/([A-Za-z0-9._-]{1,100})\.git$")
 BRANCH_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$")
 NOT_ALLOWED_URL = "https://example.com"
+REFS_SYNC_URL = os.environ.get("REFS_SYNC_URL", "").rstrip("/")     # the oca-sync service (the only library writer)
+REFS_SYNC_TIMEOUT = int(os.environ.get("REFS_SYNC_TIMEOUT", "900"))  # a first clone of a big repository is slow
 
 
 def log(event, **fields):
@@ -197,6 +203,8 @@ def schema_errors(value, schema, path="$"):
     if isinstance(value, list):
         if "maxItems" in schema and len(value) > schema["maxItems"]:
             errors.append(f"{path}: more than {schema['maxItems']} items")
+        if schema.get("uniqueItems") and len({json.dumps(v, sort_keys=True) for v in value}) < len(value):
+            errors.append(f"{path}: has the same item twice")
         if "items" in schema:
             for i, item in enumerate(value):
                 errors += schema_errors(item, schema["items"], f"{path}[{i}]")
@@ -353,8 +361,9 @@ def check_repo_access(url, permissions, branch=None):
 
 
 def check_client(body):
-    """POST /clients/check: can the app reach a new client's two repositories? 'simulate' (tests) answers
-    without GitHub: ok, or not_installed (the memory repo lacks the app)."""
+    """POST /clients/check: can the app reach a new client's two repositories, and are its OCA repositories
+    (oca_repos, optional) on GitHub with a branch for this Odoo series? 'simulate' (tests) answers without GitHub:
+    ok, or not_installed (the memory repo lacks the app); OCA names as in simulated_oca_check."""
     errors = []
     for k in ("code_repo", "memory_repo"):
         try:
@@ -368,8 +377,13 @@ def check_client(body):
         errors.append("$.memory_repo: must be a different repository from the code repo")
     if body.get("simulate") not in (None, "ok", "not_installed"):
         errors.append("$.simulate: must be ok or not_installed")
+    try:
+        oca = refs_sync.repo_list(body.get("oca_repos") or [])
+    except ValueError as e:
+        errors.append(f"$.oca_repos: {e}")
     if errors:
         return 400, {"error": "request breaks the contract", "details": errors}
+    oca_facts, oca_problems = oca_check(oca, bool(body.get("simulate")))
     if body.get("simulate"):
         code, memory = repo_name(body["code_repo"]), repo_name(body["memory_repo"])
         facts = {"code_repo": {"repo": code, "installed": True, "private": True, "default_branch": branch,
@@ -379,7 +393,8 @@ def check_client(body):
         problems = [] if body["simulate"] == "ok" else [
             f"The GitHub App is not installed on {memory} (or the repository does not exist). Install the app on "
             "it: GitHub, the app's page, Install, choose the repository. (simulated)"]
-        return 200, {"ok": not problems, "simulated": True, "problems": problems, **facts}
+        problems += oca_problems
+        return 200, {"ok": not problems, "simulated": True, "problems": problems, **facts, "oca_repos": oca_facts}
     try:
         code_facts, code_problems = check_repo_access(body["code_repo"], CODE_REPO_PERMISSIONS, branch)
         memory_facts, memory_problems = check_repo_access(body["memory_repo"], MEMORY_REPO_PERMISSIONS)
@@ -387,10 +402,152 @@ def check_client(body):
         return 503, {"error": str(e)}
     except GitHubError as e:
         return 502, {"error": str(e)}
-    problems = code_problems + memory_problems
-    log("client_checked", code_repo=code_facts["repo"], memory_repo=memory_facts["repo"], ok=not problems)
+    problems = code_problems + memory_problems + oca_problems
+    log("client_checked", code_repo=code_facts["repo"], memory_repo=memory_facts["repo"], oca_repos=oca,
+        ok=not problems)
     return 200, {"ok": not problems, "simulated": False, "problems": problems,
-                 "code_repo": code_facts, "memory_repo": memory_facts}
+                 "code_repo": code_facts, "memory_repo": memory_facts, "oca_repos": oca_facts}
+
+
+# ---------------------------------------------------------------- the OCA library (/refs, see refs_sync.py)
+#
+# The runner reads the library (read-only volume) and asks the oca-sync service to change it. 'simulate' (tests)
+# answers without GitHub: a repository whose name ends in -unported has no branch for the series, one whose name
+# contains "nonexistent" does not exist.
+
+def simulated_oca_check(repo):
+    if "nonexistent" in repo:
+        return {"repo": repo, "exists": False, "branch": False, "commit": None,
+                "problem": "the repository does not exist on GitHub under OCA (simulated)"}
+    if repo.endswith("-unported"):
+        return {"repo": repo, "exists": True, "branch": False, "commit": None,
+                "problem": f"OCA/{repo} has no {stages.ODOO_SERIES} branch yet: its modules are not ported to Odoo "
+                           f"{stages.ODOO_SERIES} (simulated)"}
+    return {"repo": repo, "exists": True, "branch": True,
+            "commit": hashlib.sha1(repo.encode()).hexdigest(), "problem": ""}
+
+
+def oca_check(repos, simulated=False):
+    """Each repository: there on GitHub under OCA, with a branch for this series? Returns (facts, problems)."""
+    facts = [simulated_oca_check(r) if simulated else refs_sync.remote_branch(r, stages.ODOO_SERIES) for r in repos]
+    return facts, [f"OCA/{f['repo']}: {f['problem']}." for f in facts if f["problem"]]
+
+
+def oca_service(path, body=None, timeout=30):
+    """A call to the oca-sync service. Returns (HTTP status, answer); (0, {error}) when it cannot be reached."""
+    if not REFS_SYNC_URL:
+        return 0, {"error": "REFS_SYNC_URL is not set: the runner has no OCA library service"}
+    data = None if body is None else json.dumps(body).encode()
+    req = urllib.request.Request(REFS_SYNC_URL + path, data=data, method="GET" if body is None else "POST",
+                                 headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=timeout) as resp:
+            return resp.status, json.loads(resp.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        try:
+            return e.code, json.loads(e.read() or b"{}")
+        except ValueError:
+            return e.code, {"error": f"HTTP {e.code}"}
+    except Exception as e:
+        return 0, {"error": f"The OCA library service could not be reached ({str(e)[:200]})"}
+
+
+def oca_sync(repos, all_present=False, wait=True, probe=False, prune=False):
+    """Asks oca-sync to fetch or update these repositories. Returns its report, or {error} (never raises).
+    probe: only trying (an agent's proposal); prune: repos is the complete list in use (see refs_sync.sync)."""
+    status, answer = oca_service("/sync", {"repos": list(repos), "all": all_present, "wait": wait, "probe": probe,
+                                           "prune": prune},
+                                 timeout=REFS_SYNC_TIMEOUT if wait else 30)
+    if status not in (200, 202):
+        answer = {"error": answer.get("error") or f"the OCA library service answered HTTP {status}"}
+    log("oca_sync", repos=list(repos), all=all_present, wait=wait, ok="error" not in answer,
+        problems=sorted((answer.get("problems") or {}).keys()), error=answer.get("error"))
+    return answer
+
+
+def parse_oca(body, key="repos"):
+    """The repository list of a request: (names, None), or (None, 400 answer)."""
+    try:
+        return refs_sync.repo_list(body.get(key) or []), None
+    except ValueError as e:
+        return None, (400, {"error": "request breaks the contract", "details": [f"$.{key}: {e}"]})
+
+
+def refs_sync_request(body):
+    """POST /refs/sync {repos, all, wait, prune, simulate}: the library fetches or updates these repositories (and with
+    all=true every one it already holds). wait=false answers at once (202) and syncs in the background. prune=true:
+    repos is the complete list the clients use (the weekly sync), so problems of other repositories are forgotten."""
+    repos, bad = parse_oca(body)
+    if bad:
+        return bad
+    if body.get("simulate") not in (None, False, True):
+        return 400, {"error": "request breaks the contract", "details": ["$.simulate: must be true or false"]}
+    if body.get("simulate"):
+        facts = [simulated_oca_check(r) for r in repos]
+        return 200, {"simulated": True, "series": stages.ODOO_SERIES, "library": stages.OCA_LIBRARY,
+                     "synced_at": now_iso(),
+                     "synced": {f["repo"]: {"commit": f["commit"], "changed": False, "modules": 3} for f in facts
+                                if not f["problem"]},
+                     "problems": {f["repo"]: f["problem"] for f in facts if f["problem"]}, "python_packages": []}
+    answer = oca_sync(repos, body.get("all") is True, body.get("wait", True) is not False, prune=body.get("prune") is True)
+    if "error" in answer:
+        return 503, answer
+    return (202 if answer.get("accepted") else 200), answer
+
+
+def library_summary():
+    data = refs_sync.read_manifest(stages.OCA_LIBRARY)
+    repos = {name: {"commit": e.get("commit", ""), "synced_at": e.get("synced_at"),
+                    "modules": sum(1 for m in (e.get("modules") or {}).values() if m.get("installable")),
+                    "present": os.path.isdir(os.path.join(stages.OCA_LIBRARY, name)),
+                    **({"problem": e["problem"]} if e.get("problem") else {})}
+             for name, e in sorted(data["repos"].items())}
+    missing = {name: p.get("reason", "") for name, p in sorted(data["problems"].items())
+               if name not in repos or not repos[name]["present"]}
+    python = sorted({p["requirement"] for e in data["repos"].values() for p in e.get("python_packages") or []
+                     if not p.get("installed")})
+    return {"series": stages.ODOO_SERIES, "library": stages.OCA_LIBRARY, "synced_at": data.get("synced_at"),
+            "repos": repos, "missing": missing, "python_packages_not_installed": python}
+
+
+def refs_status(body):
+    """POST /refs/status {repos?}: what the library holds. With repos, also which of them it does not hold."""
+    repos, bad = parse_oca(body)
+    if bad:
+        return bad
+    summary = library_summary()
+    if repos:
+        summary["requested_missing"] = [r for r in repos
+                                        if r not in summary["repos"] or not summary["repos"][r]["present"]]
+    return 200, summary
+
+
+def refs_check(body):
+    """POST /refs/check {repos, simulate}: does each exist on GitHub under OCA, with a branch for this series?"""
+    repos, bad = parse_oca(body)
+    if bad:
+        return bad
+    if not repos:
+        return 400, {"error": "request breaks the contract", "details": ["$.repos: name at least one repository"]}
+    if body.get("simulate") not in (None, False, True):
+        return 400, {"error": "request breaks the contract", "details": ["$.simulate: must be true or false"]}
+    facts, problems = oca_check(repos, bool(body.get("simulate")))
+    log("oca_checked", repos=repos, ok=not problems)
+    return 200, {"ok": not problems, "simulated": bool(body.get("simulate")), "series": stages.ODOO_SERIES,
+                 "problems": problems, "repos": facts}
+
+
+def startup_oca_sync():
+    """At start-up: once oca-sync answers, it updates every repository the library holds (in the background)."""
+    for _ in range(24):
+        if STOPPING.is_set():
+            return
+        status, _ = oca_service("/health", timeout=5)
+        if status == 200:
+            oca_sync([], all_present=True, wait=False)
+            return
+        time.sleep(5)
+    log("oca_sync_skipped", reason="the OCA library service did not answer within 2 minutes of start-up")
 
 
 def verify_webhook(body):
@@ -626,9 +783,31 @@ def check_agent_settings():
     return {**result, "error": "; ".join(problems)} if problems else result
 
 
+def check_oca_refs():
+    """The OCA library: the sync service answers, which repositories are synced (commit), what is missing."""
+    status, health = oca_service("/health", timeout=10)
+    summary = library_summary()
+    result = {"ok": status == 200 and health.get("ok") is True and not summary["missing"],
+              "series": summary["series"], "library": summary["library"], "synced_at": summary["synced_at"],
+              "repos": {name: f"{r['commit'][:12]}, {r['modules']} modules"
+                        + (f" (not updated: {r['problem']})" if r.get("problem") else "")
+                        for name, r in summary["repos"].items()} or "none yet",
+              "missing": summary["missing"] or "none"}
+    if summary["python_packages_not_installed"]:
+        result["python_packages_not_installed"] = summary["python_packages_not_installed"]
+    if status != 200:
+        result["error"] = health.get("error") or f"the OCA library service answered HTTP {status}"
+    elif health.get("ok") is not True:
+        result["error"] = "the OCA library service cannot write the refs volume"
+    elif summary["missing"]:
+        result["error"] = "some OCA repositories could not be synced: " + "; ".join(
+            f"{k}: {v}" for k, v in summary["missing"].items())
+    return result
+
+
 def selftest():
     checks = {"claude": check_claude(), "github": check_github(), "egress": check_egress(), "test_db": check_database(),
-              "gate2_sandbox": check_sandbox(), "agent_settings": check_agent_settings()}
+              "gate2_sandbox": check_sandbox(), "agent_settings": check_agent_settings(), "oca_refs": check_oca_refs()}
     result = {"ok": all(c["ok"] for c in checks.values()), "version": VERSION, **checks}
     log("selftest", ok=result["ok"], **{name: c["ok"] for name, c in checks.items()})
     return result
@@ -1068,7 +1247,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.post_stage()
         handlers = {"/clients/check": check_client, "/github/verify": verify_webhook,
                     "/github/review-comments": review_comments,
-                    "/github/pr-status": pr_status}
+                    "/github/pr-status": pr_status, "/refs/sync": refs_sync_request, "/refs/status": refs_status,
+                    "/refs/check": refs_check}
         if path in handlers:
             body = self.read_json(MAX_WEBHOOK_BYTES)
             if body is None:
@@ -1167,7 +1347,8 @@ STAGES.update(stages.make(type("RunnerHelpers", (), {k: staticmethod(v) if calla
                  "GitHubError": GitHubError, "GitHubNotSetUp": GitHubNotSetUp, "log": log, "failure": failure,
                  "github": github, "installation_for": installation_for, "installation_token": installation_token,
                  "repo_name": repo_name, "run_process": run_process, "base_env": base_env, "claude_auth": claude_auth,
-                 "stage_timeout_seconds": stage_timeout_seconds, "db_password": db_password}.items()})))
+                 "stage_timeout_seconds": stage_timeout_seconds, "db_password": db_password,
+                 "oca_sync": oca_sync}.items()})))
 REQUEST_SCHEMA = load_schema("request.schema.json")
 RESULT_SCHEMA = load_schema("result.schema.json")
 
@@ -1182,6 +1363,7 @@ if __name__ == "__main__":
     for _ in range(MAX_PARALLEL_JOBS):
         threading.Thread(target=worker, daemon=True).start()
     recover()
+    threading.Thread(target=startup_oca_sync, daemon=True).start()
     try:
         github_app = f"app {app_config()['app_id']}"
     except GitHubError as e:

@@ -10,6 +10,7 @@ n8n calls it over HTTP inside Docker (`http://runner:8000`); no port is publishe
 | `stages.py` | The real stages: analyse, build, review, retro (Claude Code, headless) and remember |
 | `prompts/` | Built-in instructions for each stage, used where `playbooks/<category>/` has none ([prompts/README.md](prompts/README.md)) |
 | `check_server.py` | The Gate 2 sandbox (service `odoo-check`): runs `adapters/odoo/check.py` away from every secret |
+| `refs_sync.py` | The shared OCA library (service `oca-sync`): clones and updates OCA repositories into the `refs` volume |
 | `simulate.py` | Sample results for test runs (request field `simulate`): no AI, no repository, no cost |
 
 ## Endpoints
@@ -17,10 +18,13 @@ n8n calls it over HTTP inside Docker (`http://runner:8000`); no port is publishe
 | Call | Token | What it does |
 |---|---|---|
 | `GET /health` | no | `{"ok": true, "jobs": {"running": n, "queued": n}}`; used by the Docker healthcheck |
-| `POST /selftest` | yes | Checks Claude, the GitHub App (accepted by GitHub, where it is installed) and the egress allowlist |
+| `POST /selftest` | yes | Checks Claude, the GitHub App (accepted by GitHub, where it is installed), the egress allowlist, the Gate 2 sandbox and test database, the stage settings, and the OCA library (`oca_refs`) |
 | `POST /stage` | yes | Starts a stage job (`contract/request.schema.json`). Answers `202` at once |
 | `GET /jobs/<request_id>` | yes | State and result of one job, for troubleshooting |
-| `POST /clients/check` | yes | `{code_repo, memory_repo, default_branch}`: can the app reach both repos with the permissions runs need, is the branch there? `200 {ok, problems, …}`; `503` when the app is not set up. Used by CA – clients |
+| `POST /clients/check` | yes | `{code_repo, memory_repo, default_branch, oca_repos?}`: can the app reach both repos with the permissions runs need, is the branch there, does each OCA repository exist with a `20.0` branch? `200 {ok, problems, …, oca_repos}`; `503` when the app is not set up. Used by CA – clients |
+| `POST /refs/check` | yes | `{repos, simulate?}`: does each OCA repository exist on GitHub with a branch for this Odoo version? `200 {ok, problems, repos}`. Used by CA – clients (Change OCA repositories) |
+| `POST /refs/sync` | yes | `{repos, all?, wait?, prune?, simulate?}`: the OCA library fetches or updates these repositories (`all`: and every one it holds; `prune`: the list is complete, forget problems of others). `wait: false` answers `202` at once. `200` the report `{synced: {repo: {commit, changed, modules}}, problems: {repo: reason}, python_packages}`; `503` when the library service cannot be reached. Used by CA – clients, CA – code run (Gate 1) and CA – scheduler (weekly) |
+| `POST /refs/status` | yes | `{repos?}`: what the library holds (commit and module count per repository, what is missing, Python packages not installed) |
 | `POST /github/verify` | yes | `{signature, body_base64}`: was this webhook delivery signed with the app's webhook secret? `200 {valid}`. Used by CA – GitHub events |
 | `POST /github/pr-status` | yes | `{repo, pull_number, branch, since, simulate?}`: the pull request now (open, merged, closed; who) and the latest change request submitted after `since` with its line comments; refused (`409`) when the pull request is not on the run branch. Used by CA – GitHub events' missed-event check |
 | `POST /github/review-comments` | yes | `{repo, pull_number, review_id, simulate?}`: the review's comments on lines of code (`pull_requests: read`, at most 50). `200 {simulated, comments:[{path, line, user, body}]}`; `422` app not installed; `503` not set up; `502` GitHub error. Used by CA – GitHub events |
@@ -148,6 +152,38 @@ the approved spec. Installing a module runs code the agent wrote, so the checks 
 and the runner call it through the same script (`ODOO_CHECK_URL`). Each install uses its own database on
 `odoo-test-db` (PostgreSQL 16), dropped afterwards.
 
+**OCA** (`refs_sync.py`, service `oca-sync`). The shared library `/refs/oca-20.0/<repo>/` is a Docker volume that only
+`oca-sync` writes; the runner and the Gate 2 sandbox mount it read-only. `oca-sync` clones each repository with
+`--depth 1 --branch 20.0` through the egress proxy and records in `manifest.json` its commit, its modules (name,
+summary, licence, dependencies, installable) and the Python packages they need (`external_dependencies`: reported,
+never installed). A repository with no `20.0` branch, or one that does not exist, is reported with the reason and
+never stops the others; an update that fails keeps the copy already there. An update waits until no Gate 2 install
+is reading the library (a file lock across containers). It syncs at runner start-up (everything it holds), when a
+stage needs a repository it does not hold yet, and weekly from CA – scheduler. Only the runner can reach `oca-sync`
+(network `refs-sync`); it holds no secret. `OCA_REFERENCE_REPOS` (`.env`) adds repositories every agent may look up by
+module name, to propose at Gate 1; never a dependency unless the client runs them.
+
+For each stage the runner takes the client's OCA repositories from `client_profile.oca_repos` (none: everything is as
+before), fetches any the library does not hold (a repository that cannot be fetched fails the stage with the reason,
+before Claude is called), and then:
+
+- gives the agent Read, Glob and Grep on exactly those folders (`--add-dir` per repository; never the whole library);
+- lists them in `CLAUDE.md` with their commit and ported modules, with the rule "depend only on these";
+- writes `oca.json` into the workspace, which Gate 2 reads: the agent cannot change it;
+- after analyse, checks each repository the agent proposes (`details.oca.proposals`: fetched, the modules exist and
+  are installable on 20.0) so Gate 1 can offer it; a proposal is only probed, so a wrong one leaves no trace;
+- after build and review, reports every OCA module the change depends on with its commit (`details.oca_dependencies`)
+  and lists them in the pull request ("OCA dependencies", with the licences: most OCA modules are AGPL-3).
+
+Gate 2's **dependencies** check resolves every dependency of the module, all the way down, the way the install will:
+standard Odoo, then the client's repository, then the client's OCA repositories. Anything else fails before installing,
+with what to do, for example "partner_firstname is in OCA repository partner-contact, which is not one of this
+client's OCA repositories (none). Do not depend on it: build what is needed inside x_module, or propose
+partner-contact at Gate 1". A module marked not installable, or one needing a Python package the image lacks, fails
+the same way. Only the OCA repositories the module needs go on the addons path; coverage and "no change outside the
+module" still judge only the client's module. The self-test's `oca_refs` lists the synced repositories with their
+commits and anything missing.
+
 **Simulation.** A request with `"simulate": "done" | "needs_input" | "failed" | "slow"` gets a realistic sample result
 of that kind after 2 seconds (`slow`: a `done` result after 90 seconds, to test n8n's wait limit), through the same
 queue, job file and call-back as a real stage. It calls no AI, touches no repository and costs nothing. It echoes what
@@ -156,7 +192,8 @@ n8n sent the right input. Every simulated result carries `details.simulated: tru
 a sample `cost_usd`.
 
 **Tests.** `python runner/tests/test_github_app.py` (GitHub App code, pretend GitHub). The stages, inside the runner
-(a scripted stand-in for Claude, local git remotes; the Gate 2 checks are real, in the sandbox; about 10 minutes):
+(a scripted stand-in for Claude, local git remotes and a fake OCA library made of local git repositories; the Gate 2
+checks are real, in the sandbox; about 10 minutes):
 
     docker cp runner/tests/test_stages.py code-automation-runner-1:/tmp/test_stages.py
     docker exec -e RUNNER_DIR=/runner code-automation-runner-1 python3 /tmp/test_stages.py

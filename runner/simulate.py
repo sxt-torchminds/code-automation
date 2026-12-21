@@ -21,6 +21,41 @@ QUESTIONS = {
     "remember": ["Lesson M1 conflicts with an existing client memory entry. Which one is right?"],
 }
 LARGE_SPEC_MARK = "[large-spec]"   # test hook: a project name containing this gets a ~200 KB spec draft
+OCA_MARK = "[oca]"                 # test hook: analyse proposes OCA repositories for Gate 1 (one checked, one not)
+# A sample module per OCA repository, for the dependencies a simulated build reports.
+OCA_SAMPLE_MODULE = {"partner-contact": ("partner_firstname", "AGPL-3"), "server-ux": ("base_tier_validation", "AGPL-3"),
+                     "sale-workflow": ("sale_order_type", "AGPL-3"), "web": ("web_responsive", "LGPL-3")}
+
+
+def sim_commit(repo):
+    import hashlib
+    return hashlib.sha1(repo.encode()).hexdigest()
+
+
+def client_oca(request):
+    return list((request.get("client_profile") or {}).get("oca_repos") or [])
+
+
+def oca_dependencies(request):
+    return [{"module": OCA_SAMPLE_MODULE.get(r, (r.replace("-", "_") + "_base", "AGPL-3"))[0], "repo": r,
+             "commit": sim_commit(r), "license": OCA_SAMPLE_MODULE.get(r, ("", "AGPL-3"))[1], "direct": True}
+            for r in client_oca(request)]
+
+
+def oca_proposals(request):
+    have = client_oca(request)
+    out = []
+    if "partner-contact" not in have:
+        out.append({"repo": "partner-contact", "modules": ["partner_firstname"],
+                    "reason": "Splits the contact name into first and last name, which the spec asks for (simulated).",
+                    "fallback": "Add two fields on res.partner in the module and fill the name from them.",
+                    "verified": True, "commit": sim_commit("partner-contact"),
+                    "licenses": {"partner_firstname": "AGPL-3"}, "problem": ""})
+    out.append({"repo": "l10n-malaysia", "modules": ["l10n_my_einvoice"],
+                "reason": "Malaysian e-invoice fields (simulated).",
+                "fallback": "Keep the e-invoice fields in the module.", "verified": False, "commit": "",
+                "licenses": {}, "problem": "the repository does not exist on GitHub under OCA (simulated)"})
+    return out
 
 
 def module_name(project):
@@ -61,6 +96,11 @@ def received(request):
         lines += ["", f"## Note from {n.get('gate', '?')} ({n.get('outcome', '')})", n.get("note", "")]
     if data.get("resume_session"):
         lines += ["", f"Continued session `{data['resume_session']}`."]
+    for d in data.get("oca_decisions") or []:
+        lines += ["", f"## OCA/{d.get('repo')} decided at Gate 1: {'added' if d.get('added') else 'not added'}"
+                      f" by {d.get('decided_by', '')}"]
+    if client_oca(request):
+        lines += ["", "## OCA repositories of the client", ", ".join(client_oca(request))]
     return lines
 
 
@@ -89,6 +129,12 @@ def analyse(request, outcome):
                or ["- none"]), "",
              "## Acceptance criteria", *[f"- {ac}" for ac in acs], "",
              "## Tests", *[f"- test_ac{i}_... covers AC-{i}" for i in range(1, len(acs) + 1)]]
+    proposals = oca_proposals(request) if OCA_MARK in project else []
+    lines += ["", "## OCA modules reused, or why not",
+              *([f"- {d['module']} (OCA/{d['repo']})" for d in oca_dependencies(request)]
+                or ["- The client runs no OCA repositories."]),
+              *[f"- Proposed for Gate 1: OCA/{p['repo']} ({', '.join(p['modules'])}): {p['reason']} "
+                f"Fallback: {p['fallback']}" for p in proposals]]
     lines += received(request)
     if LARGE_SPEC_MARK in project:
         lines += ["", "## Field reference (large spec test)"] + [
@@ -101,7 +147,9 @@ def analyse(request, outcome):
             "details": {"simulated": True, "module": module, "ts_draft": "\n".join(lines),
                         "category": suggest_category(request),
                         "acceptance_criteria": acs,
-                        "documents": [{k: d[k] for k in ("kind", "name", "bytes", "sha256")} for d in docs]}}
+                        "documents": [{k: d[k] for k in ("kind", "name", "bytes", "sha256")} for d in docs],
+                        **({"oca": {"repos": [{"repo": r, "commit": sim_commit(r)} for r in client_oca(request)],
+                                    "proposals": proposals}} if client_oca(request) or proposals else {})}}
 
 
 def build(request, outcome):
@@ -128,12 +176,15 @@ def build(request, outcome):
                        + (" " + " ".join(x for x in extra if x and not x.startswith("#")) if extra else ""),
             "checks": {
                 "lint": {"ok": True, "summary": "0 issues"},
+                "dependencies": {"ok": True, "summary": "every dependency is standard Odoo, the client's repository or "
+                                                        "the client's OCA repositories"},
                 "install": {"ok": True, "summary": "installed in a fresh database"},
                 "tests": {"ok": True, "summary": "4 of 4 passed"},
                 "coverage": {"ok": True, "summary": "91% (80% needed)"},
                 "outside_module": {"ok": True, "summary": "no change outside the module"},
                 "ac_tests": {"ok": True, "summary": "AC-1 to AC-3 each have a test"}},
-            "details": {"simulated": True, "module": module}}
+            "details": {"simulated": True, "module": module,
+                        **({"oca_dependencies": oca_dependencies(request)} if oca_dependencies(request) else {})}}
 
 
 def review(request, outcome, code_repo):
@@ -147,7 +198,8 @@ def review(request, outcome, code_repo):
                        "repository's pull request list).",
             "pull_request": {"url": f"{repo_page}/pulls", "number": 1},
             "report": "## Review\n\n- Missing translation of the error message: fixed.\n- Unused import: removed.",
-            "details": {"simulated": True, "findings_fixed": 2}}
+            "details": {"simulated": True, "findings_fixed": 2,
+                        **({"oca_dependencies": oca_dependencies(request)} if oca_dependencies(request) else {})}}
 
 
 def retro(request, outcome):

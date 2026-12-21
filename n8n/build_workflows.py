@@ -56,15 +56,17 @@ WF_ALL_IN_ONE = "caAllInOne000001"
 #   single: CA – all-in-one, every entry point on one canvas (for comparison)
 # Both run side by side on one n8n, so each has its own web addresses; both use the same data tables.
 LAYOUTS = {
-    "split": {"prefix": "ca", "intake": "ca-new-run", "add_client": "ca-add-client", "code_run": WF_CODE_RUN},
-    "single": {"prefix": "ca-all", "intake": "ca-all-new-run", "add_client": "ca-all-add-client", "code_run": WF_ALL_IN_ONE},
+    "split": {"prefix": "ca", "intake": "ca-new-run", "add_client": "ca-add-client", "client_oca": "ca-client-oca",
+              "code_run": WF_CODE_RUN},
+    "single": {"prefix": "ca-all", "intake": "ca-all-new-run", "add_client": "ca-all-add-client",
+               "client_oca": "ca-all-client-oca", "code_run": WF_ALL_IN_ONE},
 }
 
 
 def use_layout(name):
     """Points the path and ID globals the builders read at the given layout."""
     global DECISION_PATH, INTAKE_PATH, INTAKE_API_PATH, GITHUB_PATH, REMINDERS_PATH, CODE_RUN_ID
-    global ADD_CLIENT_PATH, CLIENTS_API_PATH, GITHUB_CHECK_PATH
+    global ADD_CLIENT_PATH, CLIENTS_API_PATH, GITHUB_CHECK_PATH, CLIENT_OCA_PATH, OCA_SYNC_PATH
     L = LAYOUTS[name]
     DECISION_PATH = f"{L['prefix']}/decision"
     INTAKE_PATH = L["intake"]
@@ -74,6 +76,8 @@ def use_layout(name):
     CLIENTS_API_PATH = f"{L['prefix']}/clients"
     REMINDERS_PATH = f"{L['prefix']}/admin/reminders"
     GITHUB_CHECK_PATH = f"{L['prefix']}/admin/github-check"
+    CLIENT_OCA_PATH = L["client_oca"]                       # the form that changes a client's OCA repositories
+    OCA_SYNC_PATH = f"{L['prefix']}/admin/oca-sync"         # sync the shared OCA library now (CA – scheduler)
     CODE_RUN_ID = L["code_run"]
 
 
@@ -111,6 +115,9 @@ TABLES = {
         ("pending_gate", "string"), ("gate_token", "string"), ("gate_page", "string"), ("resume_url", "string"),
         ("pending_since", "date"), ("gate_expires_at", "date"), ("reminded_at", "date"),
         ("drive_folder", "string"), ("n8n_execution", "string"), ("execution_id", "string"), ("started_at", "date"), ("finished_at", "date"),
+        # OCA: the client's OCA repositories for this run (at intake, plus any approved at Gate 1), and the OCA modules
+        # the change depends on with the commit Gate 2 installed ("partner_firstname (OCA/partner-contact 9c28e78...)")
+        ("oca_repos", "string"), ("oca_dependencies", "string"),
     ],
     "ca_run_events": [
         ("run_id", "string"), ("at", "date"), ("kind", "string"), ("stage", "string"), ("gate", "string"),
@@ -139,6 +146,9 @@ TABLES = {
         ("default_branch", "string"), ("system", "string"), ("version", "string"), ("edition", "string"),
         ("active", "boolean"), ("added_by", "string"), ("added_at", "date"), ("changed_by", "string"),
         ("changed_at", "date"),
+        # The OCA repositories the client runs in production (comma-separated names on github.com/OCA, e.g.
+        # "partner-contact, server-ux"). Only these may be dependencies of the client's modules. Empty: no OCA.
+        ("oca_repos", "string"),
     ],
 }
 COLTYPE = {t: dict(cols) for t, cols in TABLES.items()}
@@ -147,7 +157,7 @@ STATE_COLUMNS = ["status", "stage", "category", "rounds_analyse", "rounds_build"
                  "gate5", "branch", "pr_url", "commit", "session_id", "summary", "cost_usd", "cost_limit_usd",
                  "cost_by_stage", "agent_minutes", "files_changed", "pending_gate",
                  "gate_token", "gate_page", "resume_url", "pending_since", "gate_expires_at", "reminded_at",
-                 "finished_at"]
+                 "finished_at", "oca_repos", "oca_dependencies"]
 
 
 # The intake form's client list comes from ca_clients. A Form Trigger's options are fixed in the workflow, so
@@ -366,6 +376,13 @@ function stageFigures(results) {
   }
   return out;
 }
+// OCA: the repositories the approver added or declined at Gate 1 (with Approve), and the OCA modules the change
+// depends on: those of the latest build or review that finished, with the commit Gate 2 installed.
+const ocaDecisionsOf = (decisions) => decisions.filter((d) => d.gate === 'gate1' && d.answer?.decision === 'Approve')
+  .flatMap((d) => (d.answer.oca ?? []).map((o) => ({ repo: o.repo, modules: o.modules ?? [], added: !!o.added, decided_by: d.answer.actor ?? '' })));
+const ocaDepsOf = (results) => results.filter((r) => ['build', 'review'].includes(r.stage) && r.body?.status === 'done')
+  .at(-1)?.body?.details?.oca_dependencies ?? [];
+const ocaReposOf = (run, decisions) => [...new Set([...(run.oca_repos ?? []), ...ocaDecisionsOf(decisions).filter((o) => o.added).map((o) => o.repo)])];
 const history = () => ({
   steps: runsOf('Continue'),                                     // every transition the machine took
   results: runsOf('Stage result').filter((r) => !r.stale),       // every stage result (or its absence)
@@ -829,6 +846,11 @@ if (errors.length) {
     contentHtml: gatePage.content_html, formHtml: decisionForm(b, gatePage, b), notice }) } }];
 }
 if (lessons.length) answer.lessons = lessons;
+// Gate 1 OCA proposals: one Add / Do not add per proposal, kept only with Approve (Request changes asks for a new draft).
+const ocaFields = gatePage.fields.filter((f) => f.oca_repo);
+for (const f of ocaFields) delete answer[f.name];
+if (ocaFields.length && answer.decision === 'Approve')
+  answer.oca = ocaFields.map((f) => ({ repo: f.oca_repo, modules: f.oca_modules ?? [], added: val(f.name) === 'Add to the client' }));
 const main = answer.decision ?? answer.outcome ?? '';
 const kept = lessons.filter((l) => l.decision === 'Keep');
 const PAST = { Approve: 'approved', 'Request changes': 'changes requested', Reject: 'rejected', Merged: 'merged', 'Changes requested': 'changes requested',
@@ -838,7 +860,7 @@ const comment = answer.comment || answer.answers || '';
 // The decision names the document it judged (Gate 1: the draft's version, and its Drive copy when there is one).
 if (gatePage.document) answer.document = gatePage.document;
 const doc = gatePage.document ? ` (${gatePage.document.kind} v${gatePage.document.version}${gatePage.document.drive_revision ? `, Drive revision ${gatePage.document.drive_revision}` : ''})` : '';
-answer.record = `${answer.label} ${$now.toFormat('yyyy-MM-dd HH:mm')} by ${gatePage.recipient} (decision page)${doc}${answer.category ? ` (category: ${answer.category})` : ''}${answer.defects != null ? ` (UAT defects: ${answer.defects})` : ''}${answer.new_limit != null && main === 'Continue' ? ` (new limit: USD ${answer.new_limit})` : ''}${comment ? ': ' + comment.replace(/\s+/g, ' ').slice(0, 300) : ''}`;
+answer.record = `${answer.label} ${$now.toFormat('yyyy-MM-dd HH:mm')} by ${gatePage.recipient} (decision page)${doc}${answer.category ? ` (category: ${answer.category})` : ''}${answer.oca?.length ? ` (OCA: ${answer.oca.map((o) => `${o.repo} ${o.added ? 'added' : 'not added'}`).join(', ')})` : ''}${answer.defects != null ? ` (UAT defects: ${answer.defects})` : ''}${answer.new_limit != null && main === 'Continue' ? ` (new limit: USD ${answer.new_limit})` : ''}${comment ? ': ' + comment.replace(/\s+/g, ' ').slice(0, 300) : ''}`;
 const closes = (b.gate === 'gate1' && main === 'Reject') || main === 'Closed without merging' || main === 'Stop';
 // n8n calls itself: same container, internal port (the stored URL carries the public host)
 const resume = String(row.resume_url).replace(/^https?:\/\/[^/]+/, 'http://127.0.0.1:5678');
@@ -997,6 +1019,10 @@ function categoryNow() {
   return { value: run.category, source: 'requester', agent: suggested };
 }
 
+// OCA: the client's OCA repositories when the run started, plus those the approver added at Gate 1. Only these reach
+// the agent and Gate 2 (client_profile.oca_repos); a client without OCA sends none, exactly as before.
+const ocaNow = () => ocaReposOf(run, decisions);
+
 function simulateFor(stage, attempt) {
   if (run.mode === 'live') return undefined;
   const sc = run.mode;
@@ -1030,6 +1056,8 @@ function stageInput(stage, extra = {}) {
   const notes = notesSoFar();
   if (notes.length) input.notes = notes;
   if (stage === 'build' && doneOf('analyse')?.session_id) input.resume_session = doneOf('analyse').session_id;
+  const oca = ocaDecisionsOf(decisions);
+  if (oca.length && ['build', 'review'].includes(stage)) input.oca_decisions = oca;
   return { ...input, ...extra };
 }
 // A retry sends the failed attempt's input again, with any note given since (the retry gate's own note included).
@@ -1060,7 +1088,8 @@ function toStage(stage, cause, extra) {
   const request = { contract_version: '1', request_id: `${run.run_id}-${stage}-${attempt}`, run_id: run.run_id,
     client: run.client, project: run.project, category: categoryNow().value, priority: run.priority,
     base_branch: run.base_branch, requested_by: run.requested_by, stage,
-    client_profile: { code_repo: run.code_repo, memory_repo: run.memory_repo, system: run.system, version: run.version, edition: run.edition },
+    client_profile: { code_repo: run.code_repo, memory_repo: run.memory_repo, system: run.system, version: run.version, edition: run.edition,
+      ...(ocaNow().length ? { oca_repos: ocaNow() } : {}) },
     input: cause === 'retry' ? retryInput(stage) : stageInput(stage, extra) };
   const simulate = simulateFor(stage, attempt);
   if (simulate) request.simulate = simulate;
@@ -1113,11 +1142,13 @@ if (inp.kind === 'start') {
     const ts_version = results.filter((r) => r.stage === 'analyse' && r.body?.status === 'done').length;
     next = toGate('gate1', { stage: st, summary: b.summary, ts_draft: b.details?.ts_draft ?? '', documents: b.details?.documents ?? [],
       ts_version, module: b.details?.module ?? '',
-      category: cat.value, category_source: cat.source, category_reason: said?.reason ?? '', category_agent: said?.value ?? '' });
+      category: cat.value, category_source: cat.source, category_reason: said?.reason ?? '', category_agent: said?.value ?? '',
+      oca: b.details?.oca ?? null, client_oca: ocaNow() });
   } else if (st === 'review') {
     const build = doneOf('build');
     next = toGate('gate3', { stage: st, summary: b.summary, pr_url: b.pull_request?.url ?? '', branch: b.branch ?? build?.branch ?? '',
-      checks: build?.checks ?? {}, source: run.mode === 'live' || run.mode === 'sim-github' ? 'github' : 'page' });
+      checks: build?.checks ?? {}, source: run.mode === 'live' || run.mode === 'sim-github' ? 'github' : 'page',
+      oca_dependencies: b.details?.oca_dependencies ?? build?.details?.oca_dependencies ?? [] });
   } else if (st === 'retro') {
     const candidates = b.memory_candidates ?? [];
     next = candidates.length ? toGate('gate5', { stage: st, summary: b.summary, candidates }) : toFinish('done', { reason: 'No lessons were proposed.' });
@@ -1139,7 +1170,15 @@ if (inp.kind === 'start') {
       ev('category changed', { gate: g, outcome: a.category.toLowerCase(), actor: a.actor ?? '', detail: `${inp.ctx?.category ?? ''} → ${a.category.toLowerCase()}` });
     if (g === 'questions') next = toStage(inp.ctx.stage, 'answers');
     else if (g === 'gate1') {
-      if (a.decision === 'Approve') next = toStage('build', 'Gate 1 approved');
+      if (a.decision === 'Approve') {
+        // A new OCA repository is the approver's decision: added ones join ca_clients.oca_repos (the code run saves
+        // them before this step) and the library fetches them; declined ones make the build use the spec's fallback.
+        for (const o of a.oca ?? []) ev(o.added ? 'oca repo added' : 'oca repo declined', { gate: g, stage: 'analyse',
+          outcome: `OCA/${o.repo}`, actor: a.actor ?? '',
+          detail: o.added ? `Added to ${run.client}'s OCA repositories for this run and later runs (modules: ${(o.modules ?? []).join(', ')}). The build may depend on them.`
+            : `Not added: the build follows the spec's fallback (proposed modules: ${(o.modules ?? []).join(', ')}).` });
+        next = toStage('build', 'Gate 1 approved');
+      }
       else if (a.decision === 'Request changes') next = toStage('analyse', 'Gate 1 changes requested');
       else if (a.decision === 'Reject') next = toFinish('gate1_rejected', { gate: 'gate1', reason: `Rejected at Gate 1 by ${a.actor ?? 'the approver'}: ${a.comment}` });
       else throw new Error(`Unknown Gate 1 decision ${a.decision}`);
@@ -1199,6 +1238,8 @@ const row = {
   files_changed: [...new Set(results.filter((r) => r.stage === 'build' && r.body?.status === 'done').flatMap((r) => r.body.files_changed ?? []))].join('\n').slice(0, 8000),
   pending_gate: '', gate_token: '', gate_page: '', resume_url: '', pending_since: null, gate_expires_at: null, reminded_at: null,
   finished_at: next.action === 'finish' ? now : null,
+  oca_repos: ocaNow().join(', '),
+  oca_dependencies: ocaDepsOf(results).map((d) => `${d.module} (OCA/${d.repo} ${String(d.commit ?? '').slice(0, 12)})`).join(', ').slice(0, 4000),
 };
 return [{ json: { ...next, row, events } }];
 """.replace("__WAIT__", json.dumps(STAGE_WAIT_MINUTES))
@@ -1233,16 +1274,37 @@ if (gate === 'questions') {
       ? `chosen by the requester, but the agent thinks it is ${cap(ctx.category_agent)}: ${ctx.category_reason || 'no reason given'}`
       : 'chosen by the requester' + (ctx.category_agent ? '; the agent agrees' : '');
   const version = Number(ctx.ts_version) || 1;
+  // OCA: the client's OCA repositories (the build may depend on their modules), and any the agent proposes adding.
+  // Adding one is the approver's decision, asked per proposal with Approve; a proposal the runner could not confirm
+  // for this Odoo version is shown, but cannot be added.
+  const ocaRepos = ctx.oca?.repos ?? (ctx.client_oca ?? []).map((repo) => ({ repo, commit: '' }));
+  const proposals = ctx.oca?.proposals ?? [];
+  const addable = proposals.filter((p) => p.verified);
+  const ocaHtml = !ocaRepos.length && !proposals.length ? '' : `<div style="font-weight:600;margin:16px 0 8px">OCA modules</div>`
+    + factsTable([["Client's OCA repositories", ocaRepos.length
+      ? ocaRepos.map((r) => `<code>OCA/${esc(r.repo)}</code>${r.commit ? ` <span style="color:${C.muted}">at ${esc(String(r.commit).slice(0, 12))}</span>` : ''}`).join('<br>')
+      : 'none']])
+    + (proposals.length ? `<div style="margin:12px 0 8px">The agent proposes adding ${proposals.length === 1 ? 'this OCA repository' : 'these OCA repositories'} to the client. `
+        + `Adding one is a decision for the client: its modules must then be installed in production too, at the commit the run used. The specification works either way: without it, the build follows the fallback.</div>`
+        + dataTable(['Repository', 'Modules', 'Why', 'If not added', 'Check'], proposals.map((p) => [`<code>OCA/${esc(p.repo)}</code>`,
+          esc((p.modules ?? []).join(', ')), esc(p.reason ?? ''), esc(p.fallback || 'not given'),
+          p.verified ? badge(`Available on ${run.version}`, C.ok, C.ok_soft) + `<br><span style="font-size:12px;color:${C.muted}">${esc(String(p.commit ?? '').slice(0, 12))}${Object.values(p.licenses ?? {}).length ? ' · ' + esc([...new Set(Object.values(p.licenses))].join(', ')) : ''}</span>`
+            : badge('Cannot be added', C.bad, C.bad_soft) + `<br><span style="font-size:12px">${esc(p.problem ?? '')}</span>`]))
+      : '');
   page = { kicker: 'Gate 1 · specification', title: 'Approve the technical specification',
     intro: `Check draft v${version} below and its acceptance criteria. <strong>Approve</strong> it to start the build, <strong>request changes</strong> to have the agent write a new draft, or <strong>reject</strong> it to close the run without building anything.`,
     content_html: callout(esc(ctx.summary), C.accent, C.accent_soft) + '%%DRIVE%%'
       + factsTable([['Draft', `<strong>Technical spec draft v${version}</strong>`], ['Category', `<strong>${esc(catLabel(ctx.category))}</strong> · ${esc(catSource)}`], ...(docs ? [['Documents read', docs]] : [])])
-      + '<div style="height:12px"></div>' + md(ctx.ts_draft),
+      + ocaHtml + '<div style="height:12px"></div>' + md(ctx.ts_draft),
     fields: [{ name: 'decision', type: 'radio', label: 'Decision', options: ['Approve', 'Request changes', 'Reject'], required: true,
         hint: 'Request changes: the agent writes a new draft with your comment. Reject: the request is not needed or not right, so the run closes and the requester is told why.' },
       ...(askCategory ? [{ name: 'category', type: 'radio', label: 'Category', options: ['Enhancement', 'Report'],
         value: undecided ? '' : cap(ctx.category), required: true,
         hint: 'Confirm the category or change it. It picks the playbook (rules, checklist and tests) the build follows.' }] : []),
+      ...addable.map((p) => ({ name: `oca__${p.repo}`, type: 'radio', label: `Add OCA/${p.repo} to ${run.client_name ?? run.client}'s OCA repositories?`,
+        options: ['Add to the client', 'Do not add'], required_if: { field: 'decision', values: ['Approve'] },
+        oca_repo: p.repo, oca_modules: p.modules ?? [],
+        hint: `Required with Approve. Add: this run and every later run of the client may depend on ${(p.modules ?? []).join(', ')}, and production must install them. Do not add: the build follows the fallback.` })),
       { name: 'comment', type: 'textarea', label: 'Comment', placeholder: 'What must change, why it is rejected, or a note for the agent',
         required_if: { field: 'decision', values: ['Request changes', 'Reject'] },
         hint: 'Required for Request changes and Reject. With Approve, an optional note the agent follows while it builds. If the specification itself must change, choose Request changes instead, so the spec is updated before anything is built.' }],
@@ -1256,7 +1318,11 @@ if (gate === 'questions') {
       : 'Review the change, then record what happened: merged, changes requested, or closed.',
     content_html: callout(esc(ctx.summary), C.accent, C.accent_soft)
       + factsTable([['Pull request', prLink], ['Branch', `<code>${esc(ctx.branch)}</code>`]])
-      + `<div style="font-weight:600;margin:16px 0 8px">Gate 2: automated checks</div>` + checksTable(ctx.checks),
+      + `<div style="font-weight:600;margin:16px 0 8px">Gate 2: automated checks</div>` + checksTable(ctx.checks)
+      + ((ctx.oca_dependencies ?? []).length ? `<div style="font-weight:600;margin:16px 0 8px">OCA dependencies</div>`
+        + `<div style="margin:0 0 8px;font-size:14px">Production must have these OCA modules installed, from the same commits, before this change is installed.</div>`
+        + dataTable(['Module', 'Repository', 'Commit', 'Licence'], ctx.oca_dependencies.map((d) => [`<code>${esc(d.module)}</code>${d.direct ? '' : ' <span style="font-size:12px">(needed by another)</span>'}`,
+          `OCA/${esc(d.repo)}`, `<code>${esc(String(d.commit ?? '').slice(0, 12))}</code>`, esc(d.license || '?')])) : ''),
     fields: viaGitHub ? [] : [{ name: 'outcome', type: 'radio', label: 'Outcome', options: ['Merged', 'Changes requested', 'Closed without merging'], required: true },
       { name: 'comment', type: 'textarea', label: 'Comment', placeholder: 'What must change? (required when you ask for changes)', required_if: { field: 'outcome', values: ['Changes requested'] },
         hint: 'Required for Changes requested. With Merged, an optional note the agent reads in the next stages (for example what to remember from this change).' }],
@@ -1381,15 +1447,30 @@ const costHtml = figures.length
   ? `<div style="font-weight:600;margin:20px 0 8px">Time and agent cost by stage</div>` + dataTable(['Stage', 'Model', 'Attempts', 'Agent time', 'Cost'], [...stageRows, stageTotal])
     + (run.mode !== 'live' ? `<div style="font-size:12px;color:${C.muted};margin-top:6px">Test run: sample figures, nothing was charged.</div>` : '')
   : '';
+const ocaDeps = ocaDepsOf(results), ocaRepos = ocaReposOf(run, decisions);
+const ocaDepsText = ocaDeps.map((d) => `${d.module} (OCA/${d.repo} ${String(d.commit ?? '').slice(0, 12)})`).join(', ');
 const STATUS_WORDS = { done: 'Done', gate1_rejected: 'Rejected at Gate 1', closed: 'Closed at Gate 3 without merging', expired: 'Expired', failed: 'Failed' };
 let report = null;
 if (finishing) {
   const g5 = decisions.filter((d) => d.gate === 'gate5' && d.answer).at(-1)?.answer;
   const lessons = g5?.lessons ?? [];
   const checks = Object.entries(lastBuild?.checks ?? {});
+  // OCA: what the change depends on (module, repository, commit), the client's OCA repositories for this run, and the
+  // Gate 1 decisions on proposed ones. Nothing for a client without OCA, so its report is as before.
+  const ocaDecided = ocaDecisionsOf(decisions);
+  const ocaHtml = !ocaDeps.length && !ocaRepos.length && !ocaDecided.length ? ''
+    : `<h2>OCA modules</h2>` + (ocaDeps.length
+      ? `<p>The change depends on these OCA modules. Production must have them installed, from the same commits, before this change is installed.</p>`
+        + docTable(['Module', 'Repository', 'Commit', 'Licence', 'How'], ocaDeps.map((d) => [esc(d.module), `OCA/${esc(d.repo)}`,
+          `<code style="font-family:Consolas,monospace">${esc(String(d.commit ?? '').slice(0, 12))}</code>`, esc(d.license || '?'), d.direct ? 'direct' : 'needed by another dependency']))
+      : `<p>The change depends on no OCA module.</p>`)
+      + `<p>The client's OCA repositories for this run: ${ocaRepos.length ? ocaRepos.map((r) => `OCA/${esc(r)}`).join(', ') : 'none'}.</p>`
+      + (ocaDecided.length ? `<h3>Proposed at Gate 1</h3>` + docTable(['Repository', 'Modules', 'Decision', 'By'], ocaDecided.map((o) => [`OCA/${esc(o.repo)}`,
+          esc(o.modules.join(', ')), o.added ? 'Added to the client' : 'Not added', esc(o.decided_by)])) : '');
   const docBody = `<h2>Summary</h2><p>${esc(j.reason || 'Done.')}</p>`
     + `<h2>What changed</h2>` + (files.length ? `<ul>${files.map((f) => `<li><code style="font-family:Consolas,monospace">${esc(f)}</code></li>`).join('')}</ul>` : '<p>No code was changed.</p>')
     + (checks.length ? `<h3>Gate 2: automated checks</h3>` + docTable(['Check', 'Result', 'Details'], checks.map(([k, c]) => [esc(k.replace(/_/g, ' ')), c.ok ? 'Passed' : '<b>Failed</b>', esc(c.summary)])) : '')
+    + ocaHtml
     + `<h2>Decisions</h2>` + (entries.length ? docTable(['Gate', 'Decision', 'When', 'By', 'Comment'], entries.map((e) => [esc(GATE_NAMES[e.gate] ?? e.gate), esc(cap(e.label)), esc(when(e.at)), esc(e.by), esc(String(e.comment).slice(0, 1500))])) : '<p>None.</p>')
     + `<h2>Time and agent cost</h2>` + (figures.length ? docTable(['Stage', 'Model', 'Attempts', 'Agent time', 'Cost'], [...stageRows, stageTotal]) : '<p>No stage ran.</p>')
     + (run.mode !== 'live' ? '<p style="color:#6b7280;font-size:9pt">Test run: sample results and sample cost figures, nothing was charged.</p>' : '')
@@ -1403,7 +1484,8 @@ if (finishing) {
       ['Started', esc(when(run.started_at))], ['Finished', esc(when($now.toISO()))], ['Lead time', esc(lead)], ['Agent time', agentTime],
       ['Agent cost', esc(usdText(cost, run.mode))], ['Pull request', pr ? `<a href="${esc(pr)}">${esc(pr)}</a>` : 'none'],
       ['Branch', esc(row?.branch || 'none')], ['Commit', esc(row?.commit || 'none')], ['Memory commit', esc(rememberB?.commit ?? 'none')],
-      ['Rounds', row ? `analyse ${row.rounds_analyse}, build ${row.rounds_build}` : '']],
+      ['Rounds', row ? `analyse ${row.rounds_analyse}, build ${row.rounds_build}` : ''],
+      ...(ocaRepos.length || ocaDeps.length ? [['OCA dependencies', esc(ocaDepsText || 'none')]] : [])],
     note: run.mode !== 'live' ? 'Test run: the agent was simulated.' : '', body: docBody }) };
 }
 const reportNote = finishing ? `<div style="font-size:13px;color:${C.muted};margin-top:16px">The full run report (what changed, the checks, every decision, time and cost${retroB?.details?.ts_asbuilt ? ', the as-built spec' : ''}${review?.report ? ', the review findings' : ''}) is attached.</div>` : '';
@@ -1427,6 +1509,7 @@ if (notice === 'started') {
       ['Pull request', pr ? link(pr) : 'none'],
       ['Files changed', files.length ? `${files.length}: ${files.slice(0, 6).map((f) => `<code>${esc(f)}</code>`).join(', ')}${files.length > 6 ? ' …' : ''}` : 'none'],
       ['Lessons kept', esc(kept.map((l) => `${l.id} (${l.level}${l.edited ? ', edited' : ''})`).join(', ') || 'none')],
+      ...(ocaRepos.length || ocaDeps.length ? [['OCA dependencies', ocaDeps.length ? ocaDeps.map((d) => `<code>${esc(d.module)}</code> (OCA/${esc(d.repo)} <code>${esc(String(d.commit ?? '').slice(0, 12))}</code>)`).join(', ') : 'none']] : []),
       ['Memory commit', esc(remembered?.commit ?? 'none')],
       ['Rounds', `analyse ${$('Next step').last().json.row.rounds_analyse}, build ${$('Next step').last().json.row.rounds_build}`],
       ['Lead time', esc(lead)],
@@ -1738,6 +1821,10 @@ function checkIntake(intake, rows) {{
   const lower = (v) => String(v ?? '').trim().toLowerCase();
   const client = lower(intake.client), category = lower(intake.category), priority = lower(intake.priority) || 'normal';
   const profile = known[client];
+  // The client's OCA repositories (ca_clients.oca_repos): names on github.com/OCA; the run keeps the list it started with.
+  const oca_repos = [...new Set(String(profile?.oca_repos ?? '').toLowerCase().split(/[,;\\s]+/).filter(Boolean))];
+  const badOca = oca_repos.filter((n) => !/^[a-z0-9][a-z0-9._-]{{0,99}}$/.test(n) || n.includes('..'));
+  if (badOca.length) errors.push(`The client's OCA repositories in ca_clients are not valid names (${{badOca.join(', ')}}): an admin corrects them with the Change OCA repositories form.`);
   const project = String(intake.project ?? '').trim(), base_branch = String(intake.base_branch ?? '').trim() || profile?.default_branch || 'main';
   if (!profile) errors.push(CLIENTS.length ? `Client must be one of: ${{CLIENTS.join(', ')}}.` : 'No client is registered yet: an admin adds one with the Add a client form.');
   if (project.length < 3 || project.length > 200) errors.push('Project name must be 3 to 200 characters.');
@@ -1759,7 +1846,7 @@ function checkIntake(intake, rows) {{
   return {{ errors, client, category, priority, project: project.slice(0, 200), base_branch,
     mode: MODES.includes(intake.mode) ? intake.mode : 'invalid', docs,
     profile: {{ code_repo: profile?.code_repo ?? '', memory_repo: profile?.memory_repo ?? '', system: profile?.system ?? '',
-      version: profile?.version ?? '', edition: profile?.edition ?? '' }},
+      version: profile?.version ?? '', edition: profile?.edition ?? '', oca_repos: badOca.length ? [] : oca_repos }},
     client_name: profile?.display_name || client }};
 }}
 const newRunId = () => `R-${{$now.toFormat('yyyyMMdd')}}-${{$execution.id}}`;
@@ -1796,7 +1883,7 @@ return [{{ json: {{
   execution_id: String($execution.id),
   source: intake.source, errors,
   client, project, category, priority, base_branch,
-  ...c.profile,   // the client as registered now: code_repo, memory_repo, system, version, edition
+  ...c.profile,   // the client as registered now: code_repo, memory_repo, system, version, edition, oca_repos
   mode: c.mode,
   requested_by: String(intake.requested_by ?? '').trim(),
   documents: docs,
@@ -1825,6 +1912,7 @@ return [{{ json: {{
                                                       "ts_file", "execution_id", "started_at")}
     insert(wf, "Log new run", (-20, -100), "ca_runs", runs_cols | {
         "status": "analysing", "stage": "analyse", "documents": f"={{{{ {RUN}.doc_summary }}}}",
+        "oca_repos": f"={{{{ ({RUN}.oca_repos ?? []).join(', ') }}}}",
         "n8n_execution": f"={{{{ {RUN}.execution_url }}}}", "rounds_analyse": "={{ 0 }}", "rounds_build": "={{ 0 }}",
         "cost_usd": "={{ 0 }}"})
     insert(wf, "Log rejected run", (-20, 120), "ca_runs", runs_cols | {
@@ -2009,6 +2097,38 @@ return d.answer.lessons.map((l) => ({ json: { run_id: run.run_id, client: run.cl
     insert(wf, "Log memory decisions", (5260, YG - 100), "ca_memory_decisions",
            {k: f"={{{{ $json.{k} }}}}" for k, _ in TABLES["ca_memory_decisions"]})
     code(wf, "Back to the run", (5500, YG - 100), "return [{ json: $('Decision received').last().json }];")
+    if_true(wf, "OCA added at Gate 1?", (5020, YG + 200),
+            "={{ $json.gate === 'gate1' && $json.answer?.decision === 'Approve' && ($json.answer?.oca ?? []).some((o) => o.added) }}",
+            notes="The approver added an OCA repository the agent proposed: it joins the client's list (ca_clients) for "
+                  "this run and every later run, and the shared OCA library fetches it.")
+    wf.add("Read the client OCA list", "n8n-nodes-base.dataTable", 1.1, {
+        "resource": "row", "operation": "get", "dataTableId": table("ca_clients"), "matchType": "allConditions",
+        "filters": row_filter("client", f"={{{{ {RUN}.client }}}}"), "returnAll": False, "limit": 1},
+        (5260, YG + 200), alwaysOutputData=True)
+    code(wf, "Add the approved OCA repositories", (5500, YG + 200), f"""
+// The client's OCA list as it is now (an admin may have changed it since the run started), plus what Gate 1 added.
+const d = $('Decision received').last().json;
+const row = $input.first().json ?? {{}};
+const added = (d.answer.oca ?? []).filter((o) => o.added).map((o) => o.repo);
+const have = String(row.oca_repos ?? '').toLowerCase().split(/[,;\\s]+/).filter(Boolean);
+return [{{ json: {{ client: {RUN}.client, oca_repos: [...new Set([...have, ...added])].join(', '), added,
+  changed_by: `${{d.answer.actor ?? 'approver'}} (Gate 1 of run ${{{RUN}.run_id}})` }} }}];
+""")
+    wf.add("Save the client OCA list", "n8n-nodes-base.dataTable", 1.1, {
+        "resource": "row", "operation": "update", "dataTableId": table("ca_clients"), "matchType": "allConditions",
+        "filters": row_filter("client", "={{ $json.client }}"),
+        "columns": mapping("ca_clients", {"oca_repos": "={{ $json.oca_repos }}", "changed_by": "={{ $json.changed_by }}",
+                                          "changed_at": "={{ $now.toISO() }}"}), "options": {}}, (5740, YG + 200))
+    wf.add("Fetch the added OCA repositories", "n8n-nodes-base.httpRequest", 4.2, {
+        "method": "POST", "url": f"{RUNNER}/refs/sync", "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth", "sendBody": True, "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ repos: $('Add the approved OCA repositories').first().json.added, wait: false, "
+                    "...(" + RUN + ".mode === 'live' ? {} : { simulate: true }) }) }}",
+        "options": {"timeout": 30000, "response": {"response": {"fullResponse": True, "neverError": True}}}},
+        (5980, YG + 200), credentials=CODE_RUNNER, onError="continueRegularOutput",
+        notes="Starts the fetch in the background. If it cannot start now, the build fetches the repository itself "
+              "before the agent runs.")
+    code(wf, "Back to the run after OCA", (6220, YG + 200), "return [{ json: $('Decision received').last().json }];")
     wf.link("Route", "Compose the gate", 1)
     wf.chain("Compose the gate", "Draft to Drive?")
     wf.link("Draft to Drive?", "Draft document", 0)
@@ -2023,7 +2143,11 @@ return d.answer.lessons.map((l) => ({ json: { run_id: run.run_id, client: run.cl
     wf.link("Save the Drive folder", "Wait for the decision")
     wf.chain("Wait for the decision", "Decision received", "Memory decided?")
     wf.link("Memory decided?", "Memory decisions", 0)
-    wf.link("Memory decided?", "Next step", 1)
+    wf.link("Memory decided?", "OCA added at Gate 1?", 1)
+    wf.link("OCA added at Gate 1?", "Read the client OCA list", 0)
+    wf.link("OCA added at Gate 1?", "Next step", 1)
+    wf.chain("Read the client OCA list", "Add the approved OCA repositories", "Save the client OCA list",
+             "Fetch the added OCA repositories", "Back to the run after OCA", "Next step")
     wf.chain("Memory decisions", "Log memory decisions", "Back to the run", "Next step")
 
     return wf.done({"errorWorkflow": WF_ERROR, "saveManualExecutions": True,
@@ -2335,6 +2459,21 @@ function repo(v, label) {
   if (!m) { errors.push(`${label}: give it as owner/repository or its GitHub address.`); return ''; }
   return `https://github.com/${m[1]}/${m[2]}.git`;
 }
+// OCA repositories: names on github.com/OCA ("partner-contact"); "OCA/x" and full addresses are accepted too.
+function ocaList(v) {
+  const items = Array.isArray(v) ? v : String(v ?? '').split(/[,;\s]+/);
+  const out = [], bad = [];
+  for (const item of items) {
+    const n = String(item ?? '').trim().toLowerCase().replace(/\/+$/, '').replace(/^(https?:\/\/(www\.)?github\.com\/)?(oca\/)?/, '').replace(/\.git$/, '');
+    if (!n) continue;
+    if (!/^[a-z0-9][a-z0-9._-]{0,99}$/.test(n) || n.includes('..')) bad.push(String(item).trim().slice(0, 100));
+    else if (!out.includes(n)) out.push(n);
+  }
+  if (bad.length) errors.push(`OCA repositories: not a repository name: ${bad.join(', ')}. Give the names as on github.com/OCA, for example partner-contact, separated by commas.`);
+  if (out.length > 50) errors.push('OCA repositories: at most 50.');
+  return out;
+}
+const OCA_VERSIONS = ['20.0'];   // the shared OCA library exists for these Odoo versions (paths per version: /refs/oca-<version>)
 const action = clean(b.action || 'add').toLowerCase();
 const actor = clean(b.actor) || 'CA admin API';
 let out = { action, actor, simulate: b.simulate ?? null };
@@ -2352,6 +2491,9 @@ if (action === 'add') {
   if (!['community', 'enterprise'].includes(edition)) errors.push('Edition must be Community or Enterprise.');
   if (code_repo && code_repo.toLowerCase() === memory_repo.toLowerCase()) errors.push('The memory repository must be a different repository from the code repository.');
   if (b.simulate !== undefined && b.simulate !== null && !['ok', 'not_installed'].includes(b.simulate)) errors.push('simulate must be ok or not_installed (automated tests only).');
+  const oca_repos = ocaList(b.oca_repos);
+  if (oca_repos.length && !OCA_VERSIONS.includes(version)) errors.push(`OCA repositories can be set for Odoo ${OCA_VERSIONS.join(', ')} clients only for now.`);
+  out.oca_repos = oca_repos;
   if (!errors.length) {
     const same = rows.find((r) => r.client === client);
     if (same) errors.push(`A client with the short name ${client} already exists${same.active === false ? ' (inactive)' : ''}. Choose another short name.`);
@@ -2360,14 +2502,27 @@ if (action === 'add') {
     if (errors.length) status = 409;
   }
   out = { ...out, client, display_name, code_repo, memory_repo, default_branch, system: 'odoo', version, edition };
+} else if (action === 'set_oca') {
+  // A client's OCA repositories (the ones it runs in production). An empty list removes them all.
+  const client = clean(b.client).toLowerCase();
+  const row = rows.find((r) => r.client === client);
+  const oca_repos = ocaList(b.oca_repos);
+  if (!row) { status = 404; errors.push(`No client with the short name ${client || '(none)'}.`); }
+  else if (row.active === false) { status = 409; errors.push(`Client ${client} is inactive.`); }
+  else if (oca_repos.length && !OCA_VERSIONS.includes(row.version)) errors.push(`Client ${client} runs Odoo ${row.version}: OCA repositories can be set for Odoo ${OCA_VERSIONS.join(', ')} clients only for now.`);
+  if (b.simulate !== undefined && b.simulate !== null && !['ok', 'not_installed'].includes(b.simulate)) errors.push('simulate must be ok or not_installed (automated tests only).');
+  out = { ...out, client, display_name: row?.display_name ?? client, code_repo: row?.code_repo ?? '', memory_repo: row?.memory_repo ?? '',
+    default_branch: row?.default_branch ?? '', system: row?.system ?? '', version: row?.version ?? '', edition: row?.edition ?? '',
+    oca_repos, oca_before: String(row?.oca_repos ?? '').split(/[,;\s]+/).filter(Boolean) };
 } else if (action === 'deactivate') {
   const client = clean(b.client).toLowerCase();
   const row = rows.find((r) => r.client === client);
   if (!row) { status = 404; errors.push(`No client with the short name ${client || '(none)'}.`); }
   else if (row.active === false) { status = 409; errors.push(`Client ${client} is already inactive.`); }
   out = { ...out, client, display_name: row?.display_name ?? client, code_repo: row?.code_repo ?? '', memory_repo: row?.memory_repo ?? '',
-    default_branch: row?.default_branch ?? '', system: row?.system ?? '', version: row?.version ?? '', edition: row?.edition ?? '' };
-} else errors.push('action must be add or deactivate.');
+    default_branch: row?.default_branch ?? '', system: row?.system ?? '', version: row?.version ?? '', edition: row?.edition ?? '',
+    oca_repos: String(row?.oca_repos ?? '').split(/[,;\s]+/).filter(Boolean) };
+} else errors.push('action must be add, deactivate or set_oca.');
 const admins = [...new Set(String(s.admin_emails || s.approver_email || '').split(/[;,\s]+/).filter(Boolean))];
 return [{ json: { ...out, ok: !errors.length, status: errors.length ? status : 0, errors, admins, sender: s.sender_email,
   n8n_url: String(s.n8n_url ?? '').replace(/\/$/, '') } }];
@@ -2376,8 +2531,10 @@ return [{ json: { ...out, ok: !errors.length, status: errors.length ? status : 0
 CLIENTS_EMAIL_JS = r"""
 // Confirmation to the admins: what was registered, what the GitHub check found, and what changed for requesters.
 const c = $('Check the request').first().json;
-const added = c.action === 'add';
-const check = added ? $('Read the check').first().json.check : null;
+const added = c.action === 'add', setOca = c.action === 'set_oca';
+const check = added ? $('Read the check').first().json.check
+  : setOca && $('Read the OCA check').isExecuted ? $('Read the OCA check').first().json.check : null;
+const ocaText = (list) => (list ?? []).length ? list.map((r) => `<code>OCA/${esc(r)}</code>`).join(', ') : 'none';
 const forms = $('Forms refreshed').first().json;
 const repoName = (u) => String(u ?? '').replace(/^https:\/\/github\.com\/|\.git$/g, '');
 const yes = (v, t, f) => v ? badge(t, C.ok, C.ok_soft) : badge(f, C.bad, C.bad_soft);
@@ -2387,26 +2544,35 @@ const facts = factsTable([
   ['Memory repository', `<code>${esc(repoName(c.memory_repo))}</code>`],
   ['Default branch', `<code>${esc(c.default_branch)}</code>`],
   ['System', `Odoo ${esc(c.version)} ${esc(cap(c.edition))}`],
-  [added ? 'Added by' : 'Deactivated by', esc(c.actor)],
+  ...(setOca ? [['OCA repositories before', ocaText(c.oca_before)], ['OCA repositories now', ocaText(c.oca_repos)]]
+    : [['OCA repositories', ocaText(c.oca_repos)]]),
+  [added ? 'Added by' : setOca ? 'Changed by' : 'Deactivated by', esc(c.actor)],
 ]);
+// Each OCA repository as checked on GitHub: it exists under OCA with a branch for the client's Odoo version.
+const ocaChecks = (check?.oca_repos ?? check?.repos ?? []).map((r) => [`OCA/${esc(r.repo)}`,
+  yes(r.branch, `Found, branch ${c.version}`, 'Not usable') + (r.commit ? ` <code>${esc(String(r.commit).slice(0, 12))}</code>` : '')]);
 const checks = added ? factsTable([
   ['GitHub App on the code repo', yes(check?.code_repo?.installed, 'Installed', 'Not installed') + ` ${check?.code_repo?.branch_exists ? 'branch ' + esc(c.default_branch) + ' found' : ''}`],
   ['GitHub App on the memory repo', yes(check?.memory_repo?.installed, 'Installed', 'Not installed')],
+  ...ocaChecks,
   ['Checked', check?.simulated ? badge('Simulated (automated test)', C.warn, C.warn_soft) : 'Live, against GitHub'],
-]) : '';
-const formNote = forms.updated.length
+]) : setOca && ocaChecks.length ? factsTable([...ocaChecks,
+  ['Checked', check?.simulated ? badge('Simulated (automated test)', C.warn, C.warn_soft) : 'Live, against GitHub']]) : '';
+const formNote = setOca ? '' : forms.updated.length
   ? `The Start a code run form now ${added ? 'lists' : 'no longer lists'} this client (${esc(forms.updated.join(', '))}).`
   : 'The Start a code run form could not be updated: run n8n/deploy.py to refresh its client list.';
 const html = emailHtml({
-  preheader: added ? `${c.display_name} can now start code runs.` : `${c.display_name} can no longer start code runs.`,
-  kicker: 'Clients', title: added ? 'Client added' : 'Client deactivated',
-  intro: (added ? 'A client was registered. Runs can be started for it from now on.' : 'This client was deactivated. Runs already started go on; new runs cannot be started for it. Its history is kept.') + ' ' + formNote,
+  preheader: added ? `${c.display_name} can now start code runs.` : setOca ? `${c.display_name}: OCA repositories changed.` : `${c.display_name} can no longer start code runs.`,
+  kicker: 'Clients', title: added ? 'Client added' : setOca ? 'OCA repositories changed' : 'Client deactivated',
+  intro: (added ? 'A client was registered. Runs can be started for it from now on.'
+    : setOca ? "The client's OCA repositories changed. New runs use the new list: the agent may read these repositories and its modules may depend on their modules, which Gate 2 installs with them. Runs already started keep the list they started with. The shared OCA library fetches new repositories now."
+    : 'This client was deactivated. Runs already started go on; new runs cannot be started for it. Its history is kept.') + (formNote ? ' ' + formNote : ''),
   facts, body: checks,
   cta: '', ctaNote: '',
   footer: 'Sent by the code-automation framework (CA – clients). The client register is the ca_clients data table in n8n.',
 });
 return [{ json: { to: [...new Set([...c.admins, /@/.test(c.actor) ? c.actor : ''].filter(Boolean))].join(', '),
-  subject: `[Clients] ${added ? 'Client added' : 'Client deactivated'}: ${c.display_name} (${c.client})`, html } }];
+  subject: `[Clients] ${added ? 'Client added' : setOca ? 'OCA repositories changed' : 'Client deactivated'}: ${c.display_name} (${c.client})`, html } }];
 """
 
 
@@ -2418,7 +2584,10 @@ def build_clients(target):
         "Code automation GitHub App is installed on the client's code repo and on its memory repo.\n\n"
         "1. **Form** (people, admins only: ca_settings.admin_emails) → calls the API below and shows its answer.\n"
         "2. **API** (header X-CA-Admin-Token): checks the request, asks the runner whether the app can reach both "
-        "repos, saves the client, writes the new client list into the intake form(s), emails the admins.\n\n"
+        "repos (and whether each OCA repository has a 20.0 branch), saves the client, has the OCA library fetch its "
+        "OCA repositories, writes the new client list into the intake form(s), emails the admins.\n"
+        "3. **Change OCA repositories** (form, admins; API action set_oca): replaces a client's OCA list after the "
+        "same GitHub check.\n\n"
         "No secret is entered or stored: GitHub access is the app's.\n\n"
         "Generated by `n8n/build_workflows.py`: change the script, not this canvas."), width=620, height=300)
     # ---- the form (people)
@@ -2443,16 +2612,40 @@ def build_clients(target):
              "defaultValue": ODOO_VERSIONS[0], "fieldOptions": {"values": [{"option": v} for v in ODOO_VERSIONS]}},
             {"fieldLabel": "Edition", "fieldName": "edition", "fieldType": "dropdown", "requiredField": True,
              "defaultValue": "Community", "fieldOptions": {"values": [{"option": "Community"}, {"option": "Enterprise"}]}},
+            {"fieldLabel": "OCA repositories, optional", "fieldName": "oca_repos", "fieldType": "text",
+             "requiredField": False,
+             "placeholder": "the OCA repositories the client runs in production, e.g. partner-contact, server-ux"},
         ]},
         "responseMode": "onReceived",
         "options": {"path": ADD_CLIENT_PATH, "buttonLabel": "Check and add the client", "appendAttribution": False,
                     "includeUserInOutput": True, "customCss": FORM_CSS},
     }, (0, -200), webhookId=nid("ca-clients", "form/webhook"),
         notes="Only people logged in to n8n can open it; only the emails in ca_settings.admin_emails may add a client.")
+    wf.add("Change OCA repositories form", "n8n-nodes-base.formTrigger", 2.6, {
+        "authentication": "n8nUserAuth",
+        "formTitle": "Change a client's OCA repositories",
+        "formDescription": "Sets the OCA repositories a client runs in production (github.com/OCA, Odoo 20.0). The "
+                           "agent may read only these, and the client's modules may depend only on their modules. "
+                           "The new list applies to new runs. Leave the list empty to remove them all. Admins only.",
+        "formFields": {"values": [
+            {"fieldLabel": "Short name", "fieldName": "client", "fieldType": "text", "requiredField": True,
+             "placeholder": "the client's short name, e.g. acme"},
+            {"fieldLabel": "OCA repositories", "fieldName": "oca_repos", "fieldType": "text", "requiredField": False,
+             "placeholder": "e.g. partner-contact, server-ux (the whole list: it replaces the current one)"},
+        ]},
+        "responseMode": "onReceived",
+        "options": {"path": CLIENT_OCA_PATH, "buttonLabel": "Check and save", "appendAttribution": False,
+                    "includeUserInOutput": True, "customCss": FORM_CSS},
+    }, (0, -420), webhookId=nid("ca-clients", "oca-form/webhook"),
+        notes="Admins only (ca_settings.admin_emails). Each repository is checked on GitHub (it exists under OCA with "
+              "a 20.0 branch) before the list is saved; the shared OCA library then fetches the new ones.")
     code(wf, "Read the form", (240, -200), """
 const f = $input.first().json;
+if ($('Change OCA repositories form').isExecuted)
+  return [{ json: { action: 'set_oca', client: f.client, oca_repos: f.oca_repos ?? '', actor: f.user?.email ?? '' } }];
 return [{ json: { action: 'add', display_name: f.display_name, client: f.client, code_repo: f.code_repo, memory_repo: f.memory_repo,
-  default_branch: f.default_branch ?? '', version: f.version, edition: String(f.edition ?? '').toLowerCase(), actor: f.user?.email ?? '' } }];
+  default_branch: f.default_branch ?? '', version: f.version, edition: String(f.edition ?? '').toLowerCase(),
+  oca_repos: f.oca_repos ?? '', actor: f.user?.email ?? '' } }];
 """)
     read_settings(wf, "Read settings (form)", (480, -200))
     if_true(wf, "Admin?", (720, -200), "={{ String($json.admin_emails || $json.approver_email || '').toLowerCase()"
@@ -2466,38 +2659,41 @@ return [{ json: { action: 'add', display_name: f.display_name, client: f.client,
     form_done = {"operation": "completion", "respondWith": "text",
                  "options": {"customCss": FORM_CSS, "appendAttribution": False}}
     wf.add("Show the result", "n8n-nodes-base.form", 2.5, {**form_done,
-        "completionTitle": "={{ $json.body?.ok ? ($json.body.action === 'add' ? 'Client added' : 'Done') : 'The client was not added' }}",
+        "completionTitle": "={{ $json.body?.ok ? ({ add: 'Client added', set_oca: 'OCA repositories saved' }[$json.body.action] ?? 'Done') : ($('Read the form').first().json.action === 'set_oca' ? 'The OCA repositories were not changed' : 'The client was not added') }}",
         "completionMessage": "={{ $json.body?.ok ? $json.body.message : ($json.body?.errors ?? [$json.error?.message ?? 'No answer from the clients API.']).map((e) => '• ' + e).join('\\n') }}"},
         (1200, -260), webhookId=nid("ca-clients", "result/webhook"))
     wf.add("Not allowed", "n8n-nodes-base.form", 2.5, {**form_done,
-        "completionTitle": "Only admins can add clients",
-        "completionMessage": "={{ 'You are signed in as ' + ($('Read the form').first().json.actor || 'an unknown user') + ', which is not in ca_settings.admin_emails. Ask an admin to add the client, or to add you as an admin.' }}"},
+        "completionTitle": "Only admins can change clients",
+        "completionMessage": "={{ 'You are signed in as ' + ($('Read the form').first().json.actor || 'an unknown user') + ', which is not in ca_settings.admin_emails. Ask an admin to make the change, or to add you as an admin.' }}"},
         (960, -100), webhookId=nid("ca-clients", "denied/webhook"))
     wf.chain("Add a client form", "Read the form", "Read settings (form)", "Admin?")
+    wf.link("Change OCA repositories form", "Read the form")
     wf.link("Admin?", "Send to the clients API", 0)
     wf.link("Admin?", "Not allowed", 1)
     wf.link("Send to the clients API", "Show the result")
 
     # ---- the API (systems, tests, and the form above)
     webhook(wf, "Clients API", (0, 300), CLIENTS_API_PATH, "POST", "responseNode", auth=CA_ADMIN,
-            notes="POST {action: add | deactivate, client, display_name, code_repo, memory_repo, default_branch, "
-                  "version, edition, actor}. Header X-CA-Admin-Token. Answers 201 added, 200 deactivated, 400/404/409 "
+            notes="POST {action: add | deactivate | set_oca, client, display_name, code_repo, memory_repo, default_branch, "
+                  "version, edition, oca_repos, actor}. Header X-CA-Admin-Token. Answers 201 added, 200 deactivated, 400/404/409 "
                   "with the reasons, 422 when the GitHub App cannot reach a repo, 502/503 when that cannot be checked.")
     read_clients(wf, "Read clients", (240, 300))
     read_settings(wf, "Read settings", (480, 300))
     code(wf, "Check the request", (720, 300), CLIENTS_CHECK_JS % {"versions": json.dumps(ODOO_VERSIONS)})
-    switch(wf, "What to do", (960, 300), "={{ $json.ok ? $json.action : 'refuse' }}", ["add", "deactivate", "refuse"])
+    switch(wf, "What to do", (960, 300), "={{ $json.ok ? $json.action : 'refuse' }}", ["add", "deactivate", "set_oca", "refuse"])
     respond(wf, "Refuse the request", (1680, 600), "={{ JSON.stringify({ ok: false, errors: $json.errors }) }}",
             "={{ $json.status }}", content_type="application/json")
     wf.add("Check GitHub access", "n8n-nodes-base.httpRequest", 4.2, {
         "method": "POST", "url": f"{RUNNER}/clients/check", "authentication": "genericCredentialType",
         "genericAuthType": "httpHeaderAuth", "sendBody": True, "specifyBody": "json",
         "jsonBody": "={{ JSON.stringify({ code_repo: $json.code_repo, memory_repo: $json.memory_repo, "
-                    "default_branch: $json.default_branch, ...($json.simulate ? { simulate: $json.simulate } : {}) }) }}",
+                    "default_branch: $json.default_branch, oca_repos: $json.oca_repos, "
+                    "...($json.simulate ? { simulate: $json.simulate } : {}) }) }}",
         "options": {"timeout": 90000, "response": {"response": {"fullResponse": True, "neverError": True}}}},
         (1200, 200), credentials=CODE_RUNNER, onError="continueRegularOutput",
         notes="The runner asks GitHub, as the app: is it installed on both repos with the permissions runs need, is "
-              "the code repo's default branch there, is neither repo archived.")
+              "the code repo's default branch there, is neither repo archived; and is each OCA repository on "
+              "github.com/OCA with a 20.0 branch.")
     code(wf, "Read the check", (1440, 200), """
 const r = $input.first().json;
 const status = Number(r.statusCode) || 0, body = r.body && typeof r.body === 'object' ? r.body : {};
@@ -2512,6 +2708,7 @@ return [{ json: { ok: false, status: status === 200 ? 422 : status === 503 ? 503
     insert(wf, "Save the client", (1920, 120), "ca_clients", {
         **{k: f"={{{{ {c}.{k} }}}}" for k in ("client", "display_name", "code_repo", "memory_repo", "default_branch",
                                              "system", "version", "edition")},
+        "oca_repos": f"={{{{ {c}.oca_repos.join(', ') }}}}",
         "active": "={{ true }}", "added_by": f"={{{{ {c}.actor }}}}", "added_at": "={{ $now.toISO() }}",
         "changed_by": f"={{{{ {c}.actor }}}}", "changed_at": "={{ $now.toISO() }}"})
     wf.add("Deactivate the client", "n8n-nodes-base.dataTable", 1.1, {
@@ -2519,8 +2716,42 @@ return [{ json: { ok: false, status: status === 200 ? 422 : status === 503 ? 503
         "filters": row_filter("client", f"={{{{ {c}.client }}}}"),
         "columns": mapping("ca_clients", {"active": "={{ false }}", "changed_by": f"={{{{ {c}.actor }}}}",
                                           "changed_at": "={{ $now.toISO() }}"}), "options": {}}, (1200, 400))
-    read_clients(wf, "Read clients now", (2160, 260))
-    code(wf, "Intake workflows", (2400, 260), f"""
+    # set_oca: each repository checked on GitHub (none to check when the list is emptied), then saved
+    if_true(wf, "Any OCA repositories to check?", (1200, 560), "={{ $json.oca_repos.length > 0 }}")
+    wf.add("Check the OCA repositories", "n8n-nodes-base.httpRequest", 4.2, {
+        "method": "POST", "url": f"{RUNNER}/refs/check", "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth", "sendBody": True, "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ repos: $json.oca_repos, ...($json.simulate ? { simulate: true } : {}) }) }}",
+        "options": {"timeout": 90000, "response": {"response": {"fullResponse": True, "neverError": True}}}},
+        (1440, 500), credentials=CODE_RUNNER, onError="continueRegularOutput",
+        notes="The runner asks GitHub whether each repository exists under OCA with a 20.0 branch.")
+    code(wf, "Read the OCA check", (1680, 500), """
+const r = $input.first().json;
+const status = Number(r.statusCode) || 0, body = r.body && typeof r.body === 'object' ? r.body : {};
+if (status === 200 && body.ok) return [{ json: { ok: true, check: body } }];
+const errors = status === 200 ? body.problems
+  : [`The OCA repositories could not be checked${status ? ` (HTTP ${status})` : ''}: ${body.error ?? r.error?.message ?? 'no answer from the runner'}.`];
+return [{ json: { ok: false, status: status === 200 ? 422 : 502, errors, check: body } }];
+""")
+    if_true(wf, "OCA repositories found?", (1920, 500), "={{ $json.ok }}")
+    wf.add("Save the OCA list", "n8n-nodes-base.dataTable", 1.1, {
+        "resource": "row", "operation": "update", "dataTableId": table("ca_clients"), "matchType": "allConditions",
+        "filters": row_filter("client", f"={{{{ {c}.client }}}}"),
+        "columns": mapping("ca_clients", {"oca_repos": f"={{{{ {c}.oca_repos.join(', ') }}}}",
+                                          "changed_by": f"={{{{ {c}.actor }}}}", "changed_at": "={{ $now.toISO() }}"}),
+        "options": {}}, (2160, 460))
+    if_true(wf, "Fetch OCA repositories?", (2160, 120), f"={{{{ {c}.oca_repos.length > 0 }}}}",
+            notes="A new client with OCA repositories, or a changed list: the shared OCA library fetches them now "
+                  "(in the background), so the first run does not wait for it.")
+    wf.add("Fetch the OCA repositories", "n8n-nodes-base.httpRequest", 4.2, {
+        "method": "POST", "url": f"{RUNNER}/refs/sync", "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth", "sendBody": True, "specifyBody": "json",
+        "jsonBody": f"={{{{ JSON.stringify({{ repos: {c}.oca_repos, wait: false, ...({c}.simulate ? {{ simulate: true }} : {{}}) }}) }}}}",
+        "options": {"timeout": 30000, "response": {"response": {"fullResponse": True, "neverError": True}}}},
+        (2400, 60), credentials=CODE_RUNNER, onError="continueRegularOutput",
+        notes="If the fetch cannot start now, the weekly sync or the client's next run fetches the repositories.")
+    read_clients(wf, "Read clients now", (2640, 260))
+    code(wf, "Intake workflows", (2880, 260), f"""
 // Both layouts' intake forms (whichever are deployed on this n8n) get the new client list.
 return {json.dumps([WF_CODE_RUN, WF_ALL_IN_ONE])}.map((id) => ({{ json: {{ id }} }}));
 """)
@@ -2528,8 +2759,8 @@ return {json.dumps([WF_CODE_RUN, WF_ALL_IN_ONE])}.map((id) => ({{ json: {{ id }}
         "method": "GET", "url": f"={SELF}/api/v1/workflows/{{{{ $json.id }}}}", "authentication": "genericCredentialType",
         "genericAuthType": "httpHeaderAuth",
         "options": {"timeout": 30000, "response": {"response": {"fullResponse": True, "neverError": True}}}},
-        (2640, 260), credentials=N8N_API, onError="continueRegularOutput")
-    code(wf, "Set the client list", (2880, 260), f"""
+        (3120, 260), credentials=N8N_API, onError="continueRegularOutput")
+    code(wf, "Set the client list", (3360, 260), f"""
 // The intake form's Client field lists every active client as 'Name (key)'. A layout not deployed here is skipped.
 const rows = $('Read clients now').all().map((i) => i.json).filter((r) => r?.client && r.active !== false);
 const labels = rows.map((r) => `${{r.display_name || r.client}} (${{r.client}})`).sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()));
@@ -2557,37 +2788,50 @@ return out;
         "genericAuthType": "httpHeaderAuth", "sendBody": True, "specifyBody": "json",
         "jsonBody": "={{ JSON.stringify($json.body) }}",
         "options": {"timeout": 60000, "response": {"response": {"fullResponse": True, "neverError": True}}}},
-        (3120, 260), credentials=N8N_API, onError="continueRegularOutput",
+        (3600, 260), credentials=N8N_API, onError="continueRegularOutput",
         notes="A published workflow stays published; runs waiting in it keep their own copy and are not affected.")
-    code(wf, "Forms refreshed", (3360, 260), """
+    code(wf, "Forms refreshed", (3840, 260), """
 const sent = $('Set the client list').all().map((i) => i.json);
 const res = $input.all().map((i) => i.json);
 const updated = [], failed = [];
 sent.forEach((w, k) => (res[k]?.statusCode === 200 ? updated : failed).push(w.name));
 return [{ json: { updated, failed } }];
 """)
-    code(wf, "Compose the email", (3600, 260), CLIENTS_EMAIL_JS, lib=True)
-    email(wf, "Email the admins", (3840, 260), "={{ $json.to }}", "={{ $json.subject }}", "={{ $json.html }}",
+    code(wf, "Compose the email", (4080, 260), CLIENTS_EMAIL_JS, lib=True)
+    email(wf, "Email the admins", (4320, 260), "={{ $json.to }}", "={{ $json.subject }}", "={{ $json.html }}",
           f"={{{{ {c}.sender }}}}")
-    code(wf, "Result", (4080, 260), f"""
+    code(wf, "Result", (4560, 260), f"""
 const c = {c};
 const forms = $('Forms refreshed').first().json;
-const added = c.action === 'add';
+const added = c.action === 'add', setOca = c.action === 'set_oca';
+const oca = (list) => (list ?? []).length ? list.join(', ') : 'none';
 const message = added
-  ? `${{c.display_name}} (${{c.client}}) is registered and can be chosen on the Start a code run form. A confirmation email was sent to the admins.`
+  ? `${{c.display_name}} (${{c.client}}) is registered and can be chosen on the Start a code run form.${{c.oca_repos.length ? ` OCA repositories: ${{oca(c.oca_repos)}}.` : ''}} A confirmation email was sent to the admins.`
+  : setOca ? `${{c.display_name}} (${{c.client}}): OCA repositories are now ${{oca(c.oca_repos)}} (were ${{oca(c.oca_before)}}). New runs use them. A confirmation email was sent to the admins.`
   : `${{c.display_name}} (${{c.client}}) is deactivated: new runs cannot be started for it. A confirmation email was sent to the admins.`;
-return [{{ json: {{ ok: true, action: c.action, client: c.client, message, forms_updated: forms.updated, forms_failed: forms.failed,
-  check: added ? $('Read the check').first().json.check : null, status: added ? 201 : 200 }} }}];
+const check = added ? $('Read the check').first().json.check : setOca && $('Read the OCA check').isExecuted ? $('Read the OCA check').first().json.check : null;
+return [{{ json: {{ ok: true, action: c.action, client: c.client, message, oca_repos: c.oca_repos, forms_updated: forms.updated,
+  forms_failed: forms.failed, check, status: added ? 201 : 200 }} }}];
 """)
-    respond(wf, "Answer", (4320, 260), "={{ JSON.stringify($json) }}", "={{ $json.status }}", content_type="application/json")
+    respond(wf, "Answer", (4800, 260), "={{ JSON.stringify($json) }}", "={{ $json.status }}", content_type="application/json")
     wf.chain("Clients API", "Read clients", "Read settings", "Check the request", "What to do")
     wf.link("What to do", "Check GitHub access", 0)
     wf.link("What to do", "Deactivate the client", 1)
-    wf.link("What to do", "Refuse the request", 2)
+    wf.link("What to do", "Any OCA repositories to check?", 2)
+    wf.link("What to do", "Refuse the request", 3)
     wf.chain("Check GitHub access", "Read the check", "Access confirmed?")
     wf.link("Access confirmed?", "Save the client", 0)
     wf.link("Access confirmed?", "Refuse the request", 1)
-    wf.link("Save the client", "Read clients now")
+    wf.link("Any OCA repositories to check?", "Check the OCA repositories", 0)
+    wf.link("Any OCA repositories to check?", "Save the OCA list", 1)
+    wf.chain("Check the OCA repositories", "Read the OCA check", "OCA repositories found?")
+    wf.link("OCA repositories found?", "Save the OCA list", 0)
+    wf.link("OCA repositories found?", "Refuse the request", 1)
+    wf.link("Save the client", "Fetch OCA repositories?")
+    wf.link("Save the OCA list", "Fetch OCA repositories?")
+    wf.link("Fetch OCA repositories?", "Fetch the OCA repositories", 0)
+    wf.link("Fetch OCA repositories?", "Read clients now", 1)
+    wf.link("Fetch the OCA repositories", "Read clients now")
     wf.link("Deactivate the client", "Read clients now")
     wf.chain("Read clients now", "Intake workflows", "Read the intake workflow", "Set the client list",
              "Update the intake workflow", "Forms refreshed", "Compose the email", "Email the admins", "Result", "Answer")
@@ -2650,6 +2894,66 @@ return out;
     wf.link("Run now", "Read settings")
     wf.chain("Read settings", "Read open runs", "Reminders due", "Email the reminder", "Note the reminder",
              "Log the reminder")
+
+    # ---- the shared OCA library: every OCA repository of every active client, brought up to date weekly
+    wf.add("Every Monday", "n8n-nodes-base.scheduleTrigger", 1.2, {
+        "rule": {"interval": [{"field": "weeks", "weeksInterval": 1, "triggerAtDay": [1], "triggerAtHour": 3,
+                               "triggerAtMinute": 0}]}}, (0, 520),
+        notes="Weekly, Monday 03:00: the OCA library fetches the latest 20.0 commit of every repository in use.")
+    webhook(wf, "Sync OCA now", (0, 740), OCA_SYNC_PATH, "POST", "onReceived", auth=CA_API,
+            notes="The same sync at once (header X-CA-Token). Body {\"simulate\": true} answers without GitHub "
+                  "(automated tests).")
+    read_settings(wf, "Read settings (OCA)", (240, 620))
+    read_clients(wf, "Read clients (OCA)", (480, 620))
+    code(wf, "OCA repositories in use", (720, 620), """
+// Every OCA repository of an active client (ca_clients.oca_repos). The runner adds the framework's reference list
+// (OCA_REFERENCE_REPOS) and every repository the library already holds (all: true).
+const repos = [...new Set($input.all().map((i) => i.json).filter((r) => r?.client && r.active !== false)
+  .flatMap((r) => String(r.oca_repos ?? '').toLowerCase().split(/[,;\\s]+/).filter(Boolean)))].sort();
+const simulate = $('Sync OCA now').isExecuted && $('Sync OCA now').first().json.body?.simulate === true;
+return [{ json: { repos, simulate } }];
+""")
+    wf.add("Sync the OCA library", "n8n-nodes-base.httpRequest", 4.2, {
+        "method": "POST", "url": f"{RUNNER}/refs/sync", "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth", "sendBody": True, "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ repos: $json.repos, all: true, wait: true, prune: true, ...($json.simulate ? { simulate: true } : {}) }) }}",
+        "options": {"timeout": 3600000, "response": {"response": {"fullResponse": True, "neverError": True}}}},
+        (960, 620), credentials=CODE_RUNNER, onError="continueRegularOutput",
+        notes="Waits for the sync (a first clone of a big repository takes minutes). A repository without a 20.0 "
+              "branch is reported and does not stop the others.")
+    code(wf, "OCA problems", (1200, 620), """
+// Email the admins only when something needs them: a repository that could not be synced, a Python package a
+// module needs that the runner image does not have, or a sync that did not run at all.
+const s = $('Read settings (OCA)').first().json;
+const ask = $('OCA repositories in use').first().json;
+const r = $input.first().json;
+const status = Number(r.statusCode) || 0, body = r.body && typeof r.body === 'object' ? r.body : {};
+const problems = Object.entries(body.problems ?? {});
+const python = (body.python_packages ?? []).filter((p) => !p.installed && ask.repos.includes(p.repo));
+if (status === 200 && !problems.length && !python.length) return [];
+const admins = [...new Set(String(s.admin_emails || s.approver_email || '').split(/[;,\\s]+/).filter(Boolean))];
+const failed = status !== 200;
+const synced = Object.entries(body.synced ?? {});
+const html = emailHtml({ preheader: failed ? 'The OCA library could not be synced.' : `${problems.length} OCA repositor${problems.length === 1 ? 'y' : 'ies'} need attention.`,
+  kicker: 'OCA library', title: failed ? 'The OCA library sync did not run' : 'Some OCA repositories need attention',
+  intro: failed ? 'The weekly sync of the shared OCA library could not run. Runs still use the copies the library already holds; a client whose repository is missing fails at the start of its next stage with the reason.'
+    : "The weekly sync of the shared OCA library finished, but some repositories could not be brought up to date. Runs use the copy the library already holds, if any. A repository without a 20.0 branch is not ported to Odoo 20.0 yet: remove it from the client's OCA repositories (Change OCA repositories form) or wait for OCA.",
+  body: (failed ? callout(esc(body.error ?? r.error?.message ?? `HTTP ${status}`), C.bad, C.bad_soft) : '')
+    + (problems.length ? dataTable(['Repository', 'Problem'], problems.map(([k, v]) => [`OCA/${esc(k)}`, esc(v)])) : '')
+    + (python.length ? `<div style="font-weight:600;margin:16px 0 8px">Python packages not in the runner image</div>`
+      + dataTable(['Repository', 'Package', 'Needed by'], python.map((p) => [`OCA/${esc(p.repo)}`, `<code>${esc(p.requirement)}</code>`, esc((p.modules ?? []).join(', '))]))
+      + `<div style="font-size:13px;margin-top:6px">Gate 2 refuses a dependency on these modules until the package is added to the runner image (and to production). Nothing is installed automatically.</div>` : '')
+    + factsTable([['Repositories in use', esc(ask.repos.join(', ') || 'none')], ['Synced', esc(synced.map(([k, v]) => `${k} ${String(v.commit ?? '').slice(0, 12)}`).join(', ') || 'none')],
+      ['Checked', ask.simulate ? badge('Simulated (automated test)', C.warn, C.warn_soft) : 'Live, against GitHub']]),
+  cta: '', ctaNote: '', footer: 'Sent by the code-automation framework (CA – scheduler, weekly OCA library sync).' });
+return [{ json: { to: admins.join(', '), subject: `[OCA library] ${failed ? 'The sync did not run' : 'Repositories need attention'}`, html, sender: s.sender_email } }];
+""", lib=True)
+    email(wf, "Email the OCA problems", (1440, 620), "={{ $json.to }}", "={{ $json.subject }}", "={{ $json.html }}",
+          "={{ $json.sender }}")
+    wf.link("Every Monday", "Read settings (OCA)")
+    wf.link("Sync OCA now", "Read settings (OCA)")
+    wf.chain("Read settings (OCA)", "Read clients (OCA)", "OCA repositories in use", "Sync the OCA library",
+             "OCA problems", "Email the OCA problems")
     return wf.done({"errorWorkflow": WF_ERROR})
 
 
@@ -2663,9 +2967,11 @@ SECTIONS = [  # (builder, name prefix, title, what it does), top to bottom
     (build_github, "GitHub · ", "3 · GitHub events (Workflow B)",
      "Entry point: the GitHub App reports a pull request event of any client repo (signed). Decides Gate 3."),
     (build_clients, "Clients · ", "4 · Clients",
-     "Entry points: the Add a client form (admins) and the clients API. Registers a client and refreshes the intake form."),
-    (build_scheduler, "Reminders · ", "5 · Reminders",
-     "Entry point: every 15 minutes (or on demand). Reminds people about gates waiting too long."),
+     "Entry points: the Add a client and Change OCA repositories forms (admins) and the clients API. Registers a "
+     "client or changes its OCA repositories, and refreshes the intake form."),
+    (build_scheduler, "Reminders · ", "5 · Reminders and OCA library",
+     "Entry points: every 15 minutes (or on demand) reminds people about gates waiting too long; every Monday (or on "
+     "demand) brings the shared OCA library up to date."),
     (build_error, "Alert · ", "6 · Error alert",
      "Entry point: any execution of this workflow fails. Closes the affected run and emails the team."),
 ]

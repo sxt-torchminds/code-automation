@@ -10,6 +10,10 @@ With ODOO_CHECK_URL set (as in the runner), the checks run in the Gate 2 sandbox
 It goes through a whole run (questions, answers, draft, build, review with the pull request, retro, remember) and
 the ways a stage can fail: Gate 2 failing, a change outside the module, Claude Code's spending cap, an unreadable
 answer, the app not installed, the wrong Odoo version. Every result is checked against result.schema.json.
+
+OCA: a fake OCA library is built from local git repositories (refs_sync with file:// URLs, never GitHub): the agent
+reads only the client's OCA repositories, Gate 2 installs a module that depends on an OCA module, a dependency on an
+OCA repository the client does not run fails with a clear message, and a client without OCA works as before.
 """
 import json
 import os
@@ -25,6 +29,7 @@ os.environ.setdefault("CONTRACT_DIR", os.path.join(RUNNER, "contract"))
 os.environ.setdefault("JOBS_DIR", tempfile.mkdtemp(prefix="jobs-"))
 sys.path.insert(0, RUNNER)
 import app      # noqa: E402
+import refs_sync  # noqa: E402
 import stages   # noqa: E402
 
 # under /work in the runner, where the Gate 2 sandbox (ODOO_CHECK_URL) can see the workspaces
@@ -35,6 +40,8 @@ SCENARIO = os.path.join(BIN, "scenario.json")
 CALLS = os.path.join(BIN, "calls.jsonl")
 CODE_URL, MEMORY_URL = "https://github.com/acme-co/acme-addons.git", "https://github.com/our-co/memory-acme.git"
 MODULE = "x_credit_limit"
+REFS_ROOT = os.path.join(TMP, "refs")                      # the fake shared library: <TMP>/refs/oca-20.0/<repo>/
+LIBRARY = refs_sync.library("20.0", REFS_ROOT)
 
 FAKE_CLAUDE = r'''#!/usr/bin/env python3
 """Stands in for Claude Code: does what the scenario says, in the workspace (cwd), and answers like claude -p."""
@@ -67,6 +74,18 @@ if mode == "garbage":
 if stage == "analyse":
     if mode == "questions":
         reply({"status": "needs_input", "summary": "Two points are open.", "questions": ["1. Which currency?", "2. Who may override?"]})
+    elif mode == "propose":
+        reply({"status": "done", "summary": "Credit limit, reusing the client's OCA partner module.", "module": "x_credit_limit",
+               "ts_draft": "# TS\n\n## OCA modules reused, or why not\n\n- partner_ext\n\n- AC-1 under\n- AC-2 over\n",
+               "acceptance_criteria": ["AC-1 under the limit passes", "AC-2 over the limit is refused"],
+               "category": {"value": "enhancement", "reason": "Changes how sales orders behave."},
+               "oca_proposals": [
+                   {"repo": "OCA/sale-extras", "modules": ["sale_extra_thing"], "reason": "Does half of it.",
+                    "fallback": "A field in the module."},
+                   {"repo": "old-stuff", "modules": ["old_thing"], "reason": "Older idea."},
+                   {"repo": "sale-extras", "modules": ["sale_extra_thing"], "reason": "the same twice"},
+                   {"repo": "partner-tools", "modules": ["partner_ext"], "reason": "already the client's"},
+                   {"repo": "sale-extras/../x", "modules": ["a"], "reason": "not a name"}]})
     else:
         reply({"status": "done", "summary": "Credit limit on customers.", "module": "x_credit_limit",
                "ts_draft": "# TS\n\n## Acceptance criteria\n\n- AC-1 Given a limit, when the amount is under it, then it passes.\n"
@@ -76,8 +95,10 @@ if stage == "analyse":
 elif stage == "build":
     write(M + "/__init__.py", "from . import models\n")
     write(M + "/models/__init__.py", "from . import res_partner\n")
+    depends = {"oca": ["base", "partner_ext"], "unlisted": ["base", "sale_extra_thing"],
+               "pypkg": ["base", "partner_needs_pkg"], "unknown": ["base", "no_such_module_anywhere"]}.get(mode, ["base"])
     write(M + "/__manifest__.py", repr({"name": "Customer credit limit", "version": "20.0.1.0.0", "license": "LGPL-3",
-                                        "depends": ["base"], "data": [], "installable": True}) + "\n")
+                                        "depends": depends, "data": [], "installable": True}) + "\n")
     write(M + "/models/res_partner.py", (
         "from odoo import fields, models\nfrom odoo.exceptions import UserError\n\n\n"
         "class ResPartner(models.Model):\n    _inherit = 'res.partner'\n\n"
@@ -91,6 +112,8 @@ elif stage == "build":
         "from odoo.exceptions import UserError\nfrom odoo.tests import TransactionCase\n\n\n"
         "class TestCreditLimit(TransactionCase):\n"
         "    def test_ac1_under_limit(self):\n        \"\"\"AC-1\"\"\"\n"
+        + ("        self.assertIn('x_oca_nickname', self.env['res.partner']._fields)  # the OCA module is installed\n"
+           if mode == "oca" else "") +
         "        partner = self.env['res.partner'].create({'name': 'A', 'x_credit_limit': 100})\n"
         "        self.assertTrue(partner.x_check_credit(50))\n\n"
         "    def test_ac2_over_limit(self):\n        \"\"\"AC-2\"\"\"\n"
@@ -181,6 +204,7 @@ def helpers():
     h.installation_for = staticmethod(GH.installation_for)
     h.installation_token = staticmethod(GH.installation_token)
     h.claude_auth = staticmethod(lambda: ({"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat-test"}, "subscription_token"))
+    h.oca_sync = staticmethod(lambda repos, probe=False: refs_sync.sync(repos, root=REFS_ROOT, probe=probe))  # oca-sync
     return h
 
 
@@ -196,12 +220,46 @@ def calls():
         return [json.loads(line) for line in f]
 
 
-def request(run_id, stage, **inp):
-    return {"contract_version": "1", "request_id": f"{run_id}-{stage}-1", "run_id": run_id, "stage": stage,
+def request(run_id, stage, oca=None, **inp):
+    req = {"contract_version": "1", "request_id": f"{run_id}-{stage}-1", "run_id": run_id, "stage": stage,
             "client": "acme", "project": "Customer credit limit", "category": "enhancement", "base_branch": "main",
             "requested_by": "ana@example.com", "resume_url": "http://n8n/webhook-waiting/1",
-            "client_profile": {"code_repo": CODE_URL, "memory_repo": MEMORY_URL, "version": "20.0", "edition": "community"},
+            "client_profile": {"code_repo": CODE_URL, "memory_repo": MEMORY_URL, "system": "odoo", "version": "20.0",
+                               "edition": "community"},
             "input": inp}
+    if oca is not None:
+        req["client_profile"]["oca_repos"] = oca
+    errors = app.schema_errors(req["client_profile"], app.REQUEST_SCHEMA["properties"]["client_profile"])
+    assert not errors, errors                     # the profile n8n sends must pass the contract
+    return req
+
+
+def make_oca(repo, modules, branch="20.0"):
+    """A fake OCA repository (bare, at REMOTES/OCA/<repo>.git) with these modules on the branch."""
+    files = {"README.md": f"OCA {repo}\n", "setup/_metapackage/setup.py": "# not a module\n"}
+    for name, (manifest, code) in modules.items():
+        files[f"{name}/__manifest__.py"] = repr(manifest) + "\n"
+        files[f"{name}/__init__.py"] = "from . import models\n" if code else ""
+        if code:
+            files[f"{name}/models/__init__.py"] = "from . import res_partner\n"
+            files[f"{name}/models/res_partner.py"] = code
+    bare = os.path.join(REMOTES, "OCA", repo + ".git")
+    seed = os.path.join(TMP, "seed-oca-" + repo)
+    sh("git", "init", "-q", "--bare", "-b", branch, bare)
+    sh("git", "init", "-q", "-b", branch, seed)
+    for rel, text in files.items():
+        os.makedirs(os.path.dirname(os.path.join(seed, rel)), exist_ok=True)
+        with open(os.path.join(seed, rel), "w") as f:
+            f.write(text)
+    sh("git", "add", "-A", cwd=seed)
+    sh("git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "start", cwd=seed)
+    sh("git", "push", "-q", bare, branch, cwd=seed)
+    return sh("git", "rev-parse", "HEAD", cwd=seed)
+
+
+def oca_manifest(name, depends=("base",), **extra):
+    return {"name": name, "version": "20.0.1.0.0", "license": "AGPL-3", "depends": list(depends), "installable": True,
+            **extra}
 
 
 def setUpModule():
@@ -218,6 +276,18 @@ def setUpModule():
         stages.CHECK_SCRIPT = os.path.join(os.path.dirname(RUNNER), "adapters", "odoo", "check.py")
     stages.PROMPTS_DIR = os.path.join(RUNNER, "prompts")
     stages.PLAYBOOKS_DIR = os.path.join(TMP, "no-playbooks")
+    # the fake OCA library: the client's repository, another one, and one not ported to 20.0
+    nick = ("from odoo import fields, models\n\n\nclass ResPartner(models.Model):\n    _inherit = 'res.partner'\n\n"
+            "    x_oca_nickname = fields.Char(string='Nickname')\n")
+    make_oca("partner-tools", {"partner_ext": (oca_manifest("Partner extras"), nick),
+                               "partner_needs_pkg": (oca_manifest("Needs a package", external_dependencies={
+                                   "python": ["surely-not-installed-pkg>=1.0"]}), ""),
+                               "partner_old": (oca_manifest("Not ported", installable=False), "")})
+    make_oca("sale-extras", {"sale_extra_thing": (oca_manifest("Sale extra"), "")})
+    make_oca("old-stuff", {"old_thing": (oca_manifest("Old"), "")}, branch="16.0")
+    refs_sync.OCA_GIT_URL = "file://" + REMOTES + "/OCA/{repo}.git"
+    refs_sync.REFERENCE_REPOS = ""
+    stages.OCA_LIBRARY = LIBRARY
 
 
 def tearDownModule():
@@ -266,6 +336,12 @@ class Stages(unittest.TestCase):
         self.assertIn("Read(//run/**)", denied)
         ws = first["cwd"]
         self.assertTrue(os.path.exists(os.path.join(ws, "CLAUDE.md")))
+        # a client without OCA: no OCA folder is readable, and CLAUDE.md says so
+        self.assertFalse([x for x in argv if LIBRARY in x or "/refs/" in x], "no OCA access for a client without OCA")
+        with open(os.path.join(ws, "CLAUDE.md")) as fh:
+            self.assertIn("This client runs no OCA repositories", fh.read())
+        with open(os.path.join(ws, "oca.json")) as fh:
+            self.assertEqual(json.load(fh)["repos"], [])
         self.assertTrue(os.path.exists(os.path.join(ws, "memory", "client", "conventions.md")))
         self.assertFalse(sh("git", "-C", os.path.join(ws, "repo"), "config", "--get-regexp", "credential|token|url",
                             cwd=ws) .count("ghs_"), "the token is never written to .git/config")
@@ -276,6 +352,7 @@ class Stages(unittest.TestCase):
         self.assertIn("--resume", calls()[-1]["argv"], "answers continue the analyse session")
         self.assertEqual(r["details"]["module"], MODULE)
         self.assertEqual(r["details"]["category"]["value"], "enhancement")
+        self.assertNotIn("oca", r["details"], "no OCA facts for a client without OCA")
         self.assertTrue(os.path.exists(os.path.join(ws, "report", "ts_draft_v1.md")))
         analyse_session = r["session_id"]
 
@@ -289,7 +366,10 @@ class Stages(unittest.TestCase):
         self.assertFalse([n for n in os.listdir(TMP) if n.startswith("hook-ran")], "a git hook in the repo ran")
         argv = calls()[-1]["argv"]
         self.assertEqual(argv[argv.index("--resume") + 1], analyse_session, "the first build continues analyse")
-        self.assertEqual(set(r["checks"]), {"manifest", "lint", "install", "tests", "coverage", "outside_module", "ac_tests"})
+        self.assertEqual(set(r["checks"]), {"manifest", "lint", "dependencies", "install", "tests", "coverage",
+                                            "outside_module", "ac_tests"})
+        self.assertTrue(r["checks"]["dependencies"]["ok"], r["checks"]["dependencies"])
+        self.assertNotIn("oca_dependencies", r["details"])
         self.assertIn("2 of 2 passed", r["checks"]["tests"]["summary"])
         self.assertTrue(all(f.startswith(MODULE + "/") for f in r["files_changed"]), r["files_changed"])
         self.assertEqual(r["branch"], f"run/{run}")
@@ -305,6 +385,7 @@ class Stages(unittest.TestCase):
         self.assertEqual((pr["head"], pr["base"]), (f"run/{run}", "main"))
         self.assertIn("Gate 2: automated checks", pr["body"])
         self.assertIn("Missing docstring", pr["body"])
+        self.assertNotIn("OCA dependencies", pr["body"])
         self.assertIn("review fixes", self.remote_log("acme-co/acme-addons", f"run/{run}"))
         self.assertIn({"contents": "write", "pull_requests": "write"}, [t[1] for t in GH.tokens])
 
@@ -444,6 +525,141 @@ class Stages(unittest.TestCase):
         self.assertTrue(self.table["remember"][0]({}))
         self.assertTrue(self.table["remember"][0]({"entries": [{"statement": ""}]}))
         self.assertEqual(self.table["remember"][0]({"entries": [{"statement": "x"}]}), [])
+
+
+    def test_7_oca_client(self):
+        """The agent reads only the client's OCA repositories; Gate 2 installs a module depending on an OCA module;
+        proposals are checked for Gate 1; the result and the pull request name the OCA dependency and its commit."""
+        run = "R-20261220-0007"
+        shutil.rmtree(LIBRARY, ignore_errors=True)        # the client's repository is fetched when the stage needs it
+        refs_sync.sync(["sale-extras"], root=REFS_ROOT)    # another client's repository is in the library too
+        scenario(analyse="propose")
+        r = self.run_stage(request(run, "analyse", oca=["partner-tools"]))
+        self.assertEqual(r["status"], "done", r.get("error"))
+        first = calls()[-1]
+        argv, ws = first["argv"], first["cwd"]
+        mine, other = os.path.join(LIBRARY, "partner-tools"), os.path.join(LIBRARY, "sale-extras")
+        self.assertTrue(os.path.isdir(os.path.join(mine, "partner_ext")), "the missing repository was fetched first")
+        dirs = [argv[i + 1] for i, x in enumerate(argv) if x == "--add-dir"]
+        self.assertIn(mine, argv[argv.index("--add-dir"):argv.index("--allowedTools")])
+        self.assertNotIn(other, " ".join(argv), "another repository of the library is not readable")
+        self.assertFalse([d for d in dirs if d.rstrip("/") in (LIBRARY, REFS_ROOT)], "never the whole library")
+        tools = argv[argv.index("--allowedTools") + 1:argv.index("--disallowedTools")]
+        self.assertEqual(sorted(t for t in tools if LIBRARY in t),
+                         sorted(f"{k}(/{mine}/**)" for k in ("Read", "Glob", "Grep")))
+        with open(os.path.join(ws, "CLAUDE.md")) as fh:
+            md = fh.read()
+        commit = refs_sync.read_manifest(LIBRARY)["repos"]["partner-tools"]["commit"]
+        self.assertIn("OCA/partner-tools", md)
+        self.assertIn(commit[:12], md)
+        self.assertIn("partner_ext: Partner extras (AGPL-3)", md)
+        self.assertNotIn("partner_old", md, "a module not ported to 20.0 is not offered")
+        self.assertIn("Depend only on standard Odoo 20.0 modules, modules in repo/, and the OCA modules listed above", md)
+        with open(os.path.join(ws, "oca.json")) as fh:
+            self.assertEqual(json.load(fh)["repos"], ["partner-tools"])
+        oca = r["details"]["oca"]
+        self.assertEqual(oca["repos"], [{"repo": "partner-tools", "commit": commit}])
+        props = {p["repo"]: p for p in oca["proposals"]}
+        self.assertEqual(set(props), {"sale-extras", "old-stuff"}, "duplicates, the client's own and bad names dropped")
+        self.assertTrue(props["sale-extras"]["verified"])
+        self.assertEqual(props["sale-extras"]["licenses"], {"sale_extra_thing": "AGPL-3"})
+        self.assertFalse(props["old-stuff"]["verified"])
+        self.assertIn("no 20.0 branch", props["old-stuff"]["problem"])
+        self.assertNotIn("old-stuff", refs_sync.read_manifest(LIBRARY)["problems"], "a proposal is only probed")
+
+        scenario(build="oca")
+        r = self.run_stage(request(run, "build", oca=["partner-tools"], resume_session=r["session_id"],
+                                   oca_decisions=[{"repo": "sale-extras", "modules": ["sale_extra_thing"],
+                                                   "added": False, "decided_by": "dev-a"}]))
+        self.assertEqual(r["status"], "done", json.dumps(r.get("checks"), indent=1) + str(r.get("error")))
+        self.assertIn("OCA/sale-extras: not approved by dev-a", calls()[-1]["argv"][1], "the Gate 1 decision reaches the agent")
+        self.assertIn("from OCA (partner-tools)", r["checks"]["dependencies"]["summary"])
+        self.assertIn("2 of 2 passed", r["checks"]["tests"]["summary"], "the module and its OCA dependency installed")
+        self.assertTrue(all(f.startswith(MODULE + "/") for f in r["files_changed"]), "coverage and changes: module only")
+        self.assertEqual(r["details"]["oca_dependencies"], [{"module": "partner_ext", "repo": "partner-tools",
+                                                              "commit": commit, "license": "AGPL-3", "direct": True}])
+        r = self.run_stage(request(run, "review", oca=["partner-tools"]))
+        self.assertEqual(r["status"], "done")
+        body = GH.pulls[r["pull_request"]["number"]]["body"]
+        self.assertIn("## OCA dependencies", body)
+        self.assertIn(f"| `partner_ext` | OCA/partner-tools | `{commit[:12]}` | AGPL-3", body)
+        self.assertEqual(r["details"]["oca_dependencies"][0]["module"], "partner_ext")
+
+    def test_8_oca_dependency_refused(self):
+        """A dependency outside the client's OCA repositories fails Gate 2 with a clear message, before installing."""
+        refs_sync.sync(["partner-tools", "sale-extras"], root=REFS_ROOT)
+        cases = {"unlisted": "sale_extra_thing is in OCA repository sale-extras, which is not one of this client's OCA "
+                             "repositories (partner-tools). Do not depend on it",
+                 "unknown": "no_such_module_anywhere is not a standard Odoo 20.0 module, not in the client's repository "
+                            "and not in the client's OCA repositories (partner-tools)",
+                 "pypkg": "partner_needs_pkg needs the Python package surely-not-installed-pkg>=1.0, which the runner "
+                          "image does not have"}
+        for i, (mode, message) in enumerate(cases.items()):
+            run = f"R-20261220-008{i}"
+            self.prepared(run)
+            scenario(build=mode)
+            r = self.run_stage(request(run, "build", oca=["partner-tools"]))
+            self.assertEqual(r["status"], "failed", mode)
+            self.assertFalse(r["checks"]["dependencies"]["ok"], mode)
+            self.assertIn(message, r["checks"]["dependencies"]["summary"])
+            self.assertEqual(r["checks"]["install"]["summary"], "not run: fix the dependencies first")
+        # the same unlisted dependency for a client without OCA: refused too, with the client's list "none"
+        run = "R-20261220-0089"
+        self.prepared(run)
+        scenario(build="unlisted")
+        r = self.run_stage(request(run, "build"))
+        self.assertIn("which is not one of this client's OCA repositories (none)", r["checks"]["dependencies"]["summary"])
+
+    def test_9_oca_library(self):
+        """The sync: a repository without a 20.0 branch is reported and does not block the others; a client whose
+        OCA repository cannot be fetched gets a clear failure before Claude is called."""
+        report = refs_sync.sync(["old-stuff", "partner-tools", "no-such-repo"], root=REFS_ROOT)
+        self.assertIn("partner-tools", report["synced"])
+        self.assertIn("has no 20.0 branch yet", report["problems"]["old-stuff"])
+        self.assertIn("does not exist on GitHub under OCA", report["problems"]["no-such-repo"])
+        data = refs_sync.read_manifest(LIBRARY)
+        self.assertEqual(len(data["repos"]["partner-tools"]["commit"]), 40)
+        pkg = [p for p in data["repos"]["partner-tools"]["python_packages"]]
+        self.assertEqual(pkg, [{"requirement": "surely-not-installed-pkg>=1.0", "modules": ["partner_needs_pkg"],
+                                "installed": False}], "Python packages are reported, never installed")
+        self.assertFalse(os.path.exists(os.path.join(LIBRARY, "partner-tools", "setup", "__manifest__.py")))
+        self.assertNotIn("setup", data["repos"]["partner-tools"]["modules"])
+        self.assertIn("no-such-repo", data["problems"], "a repository a client needs is remembered as a problem")
+        refs_sync.sync(["partner-tools"], all_present=True, prune=True, root=REFS_ROOT)     # the weekly sync
+        self.assertNotIn("no-such-repo", refs_sync.read_manifest(LIBRARY)["problems"], "no client uses it any more")
+        with self.assertRaises(ValueError):
+            refs_sync.repo_list("partner-tools, ../etc")
+        self.assertEqual(refs_sync.repo_list("OCA/web, https://github.com/OCA/server-tools.git web"),
+                         ["web", "server-tools"])
+        n = len(calls())
+        r = self.run_stage(request("R-20261220-0009", "analyse", oca=["old-stuff"]))
+        self.assertEqual(r["status"], "failed")
+        self.assertIn("old-stuff: OCA/old-stuff has no 20.0 branch yet", r["summary"])
+        self.assertFalse(r["error"]["retryable"])
+        self.assertEqual(len(calls()), n, "Claude is not called")
+
+    def test_10_runner_oca_endpoints(self):
+        code, ans = app.check_client({"code_repo": CODE_URL, "memory_repo": MEMORY_URL, "simulate": "ok",
+                                      "oca_repos": "partner-contact, web-unported, nonexistent-x"})
+        self.assertEqual(code, 200)
+        self.assertFalse(ans["ok"])
+        self.assertEqual([f["repo"] for f in ans["oca_repos"]], ["partner-contact", "web-unported", "nonexistent-x"])
+        self.assertEqual(len(ans["problems"]), 2)
+        self.assertIn("no 20.0 branch", ans["problems"][0])
+        code, ans = app.check_client({"code_repo": CODE_URL, "memory_repo": MEMORY_URL, "simulate": "ok",
+                                      "oca_repos": ["bad name!"]})
+        self.assertEqual(code, 400)
+        code, ans = app.check_client({"code_repo": CODE_URL, "memory_repo": MEMORY_URL, "simulate": "ok"})
+        self.assertEqual((code, ans["ok"], ans["oca_repos"]), (200, True, []), "no OCA: as before")
+        self.assertEqual(app.refs_check({"repos": [], "simulate": True})[0], 400)
+        code, ans = app.refs_check({"repos": ["server-ux"], "simulate": True})
+        self.assertTrue(ans["ok"])
+        code, ans = app.refs_sync_request({"repos": ["server-ux", "x-unported"], "simulate": True})
+        self.assertEqual((code, sorted(ans["synced"]), sorted(ans["problems"])), (200, ["server-ux"], ["x-unported"]))
+        refs_sync.sync(["partner-tools", "sale-extras"], root=REFS_ROOT)
+        code, ans = app.refs_status({"repos": ["partner-tools", "sale-extras", "web"]})
+        self.assertEqual(ans["repos"]["partner-tools"]["modules"], 2, "installable modules only")
+        self.assertEqual(ans["requested_missing"], ["web"])
 
 
 @unittest.skipUnless(os.environ.get("ODOO_CHECK_URL"), "no Gate 2 sandbox (ODOO_CHECK_URL)")

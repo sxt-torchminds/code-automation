@@ -50,10 +50,11 @@ RUN ln -s /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
 
 # Folders the runner writes to belong to the unprivileged "odoo" user. The service code belongs to root,
 # so neither the runner nor the agent can change it.
-RUN mkdir -p /home/runner/.claude /work \
- && chown -R odoo:odoo /home/runner /work
+# /refs is the OCA library; only the oca-sync service mounts it writable (everyone else read-only).
+RUN mkdir -p /home/runner/.claude /work /refs \
+ && chown -R odoo:odoo /home/runner /work /refs
 COPY contract/request.schema.json contract/result.schema.json /runner/contract/
-COPY runner/app.py runner/simulate.py runner/stages.py runner/check_server.py /runner/
+COPY runner/app.py runner/simulate.py runner/stages.py runner/check_server.py runner/refs_sync.py /runner/
 COPY runner/prompts/ /runner/prompts/
 COPY adapters/ /runner/adapters/
 COPY playbooks/ /runner/playbooks/

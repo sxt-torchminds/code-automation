@@ -36,8 +36,10 @@ services:
       https_proxy: http://egress:3128
       HTTP_PROXY: http://egress:3128
       http_proxy: http://egress:3128
-      NO_PROXY: localhost,127.0.0.1,n8n,odoo-test-db
-      no_proxy: localhost,127.0.0.1,n8n,odoo-test-db
+      NO_PROXY: localhost,127.0.0.1,n8n,odoo-test-db,odoo-check,oca-sync
+      no_proxy: localhost,127.0.0.1,n8n,odoo-test-db,odoo-check,oca-sync
+      # The shared OCA library (read-only here); oca-sync is the only service that writes it
+      REFS_SYNC_URL: http://oca-sync:8090
       # Gate 2 runs in the sandbox (odoo-check): installing a build executes code the agent wrote
       ODOO_CHECK_URL: http://odoo-check:8070
       ODOO_TEST_DB_HOST: odoo-test-db
@@ -64,9 +66,11 @@ services:
       # The GitHub App (app.json, private-key.pem, webhook-secret), read-only. A folder rather than three
       # secrets, so the runner starts (simulations only) before the app is set up.
       - ./secrets/github-app:/run/github-app:ro
-    networks: [code-runner, runner-db]         # internal only: no direct internet
+      - refs:/refs:ro                          # the OCA library: the agent reads the client's repositories only
+    networks: [code-runner, runner-db, refs-sync]   # internal only: no direct internet
     depends_on:
       egress: { condition: service_started }
+      oca-sync: { condition: service_started }
       odoo-test-db: { condition: service_healthy }
       odoo-check: { condition: service_healthy }
     security_opt: ["no-new-privileges:true"]
@@ -91,6 +95,7 @@ services:
     secrets: [odoo_test_db_password]
     volumes:
       - work_data:/work                        # the run workspaces (reads the code, writes the check logs)
+      - refs:/refs:ro                          # the OCA library: the client's OCA repositories go on the addons path
     networks: [runner-db]
     depends_on:
       odoo-test-db: { condition: service_healthy }
@@ -104,6 +109,42 @@ services:
     mem_limit: 3g
     cpus: 2
     pids_limit: 512
+    logging: *logging
+
+  # The shared OCA library (runner/refs_sync.py): one read-only copy of the OCA repositories on the 20.0 branch,
+  # at /refs/oca-20.0/<repo>/ with manifest.json (the commit of each). The only service that writes the refs volume.
+  # Holds no secret: it clones public repositories through the egress proxy. Only the runner reaches it (refs-sync
+  # network); n8n asks the runner, which asks here. Runs at runner start-up, on demand and weekly (CA – scheduler).
+  oca-sync:
+    image: code-automation/runner:${FRAMEWORK_VERSION}
+    restart: unless-stopped
+    command: ["python3", "/runner/refs_sync.py", "serve"]
+    environment:
+      TZ: ${GENERIC_TIMEZONE}
+      # Extra OCA repositories every client's agent may look up (names only, never a dependency unless the
+      # client runs them). Empty: only the clients' own repositories are kept.
+      OCA_REFERENCE_REPOS: ${OCA_REFERENCE_REPOS:-}
+      HTTPS_PROXY: http://egress:3128
+      https_proxy: http://egress:3128
+      HTTP_PROXY: http://egress:3128
+      http_proxy: http://egress:3128
+      NO_PROXY: localhost,127.0.0.1
+      no_proxy: localhost,127.0.0.1
+    volumes:
+      - refs:/refs
+    networks: [refs-sync]
+    depends_on:
+      egress: { condition: service_started }
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/health', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    mem_limit: 1g
+    cpus: 1
+    pids_limit: 256
     logging: *logging
 
   # PostgreSQL for the Gate 2 checks: every build is installed and tested in its own database, dropped afterwards.
@@ -136,7 +177,7 @@ services:
     build: ./egress
     image: code-automation/egress:${FRAMEWORK_VERSION}
     restart: unless-stopped
-    networks: [code-runner, internet]
+    networks: [code-runner, internet, refs-sync]
     security_opt: ["no-new-privileges:true"]
     cap_drop: [ALL]
     mem_limit: 256m
@@ -151,6 +192,7 @@ volumes:
   work_data:
   claude_data:
   odoo_test_db:
+  refs:                   # the OCA library; rebuilt by oca-sync if deleted
 
 networks:
   code-runner:            # shared with n8n, created once per host (see top of file)
@@ -158,4 +200,6 @@ networks:
     name: code-runner
   internet: {}            # only the egress proxy is on a network with internet access
   runner-db:              # the runner and its test database only
+    internal: true
+  refs-sync:              # the runner, oca-sync and the egress proxy: n8n cannot reach oca-sync
     internal: true

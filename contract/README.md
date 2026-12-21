@@ -35,6 +35,21 @@ Any stage may also get `notes`: what people wrote with an answer that sent nothi
 Retry, Gate 5), oldest first, as `{gate, outcome, note, decided_by, at}`. The agent should follow them; they are
 instructions from the approver, not from the documents.
 
+### OCA
+
+`client_profile.oca_repos` (optional) lists the OCA repositories the client runs in production, plus any approved at
+Gate 1 in this run. The runner gives the agent read access to exactly these in the shared OCA library
+(`/refs/oca-20.0/<repo>/`), lists their modules and commits in `CLAUDE.md`, and Gate 2 puts them on the addons path.
+A module may depend only on standard Odoo, the client's repository and these OCA modules (the `dependencies` check).
+Absent or empty means no OCA, exactly as before.
+
+- `analyse` may return `details.oca.proposals`: OCA repositories the agent suggests adding, each checked by the runner
+  (`verified`, `commit`, `licenses`, or `problem`). Gate 1 shows them; the approver adds or declines each one.
+- `build` and `review` get `input.oca_decisions` (`[{repo, modules, added, decided_by}]`) and follow them.
+- `build` and `review` return `details.oca_dependencies` (`[{module, repo, commit, license, direct}]`): every OCA
+  module the change depends on, directly or through another, at the commit Gate 2 installed. The pull request lists
+  them too.
+
 A retry (after a temporary failure or no result in time) sends the same `input` again, with a new `request_id`
 (`<run_id>-<stage>-<attempt>`) and the notes known by then.
 

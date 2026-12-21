@@ -834,8 +834,11 @@ def t_form():
         clients = json.load(open(os.path.join(ROOT, "n8n", "workflows", target, "ca-clients.json"), encoding="utf-8"))
         add = next(n for n in clients["nodes"] if n["type"] == "n8n-nodes-base.formTrigger")
         check([f["fieldName"] for f in add["parameters"]["formFields"]["values"]] ==
-              ["display_name", "client", "code_repo", "memory_repo", "default_branch", "version", "edition"],
+              ["display_name", "client", "code_repo", "memory_repo", "default_branch", "version", "edition", "oca_repos"],
               f"{target}: Add a client form fields changed")
+        oca = next(n for n in clients["nodes"] if n["name"] == "Change OCA repositories form")
+        check([f["fieldName"] for f in oca["parameters"]["formFields"]["values"]] == ["client", "oca_repos"]
+              and oca["parameters"]["authentication"] == "n8nUserAuth", f"{target}: the Change OCA repositories form")
         check(add["parameters"]["authentication"] == "n8nUserAuth", f"{target}: Add a client form is open to anyone")
         check(not any("token" in f["fieldName"] or f["fieldType"] == "password" for f in add["parameters"]["formFields"]["values"]),
               f"{target}: Add a client form asks for a secret")
@@ -931,6 +934,186 @@ def t_clients():
         delete_client(key)
 
 
+def remove_client(key):
+    """Takes a test client off the intake forms (deactivate, which refreshes them) and out of the table."""
+    if any(r.get("active") is not False for r in rows("ca_clients", client=key)):
+        admin({"action": "deactivate", "client": key, "actor": "run_tests.py"})
+    delete_client(key)
+
+
+def new_client(key, oca="", version="20.0"):
+    """A test client registered through the clients API (simulated GitHub check)."""
+    code, text = admin({"action": "add", "client": key, "display_name": f"OCA test {key}", "code_repo": f"test-owner/{key}-addons",
+                        "memory_repo": f"test-owner/memory-{key}", "version": version, "edition": "community",
+                        "oca_repos": oca, "actor": "admin@code-automation.test", "simulate": "ok"})
+    check(code == 201, f"adding client {key}: {code} {text[:300]}")
+    return json.loads(text)
+
+
+def t_oca_client():
+    """A client's OCA repositories: on the Add a client form, each checked on GitHub (a 20.0 branch), saved, emailed,
+    sent to the runner with every stage, changed with set_oca; the run report names the OCA dependencies."""
+    key = "o" + uuid.uuid4().hex[:8]
+    base = {"action": "add", "client": key, "display_name": f"OCA test {key}", "code_repo": f"test-owner/{key}-addons",
+            "memory_repo": f"test-owner/memory-{key}", "version": "20.0", "edition": "community",
+            "actor": "admin@code-automation.test", "simulate": "ok"}
+    try:
+        code, text = admin({**base, "oca_repos": "partner-contact, bad name!, ../etc"})
+        check(code == 400 and "not a repository name: name!, ../etc" in text, f"bad OCA names: {code} {text[:300]}")
+        code, text = admin({**base, "version": "17.0", "oca_repos": "partner-contact"})
+        check(code == 400 and "Odoo 20.0 clients only" in text, f"OCA on Odoo 17: {code} {text[:300]}")
+        code, text = admin({**base, "oca_repos": "partner-contact, web-unported"})
+        check(code == 422 and "OCA/web-unported: OCA/web-unported has no 20.0 branch yet" in text, f"unported repo: {code} {text[:300]}")
+        check(not rows("ca_clients", client=key), "a client with an unported OCA repository was saved")
+        body = new_client(key, "OCA/partner-contact, https://github.com/OCA/server-ux.git, partner-contact")
+        check(body["oca_repos"] == ["partner-contact", "server-ux"], f"OCA list not cleaned: {body['oca_repos']}")
+        check([r["repo"] for r in body["check"]["oca_repos"]] == ["partner-contact", "server-ux"], "the OCA check result is not returned")
+        row = rows("ca_clients", client=key)[0]
+        check(row["oca_repos"] == "partner-contact, server-ux", f"saved OCA list: {row['oca_repos']!r}")
+        mail = [m for m in client_mails(key) if "Client added" in m["Subject"]]
+        text = strip(mail_html(mail[-1])).replace(" ,", ",") if mail else ""
+        check("OCA/partner-contact, OCA/server-ux" in text and "Found, branch 20.0" in text, "the email lacks the OCA check")
+        # the list travels with the run: in every stage request, and in the run's record
+        run = start("sim-pass", "OCA client run", client=key)
+        profile = runner_request(f"{run}-analyse-1")["client_profile"]
+        check(profile.get("oca_repos") == ["partner-contact", "server-ux"], f"the runner got {profile}")
+        check(run_row(run)["oca_repos"] == "partner-contact, server-ux", "the run record lacks the OCA list")
+        msg, link = decision_link(run, "gate1")
+        page = strip(http("GET", link)[1])
+        check("OCA modules" in page and "Client's OCA repositories" in page and "OCA/server-ux" in page, "Gate 1 lacks the client's OCA repositories")
+        check('name="oca__' not in http("GET", link)[1], "Gate 1 asks about OCA although nothing was proposed")
+        decide(run, "gate1", {"decision": "Approve", "comment": ""})
+        row = wait_for(run, "waiting: Gate 3")
+        check(runner_request(f"{run}-build-1")["client_profile"]["oca_repos"] == ["partner-contact", "server-ux"], "build lacks the OCA list")
+        check("partner_firstname (OCA/partner-contact" in row["oca_dependencies"], f"run record: {row['oca_dependencies']!r}")
+        page = strip(http("GET", decision_link(run, "gate3")[1])[1])
+        check("OCA dependencies" in page and "partner_firstname" in page and "same commits" in page, "Gate 3 lacks the OCA dependencies")
+        decide(run, "gate3", {"outcome": "Closed without merging", "comment": "End of test."})
+        wait_for(run, "closed: not merged")
+        closed = mail_waiting(run, "closed")
+        report = strip(attachment_text(closed, f"{run} run report.html"))
+        check("OCA modules" in report and "partner_firstname" in report and "OCA/partner-contact" in report
+              and "OCA dependencies" in report, "the run report lacks the OCA dependencies")
+        # set_oca: change the list (checked), refuse an unported one, empty it (no check needed)
+        code, text = admin({"action": "set_oca", "client": key, "oca_repos": "server-ux, sale-workflow", "simulate": "ok",
+                            "actor": "admin@code-automation.test"})
+        check(code == 200 and json.loads(text)["oca_repos"] == ["server-ux", "sale-workflow"], f"set_oca: {code} {text[:300]}")
+        check(rows("ca_clients", client=key)[0]["oca_repos"] == "server-ux, sale-workflow", "set_oca not saved")
+        mail = [m for m in client_mails(key) if "OCA repositories changed" in m["Subject"]]
+        text = strip(mail_html(mail[-1])).replace(" ,", ",") if mail else ""
+        check("OCA repositories before OCA/partner-contact, OCA/server-ux" in text
+              and "OCA repositories now OCA/server-ux, OCA/sale-workflow" in text, f"set_oca email: {text[:400]}")
+        code, text = admin({"action": "set_oca", "client": key, "oca_repos": "x-unported", "simulate": "ok"})
+        check(code == 422 and "no 20.0 branch" in text, f"set_oca unported: {code} {text[:200]}")
+        check(rows("ca_clients", client=key)[0]["oca_repos"] == "server-ux, sale-workflow", "a refused list was saved")
+        code, _ = admin({"action": "set_oca", "client": "no-such-client", "oca_repos": "web"})
+        check(code == 404, f"set_oca for an unknown client answered {code}")
+        code, text = admin({"action": "set_oca", "client": key, "oca_repos": "", "simulate": "ok"})
+        check(code == 200 and rows("ca_clients", client=key)[0]["oca_repos"] == "", f"emptying the list: {code} {text[:200]}")
+        run = start("sim-pass", "OCA list emptied", client=key)
+        check("oca_repos" not in runner_request(f"{run}-analyse-1")["client_profile"], "an emptied OCA list still reaches the runner")
+        close(run)
+    finally:
+        remove_client(key)
+
+
+def t_oca_gate1():
+    """The agent proposes an OCA repository: Gate 1 shows it (checked for 20.0) and asks Add or Do not add with Approve.
+    Declined, the build gets the decision and the client is unchanged; added, it joins the client's OCA repositories,
+    the build may use it, later runs start with it, and the run report records the decision."""
+    key = "g" + uuid.uuid4().hex[:8]
+    try:
+        new_client(key)
+        # 1. declined
+        run = start("sim-pass", "Partner names [oca]", client=key)
+        wait_for(run, "waiting: Gate 1")
+        msg, link = decision_link(run, "gate1")
+        raw = http("GET", link)[1]
+        page = strip(raw)
+        check("The agent proposes adding these OCA repositories" in page and "OCA/partner-contact" in page
+              and "Available on 20.0" in page and "OCA/l10n-malaysia" in page and "Cannot be added" in page,
+              f"Gate 1 does not show the proposals: {page[:600]}")
+        check("OCA/partner-contact" in strip(mail_html(msg)), "the Gate 1 email lacks the proposal")
+        check('name="oca__partner-contact"' in raw and 'name="oca__l10n-malaysia"' not in raw,
+              "only a proposal checked for 20.0 can be added")
+        _, page = decide(run, "gate1", {"decision": "Approve", "comment": ""}, expect=400)
+        check("is required for this choice" in strip(page), "Approve without the OCA decision was accepted")
+        decide(run, "gate1", {"decision": "Approve", "oca__partner-contact": "Do not add", "comment": ""})
+        row = wait_for(run, "waiting: Gate 3")
+        check("(OCA: partner-contact not added)" in row["gate1"], f"Gate 1 record: {row['gate1']}")
+        build = runner_request(f"{run}-build-1")
+        check(build["input"].get("oca_decisions") == [{"repo": "partner-contact", "modules": ["partner_firstname"], "added": False,
+              "decided_by": "approver@code-automation.test"}], f"build input: {build['input'].get('oca_decisions')}")
+        check("oca_repos" not in build["client_profile"], "a declined repository reached the runner")
+        check(rows("ca_clients", client=key)[0]["oca_repos"] in ("", None), "a declined repository was added to the client")
+        check(("oca repo declined", "analyse", "gate1", "OCA/partner-contact") in kinds(run), "no 'oca repo declined' event")
+        close(run)
+        # 2. added
+        run = start("sim-pass", "Partner names again [oca]", client=key)
+        wait_for(run, "waiting: Gate 1")
+        decide(run, "gate1", {"decision": "Approve", "oca__partner-contact": "Add to the client", "comment": ""})
+        row = wait_for(run, "waiting: Gate 3")
+        check("(OCA: partner-contact added)" in row["gate1"] and row["oca_repos"] == "partner-contact", f"run record: {row['gate1']} / {row['oca_repos']}")
+        build = runner_request(f"{run}-build-1")
+        check(build["client_profile"].get("oca_repos") == ["partner-contact"], f"build profile: {build['client_profile']}")
+        check(build["input"]["oca_decisions"][0]["added"] is True, "build input lacks the decision")
+        check(runner_request(f"{run}-review-1")["input"]["oca_decisions"][0]["repo"] == "partner-contact", "review lacks the decision")
+        client = rows("ca_clients", client=key)[0]
+        check(client["oca_repos"] == "partner-contact" and f"Gate 1 of run {run}" in client["changed_by"], f"client row: {client}")
+        check(("oca repo added", "analyse", "gate1", "OCA/partner-contact") in kinds(run), "no 'oca repo added' event")
+        decide(run, "gate3", {"outcome": "Closed without merging", "comment": "End of test."})
+        wait_for(run, "closed: not merged")
+        report = strip(attachment_text(mail_waiting(run, "closed"), f"{run} run report.html"))
+        check("Proposed at Gate 1" in report and "Added to the client" in report, "the run report lacks the Gate 1 OCA decision")
+        # 3. a later run starts with it, and is not asked again
+        run = start("sim-pass", "Later run [oca]", client=key)
+        check(runner_request(f"{run}-analyse-1")["client_profile"].get("oca_repos") == ["partner-contact"], "a later run lacks the added repository")
+        wait_for(run, "waiting: Gate 1")
+        raw = http("GET", decision_link(run, "gate1")[1])[1]
+        check('name="oca__' not in raw, "Gate 1 asks again about a repository the client already has")
+        close(run)
+    finally:
+        remove_client(key)
+
+
+def oca_mails():
+    q = 'subject:"[OCA library]"'
+    res = json.loads(http("GET", f"{MAILPIT}/api/v1/search?" + urllib.parse.urlencode({"query": q, "limit": 50}))[1])
+    return {m["ID"]: m for m in res.get("messages", [])}
+
+
+def t_oca_sync():
+    """The weekly OCA library sync (run on demand here): every active client's OCA repositories; a repository that
+    cannot be synced is emailed to the admins with the reason; nothing to report sends nothing."""
+    key = "s" + uuid.uuid4().hex[:8]
+    api("POST", f"/data-tables/{table_id('ca_clients')}/rows", {"data": [{
+        "client": key, "display_name": f"OCA sync test {key}", "code_repo": f"https://github.com/test-owner/{key}.git",
+        "memory_repo": f"https://github.com/test-owner/memory-{key}.git", "default_branch": "main", "system": "odoo",
+        "version": "20.0", "edition": "community", "active": True, "oca_repos": "partner-contact, web-unported",
+        "added_by": "run_tests.py"}], "returnType": "count"})
+    try:
+        before = oca_mails()
+        code, _ = http("POST", f"{N8N}/webhook/{P}/admin/oca-sync", {"simulate": True}, {"X-CA-Token": CA_TOKEN})
+        check(code == 200, f"the OCA sync webhook answered {code}")
+        end, new = time.time() + 60, []
+        while time.time() < end and not new:
+            new = [m for i, m in oca_mails().items() if i not in before]
+            time.sleep(2)
+        check(new, "no email about the repository that could not be synced")
+        text = strip(mail_html(new[0]))
+        check("Some OCA repositories need attention" in text and "OCA/web-unported" in text and "no 20.0 branch" in text
+              and "partner-contact" in text and "Simulated" in text, f"the sync email: {text[:500]}")
+        code, _ = http("POST", f"{N8N}/webhook/{P}/admin/oca-sync", {"simulate": True}, {"X-CA-Token": "wrong"})
+        check(code in (401, 403), f"the OCA sync webhook without its token answered {code}")
+    finally:
+        delete_client(key)
+    before = oca_mails()
+    code, _ = http("POST", f"{N8N}/webhook/{P}/admin/oca-sync", {"simulate": True}, {"X-CA-Token": CA_TOKEN})
+    check(code == 200, f"the OCA sync webhook answered {code}")
+    time.sleep(20)
+    check(not [i for i in oca_mails() if i not in before], "an email was sent although every repository synced")
+
+
 def runner_request(request_id):
     """The stage request the runner received."""
     return runner_job(request_id)["request"]
@@ -1010,9 +1193,10 @@ SCENARIOS = {f.__name__[2:]: f for f in [t_form, t_clients, t_category, t_happy,
                                          t_notes, t_build_loops, t_round_limit, t_gate2_fail,
                                          t_retry, t_slow, t_live_preflight, t_security, t_github, t_stopped,
                                          t_github_missed, t_large_spec, t_reminders, t_priority, t_expiry, t_drive,
-                                         t_cost_limit]}
-ALONE = {"priority", "expiry", "clients", "drive", "cost_limit"}  # priority needs the runner to itself; expiry and drive change
-                                                    # settings; clients republishes the intake workflow (webhooks blink)
+                                         t_cost_limit, t_oca_client, t_oca_gate1, t_oca_sync]}
+ALONE = {"priority", "expiry", "clients", "drive", "cost_limit", "oca_client", "oca_gate1", "oca_sync"}
+# priority needs the runner to itself; expiry and drive change settings; clients and the OCA scenarios add clients,
+# which republishes the intake workflow (webhooks blink), and oca_sync adds a client row the intake form does not list
 
 
 def run_one(name):

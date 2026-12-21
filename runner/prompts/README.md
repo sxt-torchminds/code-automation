@@ -7,7 +7,7 @@ for a run of category `<category>`, the runner reads `playbooks/<category>/syste
 | File | Used for |
 |---|---|
 | `system.md` | Rules added to the agent's system prompt in every stage |
-| `analyse.md` | Read the spec documents and the client's memory; ask questions or write the technical spec draft |
+| `analyse.md` | Read the spec documents, the client's memory and its OCA modules; ask questions or write the technical spec draft (with "OCA modules reused, or why not", and OCA proposals for Gate 1) |
 | `build.md` | Tests first, then the module, until the Gate 2 checks pass |
 | `review.md` | A second agent reviews the change against the spec and fixes what it finds |
 | `retro.md` | As-built spec, release notes and lessons for the client's memory |

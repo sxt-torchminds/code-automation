@@ -5,7 +5,8 @@ You are the second agent: review the change on the run branch in repo/ against t
 CLAUDE.md.
 
 Check: every acceptance criterion is implemented and tested; security (access rules, record rules, sudo use);
-translations of user-facing strings; performance (no queries in loops over large sets); the Odoo version's rules
+translations of user-facing strings; dependencies (only standard Odoo, repo/ and the client's OCA modules in
+CLAUDE.md: no copied OCA code, and an OCA module is extended rather than duplicated); performance (no queries in loops over large sets); the Odoo version's rules
 (CLAUDE.md); readable names and no dead code.
 
 Fix what you find directly in the module (small, safe changes only), then run the full Gate 2 checks (command in

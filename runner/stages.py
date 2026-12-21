@@ -11,7 +11,13 @@ run lives in its workspace, so a gate can pause the run for days and the next st
   /work/<run_id>/report/      technical spec drafts (ts_draft_v<n>.md), the approved spec (ts_approved.md), the
                               as-built spec, Gate 2 logs
   /work/<run_id>/CLAUDE.md    the run's facts and rules for the agent, written by the runner before every stage
+  /work/<run_id>/oca.json     the client's OCA repositories for the Gate 2 checks, written before every stage
   /work/<run_id>/run.json     what the runner keeps between stages: the module name and the agent sessions
+
+OCA (refs_sync.py): the shared, read-only OCA library is /refs/oca-<series>/<repo>/. The agent may read only the
+repositories the client runs in production (client_profile.oca_repos), and only those may be dependencies (Gate 2
+checks it). A missing one is fetched before the stage starts. A useful module from another OCA repository is proposed
+at analyse (oca_proposals), checked by the runner, and decided by the approver at Gate 1.
 
 Who does what:
   - The agent (Claude Code) reads, writes code inside the repo and runs the Gate 2 checks. It holds no GitHub token
@@ -35,6 +41,8 @@ import shutil
 import subprocess
 from datetime import datetime, timezone
 
+import refs_sync
+
 GIT_BASE_URL = os.environ.get("GIT_BASE_URL", "https://github.com").rstrip("/")   # tests point this at local repos
 # Model and effort of each stage. Thinking and checking (analyse, review) and writing the code (build) get the
 # strongest model; the retro only summarises. STAGE_MODEL_<STAGE> / STAGE_EFFORT_<STAGE> override one stage;
@@ -55,18 +63,28 @@ PLAYBOOKS_DIR = os.path.join(RUNNER_DIR, "playbooks")
 CHECK_SCRIPT = os.path.join(RUNNER_DIR, "adapters", "odoo", "check.py")
 ODOO_SOURCE = os.environ.get("ODOO_SOURCE", "/usr/lib/python3/dist-packages/odoo")
 ODOO_SERIES = os.environ.get("ODOO_VERSION", "20.0")          # the Odoo the runner image (and Gate 2) runs
+OCA_LIBRARY = refs_sync.library(ODOO_SERIES)                   # /refs/oca-20.0, read-only here (tests change it)
+MAX_OCA_PROPOSALS = 5
 BOT_NAME, BOT_EMAIL = "code-automation", "code-automation@users.noreply.github.com"
 SECONDS_KEPT_FOR_RUNNER = 600      # of a stage's time limit: for git, the final Gate 2 run and the pull request
 MODULE_NAME = re.compile(r"^[a-z][a-z0-9_]{1,62}$")
 
 # What the agent may do, per stage. Paths: "./" is the run's workspace (the agent's working directory), "//" the
-# filesystem root. Reading stays inside the workspace and the Odoo source (never /run/secrets, the GitHub App key,
-# the job store or another run's workspace); editing stays inside the code repository; the only commands are
-# read-only git and the Gate 2 checks. Everything else is refused without asking (--permission-mode dontAsk).
-def tools(stage):
+# filesystem root. Reading stays inside the workspace, the Odoo source and the client's own OCA repositories (never
+# /run/secrets, the GitHub App key, the job store, another run's workspace, or OCA repositories the client does not
+# run); editing stays inside the code repository; the only commands are read-only git and the Gate 2 checks.
+# Everything else is refused without asking (--permission-mode dontAsk).
+def oca_dirs(repos):
+    """The library folders of the client's OCA repositories (the only OCA code the agent may read)."""
+    return [os.path.join(OCA_LIBRARY, r) for r in repos]
+
+
+def tools(stage, oca=()):
     read = ["Read(./**)", f"Read(/{ODOO_SOURCE}/**)", "Glob(./**)", f"Glob(/{ODOO_SOURCE}/**)", "Grep(./**)",
             f"Grep(/{ODOO_SOURCE}/**)", "Bash(git -C repo log:*)",
             "Bash(git -C repo show:*)", "Bash(git -C repo diff:*)", "Bash(git -C repo status:*)"]
+    for folder in oca_dirs(oca):
+        read += [f"Read(/{folder}/**)", f"Glob(/{folder}/**)", f"Grep(/{folder}/**)"]
     if stage in ("build", "review"):
         return read + ["Edit(./repo/**)", "Write(./repo/**)", f"Bash(python3 {CHECK_SCRIPT}:*)"]
     return read
@@ -82,6 +100,10 @@ SCHEMAS = {
         "status": {"enum": ["done", "needs_input"]}, "summary": {"type": "string", "maxLength": 4000},
         "questions": QUESTIONS, "module": {"type": "string"}, "ts_draft": {"type": "string"},
         "acceptance_criteria": {"type": "array", "items": {"type": "string"}},
+        "oca_proposals": {"type": "array", "maxItems": MAX_OCA_PROPOSALS, "items": {
+            "type": "object", "required": ["repo", "modules", "reason"], "properties": {
+                "repo": {"type": "string"}, "modules": {"type": "array", "items": {"type": "string"}, "maxItems": 10},
+                "reason": {"type": "string"}, "fallback": {"type": "string"}}}},
         "category": {"type": "object", "properties": {"value": {"enum": ["enhancement", "report"]},
                                                        "reason": {"type": "string"}}}}},
     "build": {"type": "object", "additionalProperties": False, "required": ["status", "summary"], "properties": {
@@ -100,14 +122,14 @@ SCHEMAS = {
 }
 
 
-def claude_argv(stage, prompt, system, kind, resume=None):
-    """The Claude Code command line of one stage."""
+def claude_argv(stage, prompt, system, kind, resume=None, oca=()):
+    """The Claude Code command line of one stage. oca: the client's OCA repositories (readable, nothing else of OCA)."""
     argv = ["claude", "-p", "Read CLAUDE.md in the working directory first.\n\n" + prompt,
             "--output-format", "json", "--json-schema", json.dumps(SCHEMAS[stage]),
             "--max-budget-usd", f"{STAGE_BUDGET_USD[stage]:g}",
             "--permission-mode", "dontAsk", "--permission-prompts", "none",
-            "--append-system-prompt", system, "--add-dir", ODOO_SOURCE,
-            "--allowedTools", *tools(stage), "--disallowedTools", *DENIED]
+            "--append-system-prompt", system, "--add-dir", ODOO_SOURCE, *oca_dirs(oca),
+            "--allowedTools", *tools(stage, oca), "--disallowedTools", *DENIED]
     if kind == "api_key":
         argv.insert(1, "--bare")       # no local hooks or settings: every run starts the same way
     argv += ["--model", STAGE_MODEL[stage], "--effort", STAGE_EFFORT[stage]]
@@ -135,6 +157,30 @@ class AgentFailed(Exception):
     def __init__(self, message, retryable, cost=None, session=None):
         super().__init__(message)
         self.retryable, self.cost, self.session = retryable, cost, session
+
+
+class OcaUnavailable(Exception):
+    """A repository of the client's OCA list is not in the library and could not be fetched."""
+
+    def __init__(self, message, retryable):
+        super().__init__(message)
+        self.retryable = retryable
+
+
+def client_oca(profile):
+    """The client's OCA repositories from the request (client_profile.oca_repos), as clean names."""
+    try:
+        return refs_sync.repo_list(profile.get("oca_repos") or [])
+    except ValueError as e:
+        raise OcaUnavailable(f"The client's OCA list is wrong: {e}.", False)
+
+
+def oca_modules_text(entry, limit=120):
+    mods = [(n, m) for n, m in sorted((entry.get("modules") or {}).items()) if m.get("installable")]
+    lines = [f"  - {n}: {m.get('summary') or m.get('name')} ({m.get('license') or 'no licence'})" for n, m in mods[:limit]]
+    if len(mods) > limit:
+        lines.append(f"  - ... and {len(mods) - limit} more (look in the folder)")
+    return "\n".join(lines) or "  - (no module is ported to this series yet)"
 
 
 def make(h):
@@ -233,10 +279,85 @@ def make(h):
                 git(job, mem_path, "reset", "--hard", "-q", "@{u}", ok_codes=(0, 128))
         os.makedirs(mem_path, exist_ok=True)
         spec_markdown(job, ws)
+        oca = client_oca(p)
+        library = oca_library(job, oca)
+        with open(os.path.join(ws, "oca.json.tmp"), "w", encoding="utf-8") as fh:     # for the Gate 2 checks
+            json.dump({"series": ODOO_SERIES, "library": OCA_LIBRARY, "repos": oca}, fh)
+        os.replace(os.path.join(ws, "oca.json.tmp"), os.path.join(ws, "oca.json"))
         facts = {"ws": ws, "repo": os.path.join(ws, "repo"), "code_repo": code_repo, "token": code_token, "base": base,
-                 "branch": f"run/{r['run_id']}", "module": state(ws).get("module", "")}
+                 "branch": f"run/{r['run_id']}", "module": state(ws).get("module", ""), "oca": oca,
+                 "oca_library": library}
         write_claude_md(r, facts)
         return facts
+
+    def oca_sync(repos, probe=False):
+        """Asks the OCA library service to fetch these repositories now (waits). Returns its report. probe: only trying
+        (a proposal), so a repository that cannot be fetched is not remembered as a problem of the library."""
+        h.log("oca_fetch", repos=repos, probe=probe)
+        report = h.oca_sync(repos, probe=probe) if probe else h.oca_sync(repos)
+        return report if isinstance(report, dict) else {}
+
+    def oca_library(job, repos):
+        """The client's OCA repositories as the library holds them ({repo: manifest entry}). One that is missing is
+        fetched now; one that cannot be fetched stops the stage with the reason (before Claude is called)."""
+        if not repos:
+            return {}
+        data = refs_sync.read_manifest(OCA_LIBRARY)
+        here = lambda name: name in data["repos"] and os.path.isdir(os.path.join(OCA_LIBRARY, name))   # noqa: E731
+        missing = [name for name in repos if not here(name)]
+        if missing:
+            report = oca_sync(missing)
+            data = refs_sync.read_manifest(OCA_LIBRARY)
+            still = [name for name in missing if not here(name)]
+            if still:
+                why = {name: (report.get("problems") or {}).get(name) or (data["problems"].get(name) or {}).get("reason")
+                       or report.get("error") or "not fetched" for name in still}
+                retryable = any("could not be reached" in str(w) for w in why.values())
+                raise OcaUnavailable(
+                    "The client's OCA repositories could not all be made available: "
+                    + "; ".join(f"{name}: {w}" for name, w in why.items())
+                    + (". Try again later." if retryable else ". Remove it from the client's OCA repositories, or "
+                       "choose another one, then start the stage again."), retryable)
+        return {name: data["repos"][name] for name in repos}
+
+    def verify_proposals(job, proposals, client):
+        """The OCA repositories the agent proposes (not the client's yet): each is fetched into the library and its
+        modules looked up, so the approver sees at Gate 1 whether the proposal can work on this series."""
+        out, seen = [], set()
+        for p in proposals[:MAX_OCA_PROPOSALS]:
+            try:
+                names = refs_sync.repo_list([p.get("repo", "")])
+            except ValueError:
+                names = []
+            repo = names[0] if names else ""
+            if not repo or repo in seen or repo in client:
+                continue
+            seen.add(repo)
+            modules = [str(m).strip() for m in p.get("modules") or [] if re.fullmatch(r"[a-z0-9_]{1,100}", str(m).strip())][:10]
+            item = {"repo": repo, "modules": modules, "reason": str(p.get("reason", ""))[:1500],
+                    "fallback": str(p.get("fallback", ""))[:1500], "verified": False, "commit": "", "licenses": {},
+                    "problem": ""}
+            report = oca_sync([repo], probe=True)
+            entry = refs_sync.read_manifest(OCA_LIBRARY)["repos"].get(repo)
+            if not entry:
+                item["problem"] = (report.get("problems") or {}).get(repo) or report.get("error") or "could not be fetched"
+            else:
+                found = entry.get("modules") or {}
+                absent = [m for m in modules if m not in found]
+                unported = [m for m in modules if m in found and not found[m].get("installable")]
+                item["commit"] = entry.get("commit", "")
+                item["licenses"] = {m: found[m].get("license", "") for m in modules if m in found}
+                if not modules:
+                    item["problem"] = "the proposal names no module"
+                elif absent or unported:
+                    item["problem"] = "; ".join(
+                        ([f"not in OCA/{repo} on {ODOO_SERIES}: {', '.join(absent)}"] if absent else [])
+                        + ([f"not installable on {ODOO_SERIES} yet: {', '.join(unported)}"] if unported else []))
+                else:
+                    item["verified"] = True
+            h.log("oca_proposal_checked", run_id=job["request"]["run_id"], repo=repo, verified=item["verified"])
+            out.append(item)
+        return out
 
     def write_claude_md(r, f):
         p = r["client_profile"]
@@ -261,7 +382,7 @@ def make(h):
 
 Full (installs the module with its tests in a fresh database, a few minutes):
     {check}
-Quick, while writing (manifest, lint, changed files, acceptance criteria):
+Quick, while writing (manifest, lint, dependencies, changed files, acceptance criteria):
     {check} --skip-install
 Prints JSON; every check must be ok.
 
@@ -286,9 +407,51 @@ Prints JSON; every check must be ok.
   the source is the truth, not what earlier Odoo versions did.
 - Tests: odoo.tests.TransactionCase (or tagged HttpCase), in <module>/tests/, imported in tests/__init__.py.
 - Translatable user messages: self.env._("...") or _("...") with named placeholders.
-"""
+
+{oca_section(f)}"""
         with open(os.path.join(f["ws"], "CLAUDE.md"), "w", encoding="utf-8") as fh:
             fh.write(text)
+
+    def oca_section(f):
+        propose = ("- An OCA module from a repository not listed here would help? Do not depend on it and do not copy "
+                   "it. Propose it at analyse (oca_proposals, and in the spec's section \"OCA modules reused, or why "
+                   "not\", with what you would build instead if it is not approved). The approver decides at Gate 1.")
+        catalogue = ""
+        others = [r for r in refs_sync.reference_repos() if r not in f["oca"]]
+        if others:
+            data = refs_sync.read_manifest(OCA_LIBRARY)["repos"]
+            listed = [f"- OCA/{r} ({(data.get(r) or {}).get('commit', '')[:12] or 'not synced yet'}):\n"
+                      + oca_modules_text(data.get(r) or {}, limit=60) for r in others]
+            catalogue = ("\n\n### Other OCA modules ported to Odoo " + ODOO_SERIES + " (not this client's: propose, "
+                         "never depend)\n\nNames only; their code is not readable in this run.\n\n" + "\n".join(listed))
+        if not f["oca"]:
+            return (f"## OCA modules\n\nThis client runs no OCA repositories. Depend only on standard Odoo {ODOO_SERIES} "
+                    f"modules and on modules in repo/: Gate 2 fails any other dependency.\n{propose}{catalogue}\n")
+        rows = "\n".join(f"| OCA/{name} | {(e.get('commit') or '')[:12]} | {os.path.join(OCA_LIBRARY, name)}/ |"
+                         for name, e in f["oca_library"].items())
+        modules = "\n".join(f"- OCA/{name}:\n{oca_modules_text(e)}" for name, e in f["oca_library"].items())
+        python = sorted({p["requirement"] for e in f["oca_library"].values() for p in e.get("python_packages") or []
+                         if not p.get("installed")})
+        return f"""## OCA modules (the client's own OCA repositories)
+
+The client runs these OCA repositories in production. Their source, on the {ODOO_SERIES} branch, is read-only here:
+
+| Repository | Commit | Folder |
+|---|---|---|
+{rows}
+
+Modules ported to {ODOO_SERIES}:
+{modules}
+
+Rules:
+- Before designing new code, check whether one of these modules already does it: read its code. Reuse it by putting it
+  in the manifest's depends and extending it the Odoo way (_inherit, view inheritance); never copy its code.
+- Depend only on standard Odoo {ODOO_SERIES} modules, modules in repo/, and the OCA modules listed above. Gate 2 fails
+  any other dependency, and installs these OCA modules with yours (same commit as above).
+- The OCA folders are reference code: never change them.
+{propose}
+{("- Not usable here (their Python packages are not in the runner image): modules that need " + ", ".join(python) + ".") if python else ""}{catalogue}
+"""
 
     # ------------------------------------------------------------ the agent
 
@@ -311,9 +474,17 @@ Prints JSON; every check must be ok.
         if notes:
             parts.append("## Notes from the approver (follow them)\n\n" + "\n".join(
                 f"- {n.get('gate')} ({n.get('outcome')}), {n.get('decided_by', '')}: {n.get('note', '')}" for n in notes))
+        decided = [d for d in inp.get("oca_decisions") or [] if isinstance(d, dict) and d.get("repo")]
+        if decided:
+            parts.append("## OCA repositories decided at Gate 1 (follow them)\n\n" + "\n".join(
+                f"- OCA/{d['repo']}: " + (
+                    f"added to the client's OCA repositories by {d.get('decided_by') or 'the approver'}. You may depend "
+                    f"on its modules ({', '.join(d.get('modules') or []) or 'see CLAUDE.md'})." if d.get("added") else
+                    f"not approved by {d.get('decided_by') or 'the approver'}. Do not depend on it: build what is needed "
+                    "inside the module, as the spec's fallback says.") for d in decided))
         return ("\n\n" + "\n\n".join(parts)) if parts else ""
 
-    def agent(job, stage, prompt, resume=None):
+    def agent(job, stage, prompt, resume=None, oca=()):
         """One headless Claude Code call. Returns (structured answer, session id, cost)."""
         r = job["request"]
         problems = stage_settings_errors()
@@ -321,7 +492,7 @@ Prints JSON; every check must be ok.
             raise AgentFailed("The runner's model settings are wrong: " + "; ".join(problems), False)
         auth, kind = h.claude_auth()
         env = {**h.base_env(), **auth, **check_env()}
-        argv = claude_argv(stage, prompt, instructions(r["category"], "system"), kind, resume)
+        argv = claude_argv(stage, prompt, instructions(r["category"], "system"), kind, resume, oca)
         timeout = max(300, h.stage_timeout_seconds(r) - SECONDS_KEPT_FOR_RUNNER)
         h.log("agent_started", request_id=r["request_id"], stage=stage, resume=bool(resume),
               budget_usd=STAGE_BUDGET_USD[stage], model=STAGE_MODEL[stage], effort=STAGE_EFFORT[stage])
@@ -340,7 +511,7 @@ Prints JSON; every check must be ok.
             text = str(reply.get("result") or reply.get("subtype") or err.strip()[-300:])
             if resume and "no conversation found" in text.lower():
                 h.log("agent_session_missing", request_id=r["request_id"], session=resume)
-                return agent(job, stage, prompt, resume=None)
+                return agent(job, stage, prompt, resume=None, oca=oca)
             status = reply.get("api_error_status")
             retryable = status in (429, 500, 502, 503, 504, 529) or "overloaded" in text.lower()
             if reply.get("subtype") == "error_max_budget_usd":
@@ -383,7 +554,25 @@ Prints JSON; every check must be ok.
             data = json.loads(out.strip().splitlines()[-1])
         except (ValueError, IndexError):
             raise h.StageError(f"The Gate 2 checks did not run: {(err or out).strip()[-400:]}")
+        f["oca_used"] = (data.get("oca") or {}).get("dependencies") or []
         return data["checks"], data.get("files_changed", [])
+
+    def oca_details(f):
+        """The OCA modules the change depends on (from the judged Gate 2 run), for the result and the pull request."""
+        deps = [{k: str(d.get(k, "")) if k != "direct" else bool(d.get(k)) for k in ("module", "repo", "commit", "license", "direct")}
+                for d in f.get("oca_used") or []]
+        return {"oca_dependencies": deps[:200]} if deps else {}
+
+    def oca_markdown(f):
+        deps = f.get("oca_used") or []
+        if not deps:
+            return ""
+        rows = "\n".join(f"| `{d['module']}` | OCA/{d['repo']} | `{d.get('commit', '')[:12]}` | {d.get('license') or '?'}"
+                         f"{' (check the licence terms)' if str(d.get('license', '')).startswith('AGPL') else ''} | "
+                         f"{'direct' if d.get('direct') else 'needed by another dependency'} |" for d in deps)
+        return ("## OCA dependencies\n\nProduction must have these OCA modules installed from the same commits before this "
+                "module is installed.\n\n| Module | Repository | Commit | Licence | How |\n|---|---|---|---|---|\n"
+                + rows + "\n\n")
 
     def commit_and_push(job, f, message):
         """Commits every change in the repo to the run branch and pushes it. Returns the commit, or None."""
@@ -425,7 +614,7 @@ Prints JSON; every check must be ok.
             with open(path, encoding="utf-8") as fh:
                 ts = fh.read()
         body = (f"**Run {r['run_id']}** · {r['project']} · client {r['client']} · category {r['category']}\n\n"
-                f"{summary}\n\n## Gate 2: automated checks\n\n{checks_table(checks)}\n\n"
+                f"{summary}\n\n## Gate 2: automated checks\n\n{checks_table(checks)}\n\n{oca_markdown(f)}"
                 f"## AI review\n\n{review_report or 'No findings.'}\n\n"
                 f"<details><summary>Technical specification (approved at Gate 1)</summary>\n\n{ts[:40000]}\n\n</details>\n\n"
                 "---\nOpened by the code-automation runner. Review here: **Merge** or **Request changes** decides "
@@ -455,6 +644,8 @@ Prints JSON; every check must be ok.
                 result = h.failure("stage_error", str(e), e.retryable)
                 result.update(cost_usd=e.cost, session_id=e.session)
                 return result
+            except OcaUnavailable as e:
+                return h.failure("stage_error", str(e), e.retryable)
             except h.GitHubNotSetUp as e:
                 raise h.StageError(f"The GitHub App is not set up on this runner: {e}")
             except h.GitHubError as e:
@@ -468,7 +659,8 @@ Prints JSON; every check must be ok.
         git(job, f["repo"], "checkout", "-q", "--detach", f"origin/{f['base']}")     # the base branch as it is now
         st = state(f["ws"])
         resume = st.get("sessions", {}).get("analyse") if (inp.get("answers") or inp.get("feedback")) else None
-        answer, session, cost = agent(job, "analyse", instructions(r["category"], "analyse") + from_people(inp), resume)
+        answer, session, cost = agent(job, "analyse", instructions(r["category"], "analyse") + from_people(inp), resume,
+                                      f["oca"])
         state(f["ws"], sessions={**st.get("sessions", {}), "analyse": session})
         if answer["status"] == "needs_input":
             return asked(answer, session, cost)
@@ -481,8 +673,11 @@ Prints JSON; every check must be ok.
             fh.write(draft)
         state(f["ws"], module=module)
         category = answer.get("category") or {}
+        proposals = verify_proposals(job, answer.get("oca_proposals") or [], f["oca"])
+        oca = ({"oca": {"repos": [{"repo": n, "commit": e.get("commit", "")} for n, e in f["oca_library"].items()],
+                        "proposals": proposals}} if f["oca"] or proposals else {})
         return {"status": "done", "summary": answer["summary"], "session_id": session, "cost_usd": cost,
-                "details": {"module": module, "ts_draft": draft[:400000],
+                "details": {**oca, "module": module, "ts_draft": draft[:400000],
                             "acceptance_criteria": [str(a) for a in answer.get("acceptance_criteria") or []][:100],
                             "documents": [{k: d.get(k) for k in ("kind", "name", "bytes", "sha256")}
                                           for d in r.get("documents") or []],
@@ -509,7 +704,8 @@ Prints JSON; every check must be ok.
         resume = st.get("sessions", {}).get("build") or inp.get("resume_session")
         attempt = st.get("builds", 0) + 1
         state(f["ws"], builds=attempt)
-        answer, session, cost = agent(job, "build", instructions(r["category"], "build") + from_people(inp), resume)
+        answer, session, cost = agent(job, "build", instructions(r["category"], "build") + from_people(inp), resume,
+                                      f["oca"])
         state(f["ws"], sessions={**st.get("sessions", {}), "build": session})
         if answer["status"] == "needs_input":
             return asked(answer, session, cost)
@@ -523,7 +719,7 @@ Prints JSON; every check must be ok.
         result = {"status": "done" if passed else "failed", "summary": answer["summary"][:4000], "branch": f["branch"],
                   "commit": commit, "files_changed": files[:500], "checks": checks, "session_id": session,
                   "cost_usd": cost, "report": (answer.get("report") or "")[:100000] or None,
-                  "details": {"module": f["module"], "attempt": attempt}}
+                  "details": {"module": f["module"], "attempt": attempt, **oca_details(f)}}
         if not passed:
             failing = ", ".join(k for k, c in checks.items() if not c["ok"])
             result["error"] = {"code": "stage_error", "retryable": False,
@@ -535,7 +731,8 @@ Prints JSON; every check must be ok.
         inp = r.get("input") or {}
         f = prepare(job, {"contents": "write", "pull_requests": "write"})
         checkout_run_branch(job, f, create=False)
-        answer, session, cost = agent(job, "review", instructions(r["category"], "review") + from_people(inp))
+        answer, session, cost = agent(job, "review", instructions(r["category"], "review") + from_people(inp),
+                                      oca=f["oca"])
         if answer["status"] == "needs_input":
             return asked(answer, session, cost)
         report = (answer.get("report") or "").strip()
@@ -560,14 +757,15 @@ Prints JSON; every check must be ok.
         return {"status": "done", "summary": f"{answer['summary']} {done}Pull request #{pr['number']} is open."[:4000],
                 "branch": f["branch"], "commit": git(job, f["repo"], "rev-parse", "HEAD"), "pull_request": pr,
                 "files_changed": changed_files(job, f)[:500], "report": report[:100000] or None,
-                "session_id": session, "cost_usd": cost}
+                "session_id": session, "cost_usd": cost, **({"details": oca_details(f)} if oca_details(f) else {})}
 
     def retro(job):
         r = job["request"]
         inp = r.get("input") or {}
         f = prepare(job, {"contents": "read"})
         git(job, f["repo"], "checkout", "-q", "--detach", f"origin/{f['base']}")
-        answer, session, cost = agent(job, "retro", instructions(r["category"], "retro") + from_people(inp))
+        answer, session, cost = agent(job, "retro", instructions(r["category"], "retro") + from_people(inp),
+                                      oca=f["oca"])
         if answer["status"] == "needs_input":
             return asked(answer, session, cost)
         seen, candidates = set(), []

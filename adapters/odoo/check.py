@@ -11,7 +11,10 @@ agent has finished, and that run is the one Gate 2 judges.
 Checks (framework, "Gate 2 checks for Odoo"):
   manifest        the module folder has a valid __manifest__.py for this Odoo version (version, license, depends)
   lint            every Python file compiles; every XML and CSV data file parses
-  install         the module installs in a fresh, throwaway database
+  dependencies    every module it depends on (and theirs, all the way down) is a standard Odoo module, a module of the
+                  client's repository, or a module of one of the client's OCA repositories, installable on this
+                  series, with the Python packages it needs installed
+  install         the module installs in a fresh, throwaway database (with the client's OCA modules it depends on)
   tests           the module's own tests run and pass (at least one test)
   coverage        80% or more of the module's Python code runs during the tests (tests and manifest excluded)
   outside_module  no file outside the module folder changed
@@ -24,10 +27,17 @@ the environment (PGPASSWORD), never from the command line.
 Where it runs: installing the module executes code the agent wrote, so with ODOO_CHECK_URL set (the runner), this
 script only forwards its arguments to the Gate 2 sandbox (runner/check_server.py, a container with no secrets and no
 internet) and prints its answer. Without it the checks run here, with a minimal environment for Odoo.
+
+OCA: the client's OCA repositories come from oca.json in the run's workspace (the working directory), which the runner
+writes before every stage and the agent cannot change: {"library": "/refs/oca-20.0", "repos": ["partner-contact"]}.
+The repositories the module's dependencies come from are added to the addons path; coverage and outside_module still
+judge only the module itself. Without oca.json (or with no repos) the checks are exactly those of a client without OCA.
+The output then also has "oca": {"repos": {repo: commit}, "dependencies": [{module, repo, commit, license, direct}]}.
 """
 import argparse
 import ast
 import csv
+import fcntl
 import json
 import os
 import re
@@ -46,6 +56,10 @@ COVERAGE_NEEDED = int(os.environ.get("COVERAGE_NEEDED", "80"))
 INSTALL_TIMEOUT = int(os.environ.get("CHECK_INSTALL_TIMEOUT", "1500"))
 LICENSES = {"LGPL-3", "AGPL-3", "GPL-2", "GPL-2 or later", "GPL-3", "GPL-3 or later", "OEEL-1", "OPL-1",
             "Other OSI approved licence", "Other proprietary"}
+# Where an OCA library may be: the shared one (/refs), or a test library inside a run folder (/work).
+OCA_ROOTS = ("/refs/", "/work/")
+REPO_NAME = re.compile(r"^[a-z0-9][a-z0-9._-]{0,99}$")
+LOCK_WAIT = int(os.environ.get("CHECK_LOCK_WAIT", "600"))
 
 
 def check(ok, summary):
@@ -113,6 +127,190 @@ def lint_check(path, manifest):
     return check(True, f"{files} files: Python compiles, XML and CSV parse, every manifest data file exists")
 
 
+def read_manifest_dict(path):
+    try:
+        with open(os.path.join(path, "__manifest__.py"), encoding="utf-8") as f:
+            data = ast.literal_eval(f.read())
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError, SyntaxError):
+        return None
+
+
+def modules_in(folder):
+    """{module: manifest} of the module folders directly inside an addons folder."""
+    out = {}
+    try:
+        names = sorted(os.listdir(folder))
+    except OSError:
+        return out
+    for name in names:
+        full = os.path.join(folder, name)
+        if name.startswith(".") or name == "setup" or not os.path.isdir(full):
+            continue
+        data = read_manifest_dict(full)
+        if data is not None:
+            out[name] = data
+    return out
+
+
+def oca_setup(cwd):
+    """The client's OCA repositories for this run (oca.json, written by the runner), as
+    {"library", "repos": {name: path}, "commits": {name: commit}, "others": {module: repo}, "problems": [...]}."""
+    setup = {"library": "", "repos": {}, "commits": {}, "others": {}, "problems": []}
+    path = os.path.join(cwd, "oca.json")
+    if not os.path.isfile(path):
+        return setup
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        names = [str(n) for n in data.get("repos") or []]
+        lib = os.path.realpath(str(data["library"])) if data.get("library") else ""
+    except (OSError, ValueError, AttributeError):
+        setup["problems"].append("oca.json in the run's workspace cannot be read")
+        return setup
+    if not (os.path.isabs(lib) and any((lib + "/").startswith(root) for root in OCA_ROOTS) and os.path.isdir(lib)):
+        if names:
+            setup["problems"].append(f"the OCA library {lib or '(none)'} is not available to the checks")
+        return setup                     # no OCA client and no library: checks exactly as before
+    setup["library"] = lib
+    try:
+        with open(os.path.join(lib, "manifest.json"), encoding="utf-8") as f:
+            manifest = json.load(f).get("repos", {})
+    except (OSError, ValueError, AttributeError):
+        manifest = {}
+    for name in names:
+        full = os.path.join(lib, name)
+        if not REPO_NAME.match(name) or ".." in name:
+            setup["problems"].append(f"{name!r} is not an OCA repository name")
+        elif not os.path.isdir(full):
+            setup["problems"].append(f"OCA repository {name} is on the client's list but not in the OCA library yet")
+        else:
+            setup["repos"][name] = full
+            setup["commits"][name] = str((manifest.get(name) or {}).get("commit") or "")
+    # modules of other OCA repositories in the library: only to say where a missing module could come from
+    try:
+        for other in sorted(os.listdir(lib)):
+            if other not in setup["repos"] and not other.startswith(".") and os.path.isdir(os.path.join(lib, other)):
+                for module in modules_in(os.path.join(lib, other)):
+                    setup["others"].setdefault(module, other)
+    except OSError:
+        pass
+    return setup
+
+
+def python_missing(requirements):
+    """The pip requirements (external_dependencies python) whose package is not installed here."""
+    import importlib.metadata
+    import importlib.util
+    missing = []
+    for spec in requirements:
+        name = (re.match(r"\s*([A-Za-z0-9][A-Za-z0-9._-]*)", str(spec)) or [None, str(spec)])[1]
+        try:
+            importlib.metadata.distribution(name)
+            continue
+        except importlib.metadata.PackageNotFoundError:
+            pass
+        try:
+            if importlib.util.find_spec(name.replace("-", "_")) is not None:
+                continue
+        except (ImportError, ValueError):
+            pass
+        missing.append(str(spec))
+    return missing
+
+
+def dependency_check(repo, module, manifest, oca):
+    """Every module the module depends on, all the way down, resolved the way the install's addons path finds it:
+    standard Odoo, the client's repository, the client's OCA repositories. Returns (check, OCA facts, OCA paths)."""
+    facts = {"repos": dict(oca["commits"]), "dependencies": []}
+    index = {}
+    for name, data in modules_in(ODOO_ADDONS).items():
+        index[name] = {"source": "odoo", "data": data}
+    for name, data in modules_in(repo).items():
+        index.setdefault(name, {"source": "repo", "data": data})
+    for repo_name, path in oca["repos"].items():
+        for name, data in modules_in(path).items():
+            index.setdefault(name, {"source": "oca", "repo": repo_name, "path": path, "data": data})
+    if oca["problems"]:
+        return check(False, "; ".join(oca["problems"])), facts, []
+    client_oca = ", ".join(oca["repos"]) or "none"
+    problems, used, seen = [], {}, set()
+    todo = [(str(d), []) for d in manifest.get("depends", []) if isinstance(d, str)]
+    python = list((manifest.get("external_dependencies") or {}).get("python", []))
+    py_owner = {str(p): module for p in python}
+    while todo:
+        name, via = todo.pop(0)
+        if name in seen or name == module:
+            continue
+        seen.add(name)
+        where = index.get(name)
+        chain = f" (needed by {' → '.join(via)})" if via else ""
+        if where is None:
+            other = oca["others"].get(name)
+            if other:
+                problems.append(f"{name}{chain} is in OCA repository {other}, which is not one of this client's OCA "
+                                f"repositories ({client_oca}). Do not depend on it: build what is needed inside "
+                                f"{module}, or propose {other} at Gate 1")
+            else:
+                problems.append(f"{name}{chain} is not a standard Odoo {ODOO_SERIES} module, not in the client's "
+                                f"repository and not in the client's OCA repositories ({client_oca})")
+            continue
+        data = where["data"]
+        if data.get("installable", True) is False:
+            src = f"OCA {where['repo']}" if where["source"] == "oca" else where["source"]
+            problems.append(f"{name}{chain} ({src}) is marked not installable on {ODOO_SERIES} (not ported yet)")
+            continue
+        if where["source"] == "odoo":
+            continue
+        for p in (data.get("external_dependencies") or {}).get("python", []):
+            python.append(p)
+            py_owner.setdefault(str(p), name)
+        if where["source"] == "oca":
+            used[name] = {"module": name, "repo": where["repo"], "commit": oca["commits"].get(where["repo"], ""),
+                          "license": str(data.get("license", "")), "direct": not via}
+        todo += [(str(d), via + [name]) for d in data.get("depends", []) if isinstance(d, str)]
+    for spec in python_missing(python):
+        problems.append(f"{py_owner.get(spec, module)} needs the Python package {spec}, which the runner image does "
+                        "not have (add it to the image and to production first, or choose another module)")
+    facts["dependencies"] = sorted(used.values(), key=lambda d: (not d["direct"], d["repo"], d["module"]))
+    paths = sorted({oca["repos"][d["repo"]] for d in used.values()}, key=list(oca["repos"].values()).index)
+    if problems:
+        return check(False, f"{len(problems)} problem(s): " + "; ".join(problems[:6])), facts, paths
+    from_oca = sorted({d["repo"] for d in used.values()})
+    if not seen:
+        return check(True, "no dependencies"), facts, paths
+    if from_oca:
+        return check(True, f"{len(seen)} module(s) resolved; {len(used)} from OCA ({', '.join(from_oca)}), the rest "
+                           "standard Odoo or the client's repository"), facts, paths
+    return check(True, f"{len(seen)} module(s) resolved: standard Odoo or the client's repository"), facts, paths
+
+
+class LibraryLock:
+    """Holds the OCA library's lock shared while Odoo reads it, so an update never swaps files under an install."""
+
+    def __init__(self, library, wanted):
+        self.path = os.path.join(library, ".lock") if library and wanted else ""
+        self.fd = None
+
+    def __enter__(self):
+        if self.path and os.path.exists(self.path):
+            self.fd = os.open(self.path, os.O_RDONLY)
+            end = time.monotonic() + LOCK_WAIT
+            while True:
+                try:
+                    fcntl.flock(self.fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() > end:
+                        break                        # an update is stuck: install anyway rather than fail Gate 2
+                    time.sleep(1)
+        return self
+
+    def __exit__(self, *exc):
+        if self.fd is not None:
+            os.close(self.fd)
+
+
 def drop_database(name):
     try:
         import psycopg2
@@ -125,8 +323,9 @@ def drop_database(name):
         print(f"note: could not drop database {name}: {e}", file=sys.stderr)
 
 
-def install_and_test(repo, module, workdir, log_path):
-    """Installs the module with its tests in a fresh database under coverage. Returns three checks."""
+def install_and_test(repo, module, workdir, log_path, oca_paths=(), library=""):
+    """Installs the module with its tests in a fresh database under coverage. Returns three checks. oca_paths: the
+    client's OCA repositories the module's dependencies come from (on the addons path; never measured)."""
     db = f"ca_{re.sub(r'[^a-z0-9]', '_', module.lower())[:30]}_{uuid.uuid4().hex[:8]}"
     data_dir = os.path.join(workdir, f".odoo-data-{db}")
     cov_file = os.path.join(workdir, f".coverage-{db}")
@@ -134,13 +333,14 @@ def install_and_test(repo, module, workdir, log_path):
     cmd = ["coverage", "run", f"--data-file={cov_file}", f"--source={module_path}",
            f"--omit={module_path}/tests/*,{module_path}/__manifest__.py",
            "/usr/bin/odoo", "server", "-c", "/dev/null", "-d", db, f"--db_host={DB_HOST}", f"--db_user={DB_USER}",
-           f"--addons-path={os.path.abspath(repo)},{ODOO_ADDONS}", f"--data-dir={data_dir}",
+           f"--addons-path={','.join([os.path.abspath(repo), *oca_paths, ODOO_ADDONS])}", f"--data-dir={data_dir}",
            "-i", module, "--test-enable", f"--test-tags=/{module}", "--stop-after-init", "--no-http",
            "--log-level=info", "--max-cron-threads=0"]
     started = time.monotonic()
     env = {k: os.environ[k] for k in ("PATH", "HOME", "LANG", "LC_ALL", "TZ", "PGPASSWORD") if k in os.environ}
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=INSTALL_TIMEOUT, env=env)
+        with LibraryLock(library, bool(oca_paths)):
+            p = subprocess.run(cmd, capture_output=True, text=True, timeout=INSTALL_TIMEOUT, env=env)
         log, code = p.stdout + p.stderr, p.returncode
     except subprocess.TimeoutExpired as e:
         out = lambda v: v.decode(errors="replace") if isinstance(v, bytes) else (v or "")
@@ -266,18 +466,27 @@ def main():
     checks = {}
     checks["manifest"], manifest = manifest_check(path)
     checks["lint"] = lint_check(path, manifest) if os.path.isdir(path) else check(False, "no module folder")
+    oca = oca_setup(os.getcwd())
+    oca_facts, oca_paths = {"repos": dict(oca["commits"]), "dependencies": []}, []
+    if checks["manifest"]["ok"]:
+        checks["dependencies"], oca_facts, oca_paths = dependency_check(o.repo, o.module, manifest, oca)
+    else:
+        checks["dependencies"] = check(False, "not run: fix the manifest first")
     if o.skip_install:
         pass
-    elif checks["manifest"]["ok"] and checks["lint"]["ok"]:
+    elif checks["manifest"]["ok"] and checks["lint"]["ok"] and checks["dependencies"]["ok"]:
         checks["install"], checks["tests"], checks["coverage"] = install_and_test(
-            o.repo, o.module, os.path.dirname(os.path.abspath(o.report)) if o.report else os.getcwd(), o.report)
+            o.repo, o.module, os.path.dirname(os.path.abspath(o.report)) if o.report else os.getcwd(), o.report,
+            oca_paths, oca["library"])
     else:
+        first = "the dependencies" if checks["manifest"]["ok"] and checks["lint"]["ok"] else "the manifest and lint problems"
         for name in ("install", "tests", "coverage"):
-            checks[name] = check(False, "not run: fix the manifest and lint problems first")
+            checks[name] = check(False, f"not run: fix {first} first")
     checks["outside_module"], changed = outside_check(o.repo, o.module, o.base)
     checks["ac_tests"] = ac_check(path, o.ts)
     ok = all(c["ok"] for c in checks.values())
-    print(json.dumps({"module": o.module, "ok": ok, "checks": checks, "files_changed": changed}, ensure_ascii=False))
+    print(json.dumps({"module": o.module, "ok": ok, "checks": checks, "files_changed": changed, "oca": oca_facts},
+                     ensure_ascii=False))
     return 0 if ok else 1
 
 

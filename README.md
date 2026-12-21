@@ -11,7 +11,7 @@ n8n runs the process, Claude Code does the engineering in a Docker "runner", and
 2. **Analyse:** the agent checks the spec and asks questions; the approver answers them by email.
 3. **Gate 1 (human):** approve the technical spec and acceptance criteria, or reject it with what must change, and confirm the category (the requester's choice, or the agent's suggestion when the requester was not sure).
 4. **Build:** failing tests first, then code until they pass.
-5. **Gate 2 (automatic):** lint, install, tests, coverage, no core changes.
+5. **Gate 2 (automatic):** lint, dependencies, install, tests, coverage, no core changes.
 6. **Review:** a second agent reviews the change and opens a pull request.
 7. **Gate 3 (human, in GitHub):** a developer reviews and merges the pull request; GitHub tells n8n.
 8. **Gate 4 (human):** UAT result and release sign-off (can be switched off).
@@ -19,6 +19,25 @@ n8n runs the process, Claude Code does the engineering in a Docker "runner", and
 10. **Gate 5 (human):** the curator keeps, edits or rejects each lesson; the kept ones go to the client's memory repo.
 
 Every step is recorded in n8n data tables (`ca_runs`, `ca_run_events`, `ca_memory_decisions`). See `n8n/README.md`.
+
+## OCA modules
+
+[OCA](https://github.com/OCA) publishes free Odoo modules. The framework uses them in two separate ways:
+
+- **Reference (read).** One shared, read-only copy of OCA repositories on the `20.0` branch, at `/refs/oca-20.0/<repo>/`
+  (Docker volume `refs`), with `manifest.json` naming the commit of each. The `oca-sync` service is the only one that
+  writes it: at start-up, when a client or a Gate 1 decision needs a new repository, and every Monday (CA – scheduler).
+  Python packages that OCA modules need are reported, never installed.
+- **Dependency (install).** Each client lists the OCA repositories it runs in production (`oca_repos` in `ca_clients`).
+  The agent may read only those, and the client's modules may depend only on standard Odoo, the client's own repository
+  and those OCA modules. Gate 2 installs them with the module and fails any other dependency with a clear message.
+
+**Adding OCA repositories for a client:** on the *Add a client* form, or later with the *Change a client's OCA
+repositories* form (admins; the API action `set_oca`). Each repository is checked on GitHub (it exists under OCA and
+has a `20.0` branch) before it is saved, and the library fetches it at once. During a run the agent may also propose a
+repository the client does not run; the approver decides at Gate 1 (*Add to the client* or *Do not add*). A client
+without OCA repositories works exactly as before. Paths are per Odoo version, so another version can be added the same
+way. Details: `runner/README.md` ("OCA") and `n8n/README.md` ("OCA").
 
 ## Repository layout
 
@@ -37,7 +56,7 @@ Every step is recorded in n8n data tables (`ca_runs`, `ca_run_events`, `ca_memor
 
 | File | Purpose |
 |---|---|
-| `docker-compose.yml` | The server stack. Identical on the laptop. |
+| `docker-compose.yml` | The server stack (runner, Gate 2 sandbox, test database, egress proxy, OCA library). Identical on the laptop. |
 | `docker-compose.local.yml` | The few laptop-only differences, layered on top |
 
 Coming later: `evals/` (test set).

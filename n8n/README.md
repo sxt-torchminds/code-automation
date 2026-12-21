@@ -9,8 +9,8 @@ end to end by a script. The n8n instance itself is the existing `n8n-compose` st
 | **CA – code run** | Workflow A | One execution per run, from intake to the end: stages, gates, record, emails |
 | **CA – decision** | gate forms | The decision pages behind the gate emails; checks each answer and wakes the run |
 | **CA – GitHub events** | Workflow B | Gate 3 from GitHub: the GitHub App reports every client repo's pull request events to one signed address; merged, changes requested or closed wakes the run by itself |
-| **CA – clients** | client register | The Add a client form (admins) and the clients API: checks the GitHub App can reach the client's repos, registers the client, puts it on the intake form |
-| **CA – scheduler** | reminders | Every 15 minutes: reminds people about gates waiting longer than `reminder_hours` |
+| **CA – clients** | client register | The Add a client and Change OCA repositories forms (admins) and the clients API: checks the GitHub App can reach the client's repos and that its OCA repositories exist for its Odoo version, registers the client, puts it on the intake form |
+| **CA – scheduler** | reminders, OCA library | Every 15 minutes: reminds people about gates waiting longer than `reminder_hours`. Every Monday at 03:00: updates the OCA library and emails the admins about any repository that needs attention |
 | **CA – error alert** | alerting | When any CA workflow crashes: closes the affected run in the record and emails the team |
 | CA – ping | connection test | n8n to runner and back, no AI (`workflows/ca-ping.json`, imported by hand) |
 
@@ -23,7 +23,7 @@ The same design is generated in two layouts, which can run side by side on one n
 | | `split` (standard) | `single` (for comparison) |
 |---|---|---|
 | Workflows | the six above | **CA – all-in-one**: the same six parts as labelled sections of one canvas (122 nodes) |
-| Web addresses | `/form/ca-new-run`, `/form/ca-add-client`, `/webhook/ca/...` | `/form/ca-all-new-run`, `/form/ca-all-add-client`, `/webhook/ca-all/...` |
+| Web addresses | `/form/ca-new-run`, `/form/ca-add-client`, `/form/ca-client-oca`, `/webhook/ca/...` | `/form/ca-all-new-run`, `/form/ca-all-add-client`, `/form/ca-all-client-oca`, `/webhook/ca-all/...` |
 | Error alert | a separate workflow, so it still works when a run workflow is broken | an Error Trigger inside the same workflow (n8n runs it when that workflow fails) |
 | Releasing a change | per part: a new reminder text does not touch running runs | everything at once, so not while any run waits at a gate |
 | Execution list | one kind of execution per list | runs, page views, GitHub events, clients added and the 15-minute checks in one list |
@@ -111,10 +111,10 @@ result of an earlier attempt is recognised and ignored.
 | `ca_run_events` | event: run started, stage sent, stage result, gate opened, gate decided, gate expired, reminder sent, cost limit raised, document saved / not saved (Google Drive), GitHub event ignored / caught up / check failed, run finished | appended, never changed |
 | `ca_memory_decisions` | lesson decided at Gate 5: kept / kept, edited / rejected, original and final wording, levels, curator | appended |
 | `ca_settings` | the one settings row | by people |
-| `ca_clients` | client: short name, name, code repo, memory repo, default branch, Odoo version and edition, active, who added or changed it and when | by CA – clients; by people for small edits |
+| `ca_clients` | client: short name, name, code repo, memory repo, default branch, Odoo version and edition, OCA repositories (`oca_repos`, comma-separated), active, who added or changed it and when | by CA – clients, and by CA – code run when Gate 1 adds an OCA repository; by people for small edits |
 
 `ca_runs` holds the status, stage, rounds, one column per gate (every decision, oldest first, with who, when and the
-comment, and at Gate 1 the draft version it judged), the Gate 2 checks, branch, commit, pull request, files changed, agent session, cost (total, per stage, the run's limit), agent minutes, the open gate, the run's Google Drive folder, and links to the n8n
+comment, and at Gate 1 the draft version it judged), the Gate 2 checks, branch, commit, pull request, files changed, the client's OCA repositories and the OCA modules the change depends on (`oca_repos`, `oca_dependencies`), agent session, cost (total, per stage, the run's limit), agent minutes, the open gate, the run's Google Drive folder, and links to the n8n
 execution. Together with `ca_run_events` it gives the framework's metrics: approvals at first submission, rounds,
 time to decision, UAT defects, cost per run, lessons kept.
 
@@ -212,8 +212,9 @@ GitHub App (README, "GitHub App") is installed on the client's code repository a
 secret is entered anywhere: GitHub access is the app's, with a token limited to the run's repositories each time.
 
 **People:** the **Add a client** form (`/form/ca-add-client`, n8n login, only `admin_emails`): client name, short name,
-code repository, memory repository, default branch (optional, `main`), Odoo version, edition. The page then says
-"Client added" or lists every problem.
+code repository, memory repository, default branch (optional, `main`), Odoo version, edition, and the OCA repositories
+the client runs in production (optional). The page then says "Client added" or lists every problem. The **Change OCA
+repositories** form (`/form/ca-client-oca`, same people) replaces a client's OCA list.
 
 **Systems:** `POST <n8n>/webhook/ca/clients` with header `X-CA-Admin-Token` (value in `secrets/ca_admin_token`):
 
@@ -231,6 +232,12 @@ code repository, memory repository, default branch (optional, `main`), Odoo vers
 | `422` | The GitHub App cannot reach a repo: not installed, a missing permission, an archived repo, or no such branch |
 | `502` / `503` | GitHub could not be asked (unreachable), or the GitHub App is not set up on the runner yet |
 
+`"oca_repos"` (optional, Odoo 20.0 clients) is a list or comma-separated text of OCA repositories, by name
+(`partner-contact`), `OCA/partner-contact` or GitHub address. `{"action": "set_oca", "client": "acme", "oca_repos":
+"partner-contact, server-ux"}` replaces the list (`200`; an empty list removes them all). Each repository is checked on
+GitHub before it is saved (it exists under OCA and has a `20.0` branch; `422` with the reason otherwise), the OCA
+library fetches it at once, and the admins get an email with the list before and after.
+
 `{"action": "deactivate", "client": "acme"}` takes a client off the intake form and refuses new runs for it (`200`);
 runs already started go on, and its history stays. Small edits (name, default branch, version) can be made in the table;
 for another repository, deactivate the client and add it again under a new short name.
@@ -242,6 +249,28 @@ the admins get a confirmation email. The intake form's list is also rewritten fr
 
 Upgrading from `config/clients.json`: the first deploy copies its clients into `ca_clients` (repositories only; the
 GitHub App replaces their tokens, so revoke those once the app is installed).
+
+## OCA
+
+How OCA modules fit in is described in the root README ("OCA modules"); the runner side in `runner/README.md` ("OCA").
+In n8n:
+
+- **The client's list travels with the run.** At intake the client's `oca_repos` go into the run's profile, which
+  every stage request carries (`client_profile.oca_repos`, only when the client has some: a client without OCA sends
+  exactly the same request as before). The run's record keeps the list (`ca_runs.oca_repos`).
+- **Gate 1.** The page shows the client's OCA repositories with the commits the agent read, and any repository the
+  agent proposes, with the modules, why, the fallback if it is not added, and whether the runner found it for 20.0.
+  Each proposal found is a required choice with Approve: *Add to the client* or *Do not add* (one that was not found
+  cannot be added). An added repository is saved to the client in `ca_clients` (`changed_by` names the run), the
+  library fetches it, and the build may depend on it; a declined one reaches the build and review as a decision to
+  follow (`input.oca_decisions`). Both are logged (`oca repo added` / `oca repo declined`) and recorded in `gate1`.
+- **Gate 3 and the run report** list every OCA module the change depends on, with its repository, commit and licence
+  (`ca_runs.oca_dependencies`); the run report also lists the client's repositories and the Gate 1 proposals.
+- **Weekly sync.** CA – scheduler, every Monday at 03:00, asks the runner to update the library with every active
+  client's repositories (`POST /refs/sync`, `prune`: problems of repositories no client uses are forgotten). It emails
+  the admins ("[OCA library] Repositories need attention") only when a repository could not be synced or an OCA module
+  needs a Python package the image lacks. Run it now: `POST <n8n>/webhook/ca/admin/oca-sync` with `X-CA-Token`
+  (`{"simulate": true}` in tests).
 
 ## Run report
 
@@ -369,7 +398,7 @@ record through the n8n API. The runner's GitHub App code has its own unit tests 
 
 | Scenario | Proves |
 |---|---|
-| `form` | The generated forms: no base branch field, run mode on the laptop form only, "Project name"; the Add a client form needs a login and asks for no secret; the deployed intake form lists exactly the active clients; the API's own base branch is used |
+| `form` | The generated forms: no base branch field, run mode on the laptop form only, "Project name"; the Add a client form (with its OCA field) and the Change OCA repositories form need a login and ask for no secret; the deployed intake form lists exactly the active clients; the API's own base branch is used |
 | `clients` | Admin token required; every bad field listed; duplicate name or repo refused; a repo the app cannot reach refused; a new client is saved, put on the intake form, confirmed by email, and starts runs from its own branch with its own profile; deactivated, it is off the form and refused (GitHub check simulated) |
 | `category` | "Not sure": analyse suggests the category, Gate 1 shows why and preselects it, the approver changes it, the build gets the confirmed one; a chosen category the agent agrees with is a fact, not a field; one it disputes is asked, the requester's preselected |
 | `happy` | Every gate by its page, Gate 4 released, a lesson kept with edited wording; record, events, memory decisions, closing email with the run report summary and the full report attached (every section), cost per stage in the record; the FS file reaches the runner byte for byte (SHA-256) |
@@ -391,12 +420,17 @@ record through the n8n API. The runner's GitHub App code has its own unit tests 
 | `reminders` | One reminder after `reminder_hours`, at most one a day, logged, link works |
 | `priority` | With the runner busy, a high-priority stage that arrived later starts before a waiting low-priority one |
 | `expiry` | An unanswered gate: the link says expired and the run closes as expired |
+| `oca_client` | A client's OCA list: bad names and OCA on another Odoo version refused (400); a repository with no 20.0 branch refused with the reason (422) and nothing saved; names cleaned (`OCA/x`, GitHub address, duplicates); saved, in the confirmation email with each check; in every stage request and the run's record; Gate 1 lists it and asks nothing; Gate 3 and the run report list the OCA dependencies; `set_oca` changes it (checked, emailed before and after), refuses an unported one, 404 for an unknown client, empties it, after which runs send no OCA list |
+| `oca_gate1` | The agent proposes OCA repositories: Gate 1 shows them, only the one found for 20.0 can be added, Approve without the choice is refused; *Do not add* reaches build as a decision, leaves the client unchanged and is logged; *Add to the client* saves it to the client (named after the run), reaches build and review, is logged and in the run report; the next run starts with it and is not asked again |
+| `oca_sync` | The weekly OCA sync run now: a repository a client uses that cannot be synced is emailed to the admins with the reason; nothing to report sends nothing; the webhook needs its token |
 | `drive` | Drive on without a folder ID, and with Google refusing: the gate still goes out, says why there is no copy, logs it, no attachment; the closing email says the same for the run report and attaches it as a web page. With `CA_DRIVE_ROOT` set and the credential connected: the draft is saved, linked, attached as Word (v1, then v2), the folder is kept and the decision names the Drive revision |
 
 Not covered by these tests (check by hand): the Drive success path until the Google credential is connected (then
 run `drive` with `CA_DRIVE_ROOT`), real line comments from GitHub (the runner's code for them is unit-tested), GitHub itself (a real delivery to the webhook, and the runner's checks
 against real repositories, once the GitHub App exists), a real SMTP server, the intake **form**'s file upload and the
-Add a client form while signed in (submit them yourself in a browser; the APIs behind them are covered), and
+Add a client and Change OCA repositories forms while signed in (submit them yourself in a browser; the APIs behind
+them are covered), the OCA checks against GitHub itself (simulated here; the runner's tests and a real install cover
+them), and
 CA – error alert after a real crash.
 
 ## Stopping a run by hand

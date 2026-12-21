@@ -82,7 +82,7 @@
     },
     "details": {
       "type": "object",
-      "description": "Stage-specific extra data. ping: {\"reply\": \"pong\", \"delay_seconds\": n}. analyse: {\"module\", \"ts_draft\", \"acceptance_criteria\", \"documents\": [{kind, name, bytes, sha256}], \"category\": {\"value\": \"enhancement\"|\"report\", \"reason\"} (which category the spec fits, always given; it decides it when the request says auto)}. retro: {\"ts_asbuilt\", \"release_notes\"}. remember: {\"entries\": n}. Simulated results carry \"simulated\": true."
+      "description": "Stage-specific extra data. ping: {\"reply\": \"pong\", \"delay_seconds\": n}. analyse: {\"module\", \"ts_draft\", \"acceptance_criteria\", \"documents\": [{kind, name, bytes, sha256}], \"category\": {\"value\": \"enhancement\"|\"report\", \"reason\"} (which category the spec fits, always given; it decides it when the request says auto), \"oca\": {\"repos\": [{repo, commit}], \"proposals\": [{repo, modules, reason, fallback, verified, commit, licenses, problem}]} (only when the client has OCA repositories or the agent proposes one)}. build and review: \"oca_dependencies\": [{module, repo, commit, license, direct}] (the OCA modules the change depends on, as Gate 2 installed them; only when there are some). retro: {\"ts_asbuilt\", \"release_notes\"}. remember: {\"entries\": n}. Simulated results carry \"simulated\": true."
     },
     "error": {
       "type": "object",

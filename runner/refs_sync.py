@@ -1,0 +1,381 @@
+"""
+The shared OCA library: read-only reference copies of OCA repositories, one folder per Odoo series.
+
+    /refs/oca-<series>/<repo>/          a shallow clone (--depth 1) of github.com/OCA/<repo>, branch <series>
+    /refs/oca-<series>/manifest.json    what the library holds: per repository the commit, when it was synced, its
+                                        modules (version, licence, depends, installable, Python packages) and the
+                                        Python packages it needs; per repository that could not be synced, why
+    /refs/oca-<series>/.lock            Gate 2 holds it shared while it installs; an update holds it exclusively
+
+OCA code is public, so one copy serves every client. Which OCA modules a client's code may DEPEND on is a separate,
+per-client list (ca_clients.oca_repos in n8n): this library only makes the code available to read and to install.
+
+Who runs it:
+  - the service oca-sync (python3 refs_sync.py serve): the only container that may write /refs. It holds no secret
+    and reaches GitHub through the egress proxy. The runner and the Gate 2 sandbox mount /refs read-only.
+        GET  /health                {"ok": true, ...}
+        GET  /status                the manifest
+        POST /sync                  {"repos": [...], "all": false, "wait": true}  -> the sync report
+    "all" also updates every repository already in the library; the framework's reference list (OCA_REFERENCE_REPOS)
+    is always included. One sync runs at a time; a second request waits for it.
+  - the runner imports it to read the manifest and to check repositories on GitHub (remote_branch).
+  - by hand:  python3 refs_sync.py sync partner-contact server-ux     python3 refs_sync.py status
+
+What is never done here: Python packages that OCA modules need (external_dependencies) are reported, not installed.
+A repository without a branch for the series (not ported yet) is reported, and the others go on.
+"""
+import ast
+import fcntl
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+SERIES = os.environ.get("ODOO_VERSION", "20.0")
+REFS_DIR = os.environ.get("REFS_DIR", "/refs")
+# Where OCA repositories come from. Tests point this at local git repositories (file://...).
+OCA_GIT_URL = os.environ.get("OCA_GIT_URL", "https://github.com/OCA/{repo}.git")
+REFERENCE_REPOS = os.environ.get("OCA_REFERENCE_REPOS", "")
+PORT = int(os.environ.get("REFS_SYNC_PORT", "8090"))
+GIT_TIMEOUT = int(os.environ.get("REFS_GIT_TIMEOUT", "600"))
+LOCK_WAIT = int(os.environ.get("REFS_LOCK_WAIT", "1800"))      # seconds an update waits for running Gate 2 installs
+REPO_NAME = re.compile(r"^[a-z0-9][a-z0-9._-]{0,99}$")
+NOT_MODULES = {"setup", ".git", ".github"}
+SYNC_LOCK = threading.Lock()
+
+
+def now_iso():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def log(event, **fields):
+    print(json.dumps({"ts": now_iso(), "event": event, **fields}, ensure_ascii=False), flush=True)
+
+
+def library(series=None, root=None):
+    """The folder of one series' OCA library, e.g. /refs/oca-20.0."""
+    return os.path.join(root or REFS_DIR, f"oca-{series or SERIES}")
+
+
+def repo_list(value):
+    """'partner-contact, OCA/server-ux' or a list -> ['partner-contact', 'server-ux'] (names only, lower case, no
+    duplicates, in order). Raises ValueError naming every name that is not a repository name."""
+    items = value if isinstance(value, list) else re.split(r"[,\s;]+", str(value or ""))
+    out, bad = [], []
+    for item in items:
+        name = re.sub(r"^(https?://github\.com/)?(oca/)?", "", str(item).strip().lower().rstrip("/"))
+        name = re.sub(r"\.git$", "", name)
+        if not name:
+            continue
+        if not REPO_NAME.match(name) or ".." in name:
+            bad.append(str(item)[:100])
+        elif name not in out:
+            out.append(name)
+    if bad:
+        raise ValueError(f"not an OCA repository name: {', '.join(bad)}")
+    return out
+
+
+def reference_repos():
+    try:
+        return repo_list(REFERENCE_REPOS)
+    except ValueError as e:
+        log("reference_repos_ignored", error=str(e))
+        return []
+
+
+# ---------------------------------------------------------------- reading the library
+
+def read_manifest(path=None):
+    """The library's manifest, or an empty one when nothing was synced yet."""
+    path = path or library()
+    try:
+        with open(os.path.join(path, "manifest.json"), encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            data.setdefault("repos", {})
+            data.setdefault("problems", {})
+            return data
+    except (OSError, ValueError):
+        pass
+    return {"series": SERIES, "library": path, "synced_at": None, "repos": {}, "problems": {}}
+
+
+def module_manifest(path):
+    """A module's __manifest__.py as a dictionary, or None when it is not a plain dictionary."""
+    try:
+        with open(os.path.join(path, "__manifest__.py"), encoding="utf-8") as f:
+            data = ast.literal_eval(f.read())
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError, SyntaxError):
+        return None
+
+
+def requirement_name(spec):
+    """'paramiko<4.0.0' -> 'paramiko' (the distribution name of a pip requirement)."""
+    m = re.match(r"\s*([A-Za-z0-9][A-Za-z0-9._-]*)", str(spec))
+    return m.group(1) if m else str(spec).strip()
+
+
+def python_installed(spec):
+    """Is the Python package of this requirement installed here (the runner image Gate 2 runs on)?"""
+    import importlib.metadata
+    import importlib.util
+    name = requirement_name(spec)
+    try:
+        importlib.metadata.distribution(name)
+        return True
+    except importlib.metadata.PackageNotFoundError:
+        pass
+    try:
+        return importlib.util.find_spec(name.replace("-", "_")) is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def scan_repo(path):
+    """The modules of one repository folder: {module: {name, summary, version, license, depends, installable,
+    python}}, and the Python packages they need: [{requirement, modules, installed}]."""
+    modules, packages = {}, {}
+    for name in sorted(os.listdir(path)):
+        full = os.path.join(path, name)
+        if name in NOT_MODULES or name.startswith(".") or not os.path.isdir(full):
+            continue
+        data = module_manifest(full)
+        if data is None:
+            continue
+        python = [str(p) for p in (data.get("external_dependencies") or {}).get("python", [])]
+        modules[name] = {"name": str(data.get("name", name))[:200], "summary": str(data.get("summary", ""))[:300],
+                         "version": str(data.get("version", "")), "license": str(data.get("license", "")),
+                         "depends": [str(d) for d in data.get("depends", []) if isinstance(d, str)],
+                         "installable": data.get("installable", True) is not False, "python": python}
+        for p in python:
+            packages.setdefault(p, []).append(name)
+    return modules, [{"requirement": p, "modules": m, "installed": python_installed(p)} for p, m in sorted(packages.items())]
+
+
+# ---------------------------------------------------------------- git
+
+def git(args, cwd=None, timeout=GIT_TIMEOUT):
+    """One git command with hooks off and no prompt. Returns (code, output)."""
+    env = {k: os.environ[k] for k in ("PATH", "HOME", "LANG", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY",
+                                      "http_proxy", "NO_PROXY", "no_proxy") if k in os.environ}
+    env.update(GIT_TERMINAL_PROMPT="0", GIT_ASKPASS="/bin/true", HOME=env.get("HOME", "/tmp"))
+    cmd = ["git", "-c", "core.hooksPath=/dev/null", "-c", "advice.detachedHead=false",
+           "-c", "credential.helper=", *args]
+    try:
+        p = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout)
+        return p.returncode, (p.stdout + p.stderr).strip()
+    except subprocess.TimeoutExpired:
+        return -1, f"git {args[0]} took longer than {timeout} seconds"
+
+
+def plain_git_error(text):
+    """Why git could not reach the repository, in plain words."""
+    t = text.lower()
+    if "could not resolve" in t or "failed to connect" in t or "timed out" in t or "longer than" in t \
+            or "proxy" in t or "403" in t or "unable to access" in t and "not found" not in t:
+        return f"GitHub could not be reached ({text.splitlines()[-1][:200] if text else 'no answer'})"
+    return "the repository does not exist on GitHub under OCA"
+
+
+def remote_branch(repo, series=None):
+    """Is github.com/OCA/<repo> there, with a branch for this series? Returns {repo, exists, branch, commit, problem}."""
+    series = series or SERIES
+    url = OCA_GIT_URL.format(repo=repo)
+    code, out = git(["ls-remote", "--heads", url, series], timeout=60)
+    if code != 0:
+        return {"repo": repo, "exists": False, "branch": False, "commit": None, "problem": plain_git_error(out)}
+    line = next((x for x in out.splitlines() if x.endswith(f"refs/heads/{series}")), "")
+    if not line:
+        return {"repo": repo, "exists": True, "branch": False, "commit": None,
+                "problem": f"OCA/{repo} has no {series} branch yet: its modules are not ported to Odoo {series}"}
+    return {"repo": repo, "exists": True, "branch": True, "commit": line.split()[0], "problem": ""}
+
+
+@contextmanager
+def file_lock(path, exclusive, wait=LOCK_WAIT):
+    """flock on a file of the library (shared for readers, exclusive for an update). Works across containers that
+    share the volume. Raises TimeoutError when it cannot be taken in time."""
+    fd = os.open(path, os.O_RDONLY | (os.O_CREAT if exclusive else 0), 0o644)
+    try:
+        end = time.monotonic() + wait
+        while True:
+            try:
+                fcntl.flock(fd, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() > end:
+                    raise TimeoutError(f"the OCA library stayed in use for {wait} seconds")
+                time.sleep(2)
+        yield
+    finally:
+        os.close(fd)
+
+
+def sync_repo(repo, lib, series):
+    """Clones or updates one repository. Returns (manifest entry, changed)."""
+    check = remote_branch(repo, series)
+    if not check["branch"]:
+        raise RuntimeError(check["problem"])
+    path = os.path.join(lib, repo)
+    url = OCA_GIT_URL.format(repo=repo)
+    if os.path.isdir(os.path.join(path, ".git")):
+        before = git(["rev-parse", "HEAD"], cwd=path)[1]
+        code, out = git(["fetch", "-q", "--depth", "1", "origin", f"+refs/heads/{series}:refs/remotes/origin/{series}"], cwd=path)
+        if code != 0:
+            raise RuntimeError(f"the update could not be fetched: {plain_git_error(out)}")
+        target = git(["rev-parse", f"origin/{series}"], cwd=path)[1]
+        changed = target != before
+        if changed:
+            with file_lock(os.path.join(lib, ".lock"), exclusive=True):       # no Gate 2 install is reading it now
+                for args in (["reset", "-q", "--hard", target], ["clean", "-q", "-ffdx"]):
+                    code, out = git(args, cwd=path)
+                    if code != 0:
+                        raise RuntimeError(f"git {args[0]} failed: {out[-300:]}")
+    else:
+        tmp = os.path.join(lib, f".incoming-{repo}")
+        shutil.rmtree(tmp, ignore_errors=True)
+        code, out = git(["clone", "-q", "--depth", "1", "--single-branch", "--branch", series, "--no-tags", url, tmp])
+        if code != 0:
+            shutil.rmtree(tmp, ignore_errors=True)
+            raise RuntimeError(f"the clone failed: {plain_git_error(out)}")
+        if os.path.exists(path):                     # a leftover without .git: replace it whole
+            shutil.rmtree(path)
+        os.rename(tmp, path)                         # the folder appears complete, never half-cloned
+        changed = True
+    commit = git(["rev-parse", "HEAD"], cwd=path)[1]
+    modules, packages = scan_repo(path)
+    requirements = []
+    try:
+        with open(os.path.join(path, "requirements.txt"), encoding="utf-8") as f:
+            requirements = [x.strip() for x in f if x.strip() and not x.lstrip().startswith("#")]
+    except OSError:
+        pass
+    return {"status": "ok", "commit": commit, "branch": series, "url": url.replace(".git", ""), "synced_at": now_iso(),
+            "modules": modules, "python_packages": packages, "requirements_txt": requirements[:100],
+            "problem": ""}, changed
+
+
+def write_manifest(lib, data):
+    tmp = os.path.join(lib, "manifest.json.tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, os.path.join(lib, "manifest.json"))
+
+
+def sync(repos=(), all_present=False, series=None, root=None, probe=False, prune=False):
+    """Brings the listed repositories (plus the reference list, plus with all_present every one already there) up to
+    date. One repository failing never stops the others.
+    probe: only trying (an agent's proposal): a repository that cannot be fetched is reported, not remembered as a
+           problem of the library. prune: repos is the complete list in use (the weekly sync): problems remembered for
+           any other repository are forgotten. Returns the report:
+        {series, synced_at, synced: {repo: {commit, changed, modules}}, problems: {repo: reason}, python_packages:
+         [{repo, requirement, modules, installed}]}"""
+    series = series or SERIES
+    lib = library(series, root)
+    with SYNC_LOCK:
+        os.makedirs(lib, exist_ok=True)
+        open(os.path.join(lib, ".lock"), "a").close()      # readers (Gate 2) lock it shared, so it must exist
+        data = read_manifest(lib)
+        wanted = repo_list(list(repos)) + [r for r in reference_repos() if r not in repos]
+        if all_present:
+            wanted += [r for r in sorted(data["repos"]) if r not in wanted]
+        report = {"series": series, "library": lib, "synced_at": now_iso(), "synced": {}, "problems": {},
+                  "python_packages": []}
+        for repo in wanted:
+            started = time.monotonic()
+            try:
+                entry, changed = sync_repo(repo, lib, series)
+                data["repos"][repo] = entry
+                data["problems"].pop(repo, None)
+                report["synced"][repo] = {"commit": entry["commit"], "changed": changed,
+                                          "modules": sum(1 for m in entry["modules"].values() if m["installable"])}
+                report["python_packages"] += [{"repo": repo, **p} for p in entry["python_packages"]]
+                log("oca_repo_synced", repo=repo, commit=entry["commit"][:12], changed=changed,
+                    modules=report["synced"][repo]["modules"], seconds=round(time.monotonic() - started, 1))
+            except (RuntimeError, TimeoutError, OSError) as e:
+                reason = str(e)[:500]
+                report["problems"][repo] = reason
+                if probe and repo not in data["repos"]:
+                    log("oca_repo_probe_failed", repo=repo, reason=reason)
+                    continue
+                data["problems"][repo] = {"reason": reason, "at": now_iso()}
+                if repo in data["repos"]:            # keep the copy we have; say it is not the latest
+                    data["repos"][repo]["problem"] = reason
+                log("oca_repo_not_synced", repo=repo, reason=reason)
+        if prune:
+            for repo in [r for r in data["problems"] if r not in wanted]:
+                data["problems"].pop(repo)
+                log("oca_problem_forgotten", repo=repo, reason="no client uses it any more")
+        data.update(series=series, library=lib, synced_at=report["synced_at"])
+        write_manifest(lib, data)
+        return report
+
+
+# ---------------------------------------------------------------- the service (oca-sync)
+
+class Handler(BaseHTTPRequestHandler):
+    def reply(self, code, data):
+        body = json.dumps(data, ensure_ascii=False).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        if self.path == "/health":
+            lib = library()
+            return self.reply(200, {"ok": os.access(REFS_DIR, os.W_OK), "series": SERIES, "library": lib,
+                                    "busy": SYNC_LOCK.locked()})
+        if self.path == "/status":
+            return self.reply(200, read_manifest())
+        self.reply(404, {"error": "not found"})
+
+    def do_POST(self):
+        if self.path != "/sync":
+            return self.reply(404, {"error": "not found"})
+        try:
+            body = json.loads(self.rfile.read(min(int(self.headers.get("Content-Length") or 0), 100_000)) or b"{}")
+            repos = repo_list(body.get("repos") or [])
+        except (ValueError, AttributeError) as e:
+            return self.reply(400, {"error": str(e)[:300]})
+        if not isinstance(body, dict):
+            return self.reply(400, {"error": "body must be a JSON object"})
+        all_present = body.get("all") is True
+        flags = {"probe": body.get("probe") is True, "prune": body.get("prune") is True}
+        log("oca_sync_requested", repos=repos, all=all_present, wait=body.get("wait", True) is not False, **flags)
+        if body.get("wait", True) is False:
+            threading.Thread(target=sync, args=(repos, all_present), kwargs=flags, daemon=True).start()
+            return self.reply(202, {"accepted": True, "repos": repos, "all": all_present})
+        self.reply(200, sync(repos, all_present, **flags))
+
+    def log_message(self, *args):
+        pass
+
+
+def serve():
+    if not os.access(REFS_DIR, os.W_OK):
+        log("refs_not_writable", path=REFS_DIR, hint="the refs volume must be mounted read-write in oca-sync only")
+    log("started", port=PORT, library=library(), reference_repos=reference_repos())
+    ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
+
+
+if __name__ == "__main__":
+    cmd = sys.argv[1:2]
+    if cmd == ["serve"]:
+        serve()
+    elif cmd == ["sync"]:
+        print(json.dumps(sync(sys.argv[2:], all_present=not sys.argv[2:]), indent=1))
+    elif cmd == ["status"]:
+        print(json.dumps(read_manifest(), indent=1))
+    else:
+        raise SystemExit("usage: refs_sync.py serve | sync [repo ...] | status")

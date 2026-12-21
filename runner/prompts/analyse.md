@@ -4,6 +4,10 @@ Read the specification documents in spec/ (FS, and TS or other documents when gi
 Word file) and the client's memory in memory/. Look up how the standard system already works in the Odoo source
 (path in CLAUDE.md) and in the client's code in repo/, so the design reuses what exists.
 
+Check the client's OCA modules before designing new code (CLAUDE.md, "OCA modules", lists them with their folders):
+when one already does part of the work, read it and build on it (depend on it, extend it) rather than writing the
+same thing again. Only those OCA modules may be dependencies.
+
 Then do one of two things:
 
 1. If the documents leave open a point that changes the design (who may do what, which records, which
@@ -18,9 +22,17 @@ Then do one of two things:
      methods overridden, with the standard source they extend
    - Acceptance criteria: numbered AC-1, AC-2 ... each in Given / When / Then form, testable
    - Test plan: one or more tests per criterion, named after it (test_ac1_..., test_ac2_...)
+   - OCA modules reused, or why not: which of the client's OCA modules the design depends on and what it uses
+     from each; or why none fits (or "The client runs no OCA repositories")
    - Out of scope, and assumptions
    Also give the category the work fits (enhancement or report) with a one-sentence reason, and list the
    acceptance criteria separately.
+
+   When an OCA module from a repository the client does not run would clearly save work, do not design on it:
+   propose it as an open point. Put it in oca_proposals (repo, the modules, the reason, and fallback: what the
+   design builds instead if the approver says no) and in the spec's "OCA modules reused, or why not" section. Design
+   the spec so it works either way, on the fallback by default. The approver decides at Gate 1. Propose only
+   modules that exist for this Odoo series (CLAUDE.md may list some by name), and at most a few.
 
 When answers or change requests are given below, update the earlier draft rather than starting over, and say in
 the summary what changed.
