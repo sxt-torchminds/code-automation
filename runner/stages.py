@@ -171,6 +171,16 @@ def agent_used(reply, stage):
     return {"model": model[:100], "effort": STAGE_EFFORT[stage]}
 
 
+def call_cost(total, before):
+    """What one Claude Code call cost. A resumed session reports its running total (total_cost_usd includes every
+    earlier call of the session), so the total known before the call is taken off. before: None for a new session."""
+    if not isinstance(total, (int, float)) or isinstance(total, bool):
+        return None
+    if not before or total < before:           # a new session, or a total that does not include the earlier calls
+        return total
+    return round(total - before, 6)
+
+
 class AgentFailed(Exception):
     """Claude Code ended without a usable answer. Keeps what the stage cost."""
 
@@ -596,9 +606,18 @@ Rules:
             reply = None
         if not isinstance(reply, dict):
             raise AgentFailed(f"Claude Code gave no readable answer (exit {code}): {(err or out).strip()[-400:]}", True)
-        cost, session = reply.get("total_cost_usd"), reply.get("session_id")
+        # The session's total is kept in run.json before anything can fail, so the next call of the session (another
+        # stage or attempt) is charged only for its own work. Spending of a call that was cut off is in the next total.
+        total, session = reply.get("total_cost_usd"), reply.get("session_id")
+        totals = state(workspace(r)).get("session_costs", {})
+        if resume and resume not in totals:
+            h.log("agent_cost_unknown_start", request_id=r["request_id"], session=resume)
+        cost = call_cost(total, totals.get(resume) if resume else None)
+        if session and cost is not None:
+            state(workspace(r), session_costs={**totals, session: total})
         job["agent"] = agent_used(reply, stage)
-        h.log("agent_finished", request_id=r["request_id"], stage=stage, cost_usd=cost, turns=reply.get("num_turns"),
+        h.log("agent_finished", request_id=r["request_id"], stage=stage, cost_usd=cost,
+              session_cost_usd=total, turns=reply.get("num_turns"),
               outcome=reply.get("subtype"))
         if reply.get("is_error") or code != 0:
             text = str(reply.get("result") or reply.get("subtype") or err.strip()[-300:])

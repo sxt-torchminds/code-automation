@@ -99,6 +99,12 @@ The caps are Claude Code's `--max-budget-usd` per stage (`STAGE_BUDGET_ANALYSE`,
 cost limit (`max_run_cost_usd`, USD 250) covers the whole run. A stage that hits its cap fails with the cost kept, and
 n8n counts it.
 
+**Cost of a stage.** A stage that continues an earlier Claude Code session gets the session's running total back
+(`total_cost_usd`). The runner keeps the last total per session in the workspace's `run.json` (`session_costs`) and
+reports only the difference, so a run's cost is the sum of its stage results. The cap needs no such correction: Claude
+Code counts only the new call toward `--max-budget-usd`. `agent_finished` logs both figures (`cost_usd`,
+`session_cost_usd`).
+
 **Model and effort per stage.** Thinking and checking need the strongest model, and so does the code: a weaker
 build costs more rounds of Gate 2 fixes and review findings than it saves.
 

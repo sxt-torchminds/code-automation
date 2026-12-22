@@ -62,10 +62,19 @@ sc = json.load(open(os.path.join(here, "scenario.json")))
 with open(os.path.join(here, "calls.jsonl"), "a") as f:
     f.write(json.dumps({"stage": stage, "argv": argv, "env": sorted(os.environ), "cwd": os.getcwd()}) + "\n")
 mode = sc.get(stage, "done")
+resumed = argv[argv.index("--resume") + 1] if "--resume" in argv else None
+def session_total(session, cost):
+    """Like the real one: a resumed session keeps its id and reports the cost of all its calls so far."""
+    path = os.path.join(here, "session_totals.json")
+    totals = json.load(open(path)) if os.path.exists(path) else {}
+    totals[session] = round((totals.get(session, 0) if resumed else 0) + cost, 6)
+    json.dump(totals, open(path, "w"))
+    return totals[session]
 def reply(answer, cost=0.5, **extra):
+    session = resumed or f"sess-{stage}-{len(open(os.path.join(here, 'calls.jsonl')).readlines())}"
     print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "num_turns": 4, "result": "",
-                      "structured_output": answer, "session_id": f"sess-{stage}-{len(open(os.path.join(here, 'calls.jsonl')).readlines())}",
-                      "total_cost_usd": cost, **extra}))
+                      "structured_output": answer, "session_id": session,
+                      "total_cost_usd": session_total(session, cost), **extra}))
 def write(path, text):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     open(path, "w").write(text)
@@ -75,8 +84,8 @@ try:
 except (OSError, ValueError):
     SERIES = "20.0"
 if mode == "budget":
-    print(json.dumps({"type": "result", "subtype": "error_max_budget_usd", "is_error": True, "total_cost_usd": 40.02,
-                      "session_id": "sess-capped"}))
+    print(json.dumps({"type": "result", "subtype": "error_max_budget_usd", "is_error": True,
+                      "session_id": resumed or "sess-capped", "total_cost_usd": session_total(resumed or "sess-capped", 40.02)}))
     sys.exit(1)
 if mode == "garbage":
     print("Something went wrong before the answer")
@@ -537,6 +546,22 @@ class Stages(unittest.TestCase):
         r = self.run_stage(request(run, "build"))
         self.assertEqual(r["status"], "failed")
         self.assertIn("changed no file", r["summary"])
+
+    def test_4a_each_stage_costs_only_its_own_calls(self):
+        """A resumed Claude Code session reports its running total: 0.50, 1.00, 41.02, 41.52. Each result carries only
+        what its own call cost, a failed call included, so the run's total (n8n adds the results up) is right."""
+        run = "R-20261220-0040"
+        costs = []
+        for mode, inp in (("questions", {}), ("done", {"answers": "1. EUR"}), ("budget", {"feedback": [{"comment": "Shorter."}]}),
+                          ("done", {"feedback": [{"comment": "Shorter."}]})):
+            scenario(analyse=mode)
+            costs.append(self.run_stage(request(run, "analyse", **inp))["cost_usd"])
+            self.assertEqual("--resume" in calls()[-1]["argv"], bool(inp))
+        self.assertEqual(costs, [0.5, 0.5, 40.02, 0.5])
+        with open(os.path.join(TMP, "work", run, "run.json")) as f:
+            self.assertEqual(list(json.load(f)["session_costs"].values()), [41.52], "one session, its total kept")
+        for total, before, cost in ((2.5, None, 2.5), (2.5, 2.0, 0.5), (2.0, 2.0, 0), (0.4, 2.0, 0.4), (None, 1.0, None)):
+            self.assertEqual(stages.call_cost(total, before), cost, (total, before))
 
     def test_5_refusals(self):
         req = request("R-20261220-0005", "analyse")

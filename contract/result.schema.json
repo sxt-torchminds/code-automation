@@ -104,7 +104,7 @@
     "started_at": { "type": ["string", "null"], "description": "ISO 8601, UTC." },
     "finished_at": { "type": "string", "description": "ISO 8601, UTC." },
     "duration_seconds": { "type": ["number", "null"] },
-    "cost_usd": { "type": ["number", "null"], "description": "Claude cost of the stage; null when Claude was not called." },
+    "cost_usd": { "type": ["number", "null"], "description": "Claude cost of this stage request only (earlier calls of a resumed session are not in it), so a run's cost is the sum of its results; null when Claude was not called." },
     "agent": {
       "type": ["object", "null"],
       "additionalProperties": false,

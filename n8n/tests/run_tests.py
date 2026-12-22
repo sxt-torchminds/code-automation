@@ -19,6 +19,7 @@ import hashlib
 import hmac
 import base64
 import html
+import io
 import json
 import os
 import re
@@ -31,6 +32,7 @@ import uuid
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
 from datetime import datetime, timedelta, timezone
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -237,6 +239,34 @@ def attachment_text(msg, name):
     return http("GET", f"{MAILPIT}/api/v1/message/{msg['ID']}/part/{part[0]['PartID']}")[1]
 
 
+def check_formatted(html, where):
+    """The simulated spec's field table and code block are shown as such, never as raw Markdown."""
+    check(re.search(r"<th[^>]*>(<b>)?Field<", html) and re.search(r"<td[^>]*><code[^>]*>(<span[^>]*>)?x_credit_limit<", html),
+          f"{where}: the spec's field table is not a table")
+    check(re.search(r"<code[^>]*>(<span[^>]*>)?0\|none(</span>)?</code> = no limit</td>", html), f"{where}: a | inside code split the table cell")
+    check(re.search(r"(<pre|Consolas)[^>]*>[^<]*sale_order\.py", html), f"{where}: the spec's code block is not a code block")
+    check("|---" not in html and "```" not in html, f"{where}: raw Markdown is left in the text")
+
+
+def docx_tables(msg, name):
+    """The tables of an attached Word file: each a list of rows, each a list of cell texts."""
+    full = json.loads(http("GET", f"{MAILPIT}/api/v1/message/{msg['ID']}")[1])
+    part = next(a for a in full["Attachments"] if a["FileName"] == name)
+    with urllib.request.urlopen(f"{MAILPIT}/api/v1/message/{msg['ID']}/part/{part['PartID']}", timeout=60) as r:
+        xml = zipfile.ZipFile(io.BytesIO(r.read())).read("word/document.xml").decode("utf-8")
+    check("|---" not in xml and "```" not in xml, f"{name}: raw Markdown is left in the Word file")
+    cells = lambda row: ["".join(re.findall(r"<w:t(?: [^>]*)?>([^<]*)</w:t>", c)) for c in re.findall(r"<w:tc>.*?</w:tc>", row, re.S)]
+    return [[cells(r) for r in re.findall(r"<w:tr[ >].*?</w:tr>", t, re.S)] for t in re.findall(r"<w:tbl>.*?</w:tbl>", xml, re.S)]
+
+
+def check_docx(msg, name):
+    tables = docx_tables(msg, name)
+    check(any(t[0] == ["Field", "Type", "Rule"] and len(t) == 3 and t[1][0] == "x_credit_limit" for t in tables),
+          f"{name}: the spec's field table is not a Word table: {tables}")
+    check(any(len(t) == 1 and len(t[0]) == 1 and "action_confirm" in t[0][0] for t in tables),
+          f"{name}: the spec's code block is not in its own box: {tables}")
+
+
 def github_check(simulate, grace=0):
     code, _ = http("POST", f"{N8N}/webhook/{P}/admin/github-check", {"grace_minutes": grace, "simulate": simulate},
                    {"X-CA-Token": CA_TOKEN})
@@ -321,6 +351,8 @@ def t_happy():
     check("%%DRIVE%%" not in mail_html(msg) and "%%DRIVE%%" not in http("GET", link)[1], "Drive placeholder left in Gate 1")
     check(not attachments(msg), "a Gate 1 email without Drive carries an attachment")
     check("draft v1" in strip(mail_html(msg)), "Gate 1 does not name the draft version")
+    check_formatted(mail_html(msg), "the Gate 1 email")
+    check_formatted(http("GET", link)[1], "the Gate 1 page")
     decide(run, "gate1", {"decision": "Approve", "comment": ""})
     wait_for(run, "waiting: Gate 3")
     _, page = decide(run, "gate3", {"outcome": "Merged", "comment": ""})
@@ -354,6 +386,7 @@ def t_happy():
                  "Lessons (Gate 5)", "Review findings", "Release notes", "As-built technical specification",
                  "/models/sale_order.py", "USD 4.23", "Opus&nbsp;5.5,&nbsp;high", "Model"):
         check(part in report, f"the run report lacks {part!r}")
+    check_formatted(report, "the run report")
     # the document arrived intact on the runner
     _, sha = spec_doc()
     out = subprocess.run(["docker", "exec", RUNNER_CONTAINER, "sh", "-c", f"sha256sum /work/{run}/spec/FS-*"],
@@ -482,6 +515,7 @@ def t_drive():
     files = attachments(msg)
     check(len(files) == 1 and files[0]["FileName"] == f"{other} TS draft v1.docx" and files[0]["Size"] > 2000,
           f"Word attachment: {files}")
+    check_docx(msg, f"{other} TS draft v1.docx")
     check(re.search(r'href="https://docs\.google\.com/document/', mail_html(msg)), "no link to the Google Doc")
     check(run_row(other)["drive_folder"].startswith("https://drive.google.com/"), "ca_runs.drive_folder not set")
     check(any(k[0] == "document saved" for k in kinds(other)), "the saved document is not logged")

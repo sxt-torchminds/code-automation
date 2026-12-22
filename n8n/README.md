@@ -148,7 +148,7 @@ and so is the run report when the run ends:
 
 Folders are found by app properties set on them (`ca_client`, `ca_run`), not by name, so renaming one never makes a
 duplicate. The document has the run's facts, a "draft, not approved" status, the summary and the spec with real
-headings, lists and tables. People may read and comment on it in Drive; the decision is still made on the decision
+headings, lists, tables and code blocks. People may read and comment on it in Drive; the decision is still made on the decision
 page, and its record names the draft version and the Drive revision it judged. The run's folder link is kept in
 `ca_runs.drive_folder` and each save is logged (`document saved`).
 
@@ -406,12 +406,21 @@ decision pages, sends GitHub webhook deliveries signed with the app's webhook se
 record through the n8n API. The runner's GitHub App code has its own unit tests against a pretend GitHub:
 `python runner/tests/test_github_app.py`.
 
+The agent's Markdown (spec drafts, findings, release notes) is turned into HTML by one file, `n8n/markdown.js`, which
+`build_workflows.py` puts into the nodes that need it: one parser, with one style for pages and emails and one for
+Google Docs and Word. It escapes everything first, so HTML in a text is shown and never run. Its tests need only
+Node.js; name Markdown files to check them too:
+
+```
+node n8n/tests/test_markdown.js [file.md ...]
+```
+
 | Scenario | Proves |
 |---|---|
 | `form` | The generated forms: no base branch field, run mode on the laptop form only, "Project name"; the Add a client form (with its OCA field, offering Odoo 20.0 and 16.0) and the Change OCA repositories form need a login and ask for no secret; the deployed intake form lists exactly the active clients; the API's own base branch is used |
 | `clients` | Admin token required; every bad field listed; an Odoo version the runner cannot build refused with the reason; duplicate name or repo refused; a repo the app cannot reach refused; a new client is saved, put on the intake form, confirmed by email, and starts runs from its own branch with its own profile; deactivated, it is off the form and refused (GitHub check simulated) |
 | `category` | "Not sure": analyse suggests the category, Gate 1 shows why and preselects it, the approver changes it, the build gets the confirmed one; a chosen category the agent agrees with is a fact, not a field; one it disputes is asked, the requester's preselected |
-| `happy` | Every gate by its page, Gate 4 released, a lesson kept with edited wording; record, events, memory decisions, closing email with the run report summary and the full report attached (every section), cost per stage in the record; the FS file reaches the runner byte for byte (SHA-256) |
+| `happy` | Every gate by its page, Gate 4 released, a lesson kept with edited wording; record, events, memory decisions, closing email with the run report summary and the full report attached (every section), cost per stage in the record; the FS file reaches the runner byte for byte (SHA-256); the spec's field table and code block are real ones on the page, in the email and in the report |
 | `questions_reject` | Questions loop; the answers reach analyse; Gate 1 Request changes needs a comment, reaches analyse as feedback (not a note), the next draft is v2 and the record names v1; closed at Gate 3 |
 | `gate1_reject` | Gate 1 Reject needs a comment; the run closes as `rejected: Gate 1` without building; the page and the email give the reason |
 | `notes` | A note with Approve, Retry, Merged, Released and Gate 5 reaches every later stage (build, the retried review, retro, remember), in order, and not the attempt before it |
@@ -434,7 +443,7 @@ record through the n8n API. The runner's GitHub App code has its own unit tests 
 | `oca_gate1` | The agent proposes OCA repositories: Gate 1 shows them, only the one found for the client's version can be added, Approve without the choice is refused; *Do not add* reaches build as a decision, leaves the client unchanged, is logged and emails no one; *Add to the client* saves it to the client (named after the run), emails the admins (before and after, who decided), reaches build and review, is logged and in the run report; the next run starts with it and is not asked again |
 | `oca_sync` | The weekly OCA sync run now: one sync per Odoo version in use, with that version's clients' repositories, in one email with a section per version; a repository a client uses that cannot be synced is emailed to the admins with the reason; nothing to report sends nothing; the webhook needs its token |
 | `odoo16` | An Odoo 16.0 Enterprise client: OCA checked on the 16.0 branch (unported refused with the 16.0 reason), the *Client added* email shows 16.0 and whether Enterprise is available to the checks, runs reach the runner as 16.0 Enterprise with the OCA list, Gate 1 shows the client's OCA and a proposal checked for 16.0, `set_oca` checks on 16.0 |
-| `drive` | Drive on without a folder ID, and with Google refusing: the gate still goes out, says why there is no copy, logs it, no attachment; the closing email says the same for the run report and attaches it as a web page. With `CA_DRIVE_ROOT` set and the credential connected: the draft is saved, linked, attached as Word (v1, then v2), the folder is kept and the decision names the Drive revision |
+| `drive` | Drive on without a folder ID, and with Google refusing: the gate still goes out, says why there is no copy, logs it, no attachment; the closing email says the same for the run report and attaches it as a web page. With `CA_DRIVE_ROOT` set and the credential connected: the draft is saved, linked, attached as Word (v1, then v2) with its field table and code block, the folder is kept and the decision names the Drive revision |
 
 Not covered by these tests (check by hand): the Drive success path until the Google credential is connected (then
 run `drive` with `CA_DRIVE_ROOT`), real line comments from GitHub (the runner's code for them is unit-tested), GitHub itself (a real delivery to the webhook, and the runner's checks

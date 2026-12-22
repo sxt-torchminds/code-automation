@@ -112,6 +112,16 @@ def suggest_category(request):
     return {"value": fits, "reason": why}
 
 
+def data_model(module):
+    """A field table and a code block, as real drafts have them (the pages and documents must show them as such)."""
+    return ["## Data model", "",
+            "| Field | Type | Rule |", "|---|---|:---:|",
+            "| `x_credit_limit` | Monetary | **required**, `0|none` = no limit |",
+            "| `x_limit_override` | Boolean | managers only |", "",
+            "```python", f"# {module}/models/sale_order.py", "def action_confirm(self):",
+            "    self._check_credit_limit()", "    return super().action_confirm()", "```"]
+
+
 def analyse(request, outcome):
     project = request.get("project", "")
     if outcome == "needs_input":
@@ -128,6 +138,7 @@ def analyse(request, outcome):
              *([f"- {d['kind']}: {d['name']} ({d['bytes']} bytes, sha256 {d['sha256'][:12]})" for d in docs]
                or ["- none"]), "",
              "## Acceptance criteria", *[f"- {ac}" for ac in acs], "",
+             *data_model(module), "",
              "## Tests", *[f"- test_ac{i}_... covers AC-{i}" for i in range(1, len(acs) + 1)]]
     proposals = oca_proposals(request) if OCA_MARK in project else []
     lines += ["", "## OCA modules reused, or why not",
@@ -219,7 +230,7 @@ def retro(request, outcome):
                  "evidence": "Lint flagged a <list> view in the first build attempt."}],
             "details": {"simulated": True,
                         "ts_asbuilt": f"# As-built spec: {request.get('project', '')}\n\nModule `{module}` as "
-                                      "approved at Gate 1; no deviations.",
+                                      "approved at Gate 1; no deviations.\n\n" + "\n".join(data_model(module)),
                         "release_notes": f"- New module {module}."}}
 
 
