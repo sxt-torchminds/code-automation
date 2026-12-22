@@ -339,8 +339,8 @@ const ocaDepsOf = (results) => results.filter((r) => ['build', 'review'].include
 const ocaReposOf = (run, decisions) => [...new Set([...(run.oca_repos ?? []), ...ocaDecisionsOf(decisions).filter((o) => o.added).map((o) => o.repo)])];
 const history = () => ({
   steps: runsOf('Continue'),                                     // every transition the machine took
-  results: runsOf('Stage result').filter((r) => !r.stale),       // every stage result (or its absence)
-  decisions: runsOf('Decision received'),                         // every gate answer (or expiry)
+  results: runsOf('Stage result').filter((r) => !r.keep_waiting),        // every stage result (or its absence)
+  decisions: runsOf('Decision received').filter((d) => !d.keep_waiting),  // every gate answer (or expiry)
 });
 """
 
@@ -1948,38 +1948,47 @@ return [{ json: step }];
         waitBetweenTries=5000, onError="continueErrorOutput",
         notes="Starts the stage on the runner (202 at once). Retrying is safe: the same request_id never starts a "
               "second job. Spec documents travel with every analyse request.")
+    # Both waits (stage and decision) end at a fixed time, and the node after them checks that time: n8n (2.48.4,
+    # wait-tracker.js) does not cancel the timer of a wait that was answered just before its limit, and that timer
+    # then wakes the run's next wait far too early. A run woken early, with no answer, goes back to waiting.
+    code(wf, "Set the time limit", (1900, YS), """
+return [{ json: { wait_until: $now.plus({ minutes: $('Continue').last().json.wait_minutes }).toISO() } }];
+""", notes="When the stage counts as 'no result': its time limit + call-back retries, from now.")
     wf.add("Wait for the stage", "n8n-nodes-base.wait", 1.1, {
         "resume": "webhook", "httpMethod": "POST", "incomingAuthentication": "headerAuth",
-        "limitWaitTime": True, "limitType": "afterTimeInterval",
-        "resumeAmount": "={{ $('Continue').last().json.wait_minutes }}", "resumeUnit": "minutes", "options": {}},
-        (1900, YS), webhookId=nid("ca-code-run", "stage/webhook"), credentials=CODE_RUNNER,
-        notes="Woken by the runner's result (X-Runner-Token checked). Limit = the stage's time limit + call-back "
-              "retries; past it the stage counts as 'no result' and the retry gate opens.")
-    code(wf, "Stage result", (2140, YS), """
+        "limitWaitTime": True, "limitType": "atSpecifiedTime",
+        "maxDateAndTime": "={{ $('Set the time limit').last().json.wait_until }}", "options": {}},
+        (2140, YS), webhookId=nid("ca-code-run", "stage/webhook"), credentials=CODE_RUNNER,
+        notes="Woken by the runner's result (X-Runner-Token checked). Past the time limit the stage counts as "
+              "'no result' and the retry gate opens.")
+    code(wf, "Stage result", (2380, YS), """
 // The runner's answer to the stage just sent, or why there is none: refused, unreachable, or no call-back
-// in time. A late call-back of an earlier attempt is marked stale and the wait goes on.
+// in time. The wait goes on (keep_waiting) after a late call-back of an earlier attempt, and when n8n woke the run
+// before the time limit without an answer.
 const step = $('Continue').last().json;
 const j = $input.first().json;
 const out = { kind: 'stage_result', stage: step.stage, request_id: step.request.request_id, at: $now.toISO(),
-  body: null, send_error: null, retryable: false, stale: false };
+  body: null, send_error: null, retryable: false, keep_waiting: false };
 if (j.body && typeof j.body === 'object' && j.body.request_id) {
-  if (j.body.request_id !== step.request.request_id) out.stale = true;
+  if (j.body.request_id !== step.request.request_id) out.keep_waiting = true;
   else out.body = j.body;
 } else if (j.error) {
   const msg = typeof j.error === 'string' ? j.error : (j.error.message ?? JSON.stringify(j.error));
   const code = Number((String(msg).match(/\\b([45]\\d\\d)\\b/) ?? [])[1]) || null;
   out.send_error = `The runner refused the ${step.stage} request or could not be reached${code ? ` (HTTP ${code})` : ''}: ${msg}`.slice(0, 2000);
   out.retryable = !code || code === 429 || code === 502 || code === 503 || code === 504;
+} else {
+  out.keep_waiting = $now.toMillis() < DateTime.fromISO($('Set the time limit').last().json.wait_until).toMillis() - 1000;
 }
 return [{ json: out }];
 """)
-    if_true(wf, "Current attempt?", (2380, YS), "={{ !$json.stale }}")
+    if_true(wf, "Stage over?", (2620, YS), "={{ !$json.keep_waiting }}")
     wf.link("Route", "Send the stage", 0)
-    wf.link("Send the stage", "Wait for the stage", 0)
+    wf.link("Send the stage", "Set the time limit", 0)
     wf.link("Send the stage", "Stage result", 1)
-    wf.chain("Wait for the stage", "Stage result", "Current attempt?")
-    wf.link("Current attempt?", "Next step", 0)
-    wf.link("Current attempt?", "Wait for the stage", 1)
+    wf.chain("Set the time limit", "Wait for the stage", "Stage result", "Stage over?")
+    wf.link("Stage over?", "Next step", 0)
+    wf.link("Stage over?", "Wait for the stage", 1)
 
     # ---- a gate: email with a one-time link, wait for the decision page (or GitHub)
     YG = 800
@@ -2025,19 +2034,22 @@ return [{ json: $('New one-time token').last().json, ...(doc.binary?.docx ? { bi
     runs_update(wf, "Save the Drive folder", (4060, YG - 200), {"drive_folder": f"={{{{ {d}.folder_url }}}}"})
     wf.add("Wait for the decision", "n8n-nodes-base.wait", 1.1, {
         "resume": "webhook", "httpMethod": "POST", "incomingAuthentication": "headerAuth",
-        "limitWaitTime": True, "limitType": "afterTimeInterval",
-        "resumeAmount": "={{ $('Continue').last().json.expiry_hours }}", "resumeUnit": "hours", "options": {}},
+        "limitWaitTime": True, "limitType": "atSpecifiedTime",
+        "maxDateAndTime": "={{ $('Compose the gate').last().json.expires_at }}", "options": {}},
         (4300, YG), webhookId=nid("ca-code-run", "decision/webhook"), credentials=GATE_DECISION,
         notes="Woken only by CA – decision or CA – GitHub events (X-Gate-Token). Past gate_expiry_hours the gate "
               "expires and the run closes; CA – scheduler sends reminders before that.")
     code(wf, "Decision received", (4540, YG), """
-// The answer that woke the run, or null when the gate expired.
+// The answer that woke the run, or null when the gate expired. Woken by n8n before the gate's limit without an
+// answer: the wait goes on (keep_waiting).
 const step = $('Continue').last().json;
 const j = $input.first().json;
 const answer = j.body && typeof j.body === 'object' && j.body.gate === step.gate ? j.body : null;
 if (j.body && !answer) throw new Error(`A decision for gate ${j.body.gate} arrived while ${step.gate} was open.`);
-return [{ json: { kind: 'decision', gate: step.gate, ctx: step.gate_ctx, answer, at: $now.toISO() } }];
+const keep_waiting = !answer && $now.toMillis() < DateTime.fromISO($('Compose the gate').last().json.expires_at).toMillis() - 1000;
+return [{ json: { kind: 'decision', gate: step.gate, ctx: step.gate_ctx, answer, at: $now.toISO(), keep_waiting } }];
 """)
+    if_true(wf, "Answered or expired?", (4540, YG + 240), "={{ !$json.keep_waiting }}")
     if_true(wf, "Memory decided?", (4780, YG), "={{ $json.gate === 'gate5' && !!$json.answer }}")
     code(wf, "Memory decisions", (5020, YG - 100), """
 const d = $('Decision received').last().json;
@@ -2102,7 +2114,9 @@ return [{{ json: {{ client: {RUN}.client, oca_repos: [...new Set([...have, ...ad
     wf.link("Saved to Drive?", "Save the Drive folder", 0)
     wf.link("Saved to Drive?", "Wait for the decision", 1)
     wf.link("Save the Drive folder", "Wait for the decision")
-    wf.chain("Wait for the decision", "Decision received", "Memory decided?")
+    wf.chain("Wait for the decision", "Decision received", "Answered or expired?")
+    wf.link("Answered or expired?", "Memory decided?", 0)
+    wf.link("Answered or expired?", "Wait for the decision", 1)
     wf.link("Memory decided?", "Memory decisions", 0)
     wf.link("Memory decided?", "OCA added at Gate 1?", 1)
     wf.link("OCA added at Gate 1?", "Read the client OCA list", 0)

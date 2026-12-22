@@ -95,13 +95,15 @@ def oca_dirs(repos, series=None):
     return [os.path.join(oca_library_path(series), r) for r in repos]
 
 
-def tools(stage, folders=()):
+def tools(stage, folders=(), ws=""):
     """folders: what the agent may read besides the workspace: the client's Odoo source first, then the client's OCA
-    repositories and (for an Enterprise client) Odoo Enterprise."""
+    repositories and (for an Enterprise client) Odoo Enterprise. ws: the workspace, so that the read-only git commands
+    also work with the repository's full path, which agents tend to use."""
     source, *more = list(folders) or [ODOO_SOURCE]
     read = ["Read(./**)", f"Read(/{source}/**)", "Glob(./**)", f"Glob(/{source}/**)", "Grep(./**)",
-            f"Grep(/{source}/**)", "Bash(git -C repo log:*)",
-            "Bash(git -C repo show:*)", "Bash(git -C repo diff:*)", "Bash(git -C repo status:*)"]
+            f"Grep(/{source}/**)"]
+    read += [f"Bash(git -C {repo} {command}:*)" for repo in ("repo", *([f"{ws}/repo"] if ws else []))
+             for command in ("log", "show", "diff", "status")]
     for folder in more:
         read += [f"Read(/{folder}/**)", f"Glob(/{folder}/**)", f"Grep(/{folder}/**)"]
     if stage in ("build", "review"):
@@ -141,7 +143,7 @@ SCHEMAS = {
 }
 
 
-def claude_argv(stage, prompt, system, kind, resume=None, folders=()):
+def claude_argv(stage, prompt, system, kind, resume=None, folders=(), ws=""):
     """The Claude Code command line of one stage. folders: what the agent may read besides the workspace (see tools):
     the client's Odoo source, its own OCA repositories and, for an Enterprise client, Odoo Enterprise; nothing else."""
     argv = ["claude", "-p", "Read CLAUDE.md in the working directory first.\n\n" + prompt,
@@ -149,7 +151,7 @@ def claude_argv(stage, prompt, system, kind, resume=None, folders=()):
             "--max-budget-usd", f"{STAGE_BUDGET_USD[stage]:g}",
             "--permission-mode", "dontAsk", "--permission-prompts", "none",
             "--append-system-prompt", system, "--add-dir", *(list(folders) or [ODOO_SOURCE]),
-            "--allowedTools", *tools(stage, folders), "--disallowedTools", *DENIED]
+            "--allowedTools", *tools(stage, folders, ws), "--disallowedTools", *DENIED]
     if kind == "api_key":
         argv.insert(1, "--bare")       # no local hooks or settings: every run starts the same way
     argv += ["--model", STAGE_MODEL[stage], "--effort", STAGE_EFFORT[stage]]
@@ -275,7 +277,16 @@ def make(h):
             if os.path.exists(path):
                 shutil.rmtree(path)
             git(job, ws, "clone", "--no-tags", *(["--depth", str(depth)] if depth else []), remote(repo), folder, token=token)
+        ignore_compiled_files(path)
         return path
+
+    def ignore_compiled_files(path):
+        """Compiled Python files (left by the checks) are never part of a change. Set in the clone only, so the client's
+        own .gitignore stays as it is."""
+        exclude = os.path.join(path, ".git", "info", "exclude")
+        os.makedirs(os.path.dirname(exclude), exist_ok=True)
+        with open(exclude, "w", encoding="utf-8") as fh:
+            fh.write("__pycache__/\n*.py[co]\n")
 
     def has_commits(job, path):
         return bool(git(job, path, "rev-parse", "--verify", "-q", "HEAD", ok_codes=(0, 1)))
@@ -500,6 +511,11 @@ Quick, while writing (manifest, lint, dependencies, changed files, acceptance cr
     {check} --skip-install
 Prints JSON; every check must be ok.
 
+## Commands
+
+You are in the workspace folder already. Only the commands in this file are allowed, one per call: a command joined to
+another one (cd, ;, &&, |) is refused as a whole. Read, list and search files with the Read, Glob and Grep tools.
+
 ## See the change
 
     git -C repo status
@@ -595,7 +611,8 @@ Rules:
             raise AgentFailed("The runner's model settings are wrong: " + "; ".join(problems), False)
         auth, kind = h.claude_auth()
         env = {**h.base_env(), **auth, **check_env(f["series"])}
-        argv = claude_argv(stage, prompt, instructions(r["category"], "system"), kind, resume, f["folders"])
+        argv = claude_argv(stage, prompt, instructions(r["category"], "system"), kind, resume, f["folders"],
+                           workspace(r))
         timeout = max(300, h.stage_timeout_seconds(r) - SECONDS_KEPT_FOR_RUNNER)
         h.log("agent_started", request_id=r["request_id"], stage=stage, resume=bool(resume),
               budget_usd=STAGE_BUDGET_USD[stage], model=STAGE_MODEL[stage], effort=STAGE_EFFORT[stage])
@@ -788,7 +805,11 @@ Rules:
         git(job, f["repo"], "checkout", "-q", "--detach", f"origin/{f['base']}")     # the base branch as it is now
         st = state(f["ws"])
         resume = st.get("sessions", {}).get("analyse") if (inp.get("answers") or inp.get("feedback")) else None
-        answer, session, cost = agent(job, "analyse", instructions(r["category"], "analyse") + from_people(inp), f,
+        # the number Gate 1 and Google Drive show for this draft (rounds that only asked questions do not count)
+        version = len(glob.glob(os.path.join(f["ws"], "report", "ts_draft_v*.md"))) + 1
+        number = (f"\n\n## Draft number\n\nA draft you return now is draft v{version}. Where the specification or the "
+                  f"summary names its version, write v{version}.")
+        answer, session, cost = agent(job, "analyse", instructions(r["category"], "analyse") + from_people(inp) + number, f,
                                       resume)
         state(f["ws"], sessions={**st.get("sessions", {}), "analyse": session})
         if answer["status"] == "needs_input":
@@ -797,7 +818,6 @@ Rules:
         if not MODULE_NAME.match(module) or not draft:
             raise AgentFailed(f"The draft is incomplete: module {module!r} is not a valid module name, or the "
                               "technical spec is empty.", True, cost, session)
-        version = len(glob.glob(os.path.join(f["ws"], "report", "ts_draft_v*.md"))) + 1
         with open(os.path.join(f["ws"], "report", f"ts_draft_v{version}.md"), "w", encoding="utf-8") as fh:
             fh.write(draft)
         state(f["ws"], module=module)

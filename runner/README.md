@@ -62,8 +62,8 @@ Web Token with the key (RS256, 9 minutes), finds the app installation that cover
 installation token limited to that repository and to the permissions needed (code repo: contents and pull requests
 write; memory repo: contents write). Tokens last an hour, are kept in memory only and reused until 5 minutes before
 they expire. The app reaches only repositories it is installed on. Without the app files the runner still serves
-simulations; the GitHub checks answer "not set up". Unit tests against a pretend GitHub:
-`python runner/tests/test_github_app.py`.
+simulations; the GitHub checks answer "not set up". Its unit tests use a
+pretend GitHub (Tests, below).
 
 ## Safety nets
 
@@ -144,7 +144,7 @@ session. Review and retro start fresh. Sessions live in the `claude_data` volume
 |---|---|
 | Read, Glob and Grep inside the workspace and the Odoo source | Every other path: `/run/secrets`, the GitHub App key, the job store, other runs' workspaces, `/tmp`, `/etc`, home |
 | Edit and Write inside `repo/` (not `repo/.git`) | Writing anywhere else |
-| `git -C repo status / diff / log / show`, and the Gate 2 checks | Every other command (no commit, push, curl, python), web fetch and search, sub-agents |
+| `git -C repo status / diff / log / show` (also with the repository's full path), and the Gate 2 checks; one command per call | Every other command (no commit, push, curl, python), web fetch and search, sub-agents |
 
 Checked against the real Claude Code: reads and searches outside the workspace, writes outside `repo/`, and other
 commands were all refused. **The agent never gets a GitHub token**: the runner clones, commits, pushes and opens the
@@ -218,8 +218,12 @@ it received (documents with their checksums, answers, gate feedback, the continu
 n8n sent the right input. Every simulated result carries `details.simulated: true`, "(simulated)" in its summary, and
 a sample `cost_usd`.
 
-**Tests.** `python runner/tests/test_github_app.py` (GitHub App code, pretend GitHub). The stages, inside the runner
-(a scripted stand-in for Claude, local git remotes, a fake OCA library and a stand-in Odoo Enterprise made of local
+**Tests.** Both run inside the runner, on any host. The GitHub App code, against a pretend GitHub (seconds):
+
+    docker cp runner/tests/test_github_app.py code-automation-runner-1:/tmp/test_github_app.py
+    docker exec -e RUNNER_DIR=/runner code-automation-runner-1 python3 /tmp/test_github_app.py
+
+The stages (a scripted stand-in for Claude, local git remotes, a fake OCA library and a stand-in Odoo Enterprise made of local
 git repositories, never the real ones; the Gate 2 checks are real, in the sandbox of each version: an Odoo 16.0 client
 is installed and tested on real Odoo 16; about 12 minutes):
 

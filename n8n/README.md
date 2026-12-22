@@ -63,6 +63,10 @@ Intake API (systems, X-CA-Token) ┴─ checks ─ New run ─ "run started" ema
 result, every decision) and returns the next action, the events to append, and the run's `ca_runs` row
 recomputed from that history. So the record cannot drift from what happened, and every rule is in one place:
 
+**Waits have a fixed end.** A stage waits until its time limit, a gate until its link expires, and the node after each
+wait checks that time. This matters because n8n (2.48.4) keeps the timer of a wait that was answered shortly before its
+limit, and that timer wakes the run's next wait. A run woken early with no answer simply goes on waiting.
+
 | After | Goes to |
 |---|---|
 | intake | analyse |
@@ -185,6 +189,11 @@ page into a Google Doc or export it as Word). Set it up once:
 Answers `202 {"accepted": true, "run_id": "R-…"}`, or `400 {"accepted": false, "errors": [...]}` listing every
 problem. The form and the API go through the same checks: an active client in `ca_clients`, category, priority, a valid branch name, an
 FS document, at most 4 documents of different kinds, .pdf/.docx/.md/.txt only, no path characters, at most 10 MB each.
+
+One API request must also fit n8n's own limit, `N8N_PAYLOAD_SIZE_MAX` (16 MB unless set): about 11 MB of files in
+total, because base64 adds a third. Past it n8n answers a plain `500` before the workflow runs. To accept 4 files of
+10 MB by API, set `N8N_PAYLOAD_SIZE_MAX=64` on the n8n container and restart it; it applies to every workflow of that
+n8n. The form does not have this limit.
 
 `category` is `enhancement`, `report` or `auto`. With `auto` (the form's "Not sure, let the AI suggest") the analyse
 stage decides which category the specification fits and says why. Gate 1 shows the category with where it came from
@@ -403,8 +412,9 @@ python n8n/tests/run_tests.py happy github           # some of them
 
 Each scenario starts a real run through the Intake API, reads the real emails in Mailpit, opens and submits the real
 decision pages, sends GitHub webhook deliveries signed with the app's webhook secret (as GitHub does) and checks the
-record through the n8n API. The runner's GitHub App code has its own unit tests against a pretend GitHub:
-`python runner/tests/test_github_app.py`.
+record through the n8n API. `python n8n/tests/run_tests_extra.py` (about 20 minutes) covers the rarer paths: every
+expiry, results the simulation cannot give, size limits, and n8n waking a run too early (below). Run one suite at a
+time. The runner has its own tests (runner README, Tests).
 
 The agent's Markdown (spec drafts, findings, release notes) is turned into HTML by one file, `n8n/markdown.js`, which
 `build_workflows.py` puts into the nodes that need it: one parser, with one style for pages and emails and one for

@@ -2,7 +2,7 @@
 
 ## Result
 
-The workflow works from start to finish with the real agent, GitHub, Google Drive and Odoo. The tests found **9 defects**. Defects 2 (agent cost) and 4 (tables and code blocks) were fixed the same day; see [After the fixes](#after-the-fixes). Fix defect 1 before relying on the workflow for client work: a gate can close by itself.
+The workflow works from start to finish with the real agent, GitHub, Google Drive and Odoo. The tests found **9 defects**. All were fixed the same day, except one part of defect 3 that needs a setting on n8n itself; see [After the fixes](#after-the-fixes).
 
 The results below are from before the fixes.
 
@@ -24,11 +24,11 @@ The results below are from before the fixes.
 
 ## Defects
 
-### 1. High: a gate can close by itself long before its time limit
+### 1. High, fixed: a gate can close by itself long before its time limit
 - **What happens:** a run closes as "nobody answered", although the time limit (14 days) was not reached. In the test the gate closed after 44 seconds.
 - **When:** a stage result or an answer arrives in about the last 70 seconds before that wait's own limit (for example minute 39 to 40 of analyse). This should be rare. No live run so far was hit.
-- **Cause:** n8n starts a timer shortly before a wait limit and does not cancel it when the answer arrives first (`wait-tracker.js`, n8n 2.48.4). The timer then ends whatever the run waits for next. From the code, it can also end a *stage* wait early in the same way; that was not seen in a test.
-- **Suggested fix:** after "Wait for the stage" and "Wait for the decision", if there is no answer and the real deadline has not passed, go back to waiting for the time left.
+- **Cause:** n8n starts a timer shortly before a wait limit and does not cancel it when the answer arrives first (`wait-tracker.js`, n8n 2.48.4). The timer then ends whatever the run waits for next. It can also end a *stage* wait early in the same way.
+- **Fix:** each wait now has a fixed end time. A run that wakes without an answer before that time goes back to waiting. Real time limits work as before. The new test `early_timer` fails on the old workflow and passes on the new one.
 
 ### 2. High, fixed: agent costs are counted more than once
 - **What happens:** the emails, run report, `ca_runs` and the cost limit all use a figure that is too high, so the Cost limit gate also opens too early.
@@ -42,33 +42,34 @@ The results below are from before the fixes.
 | R-20261222-5752 | 1.80 | 0.99 |
 | R-20261221-3313 | 4.02 | 3.33 |
 
-### 3. Medium: large documents are refused with a raw error
+### 3. Medium, fixed for the form; the API needs an n8n setting: large documents are refused with a raw error
 - **What happens:** the intake API promises up to 4 files of 10 MB. Two files of 9.9 MB get `500 There was a problem executing the workflow`. One file of 9.9 MB works.
-- **Cause:** n8n's request limit is 16 MB by default (`N8N_PAYLOAD_SIZE_MAX`).
-- **Suggested fix:** set it to about 64 on n8n, on the laptop and the server, or promise a smaller total. Large uploads through the form were not tested.
+- **Cause:** n8n's request limit is 16 MB by default (`N8N_PAYLOAD_SIZE_MAX`). The runner's own limit (40 MB) was also below four full-size documents.
+- **Fix:** the runner now takes four documents of 10 MB. The form does not have n8n's limit: three files of 9.9 MB went through it in Chrome.
+- **Still open:** one API request can carry about 11 MB of files until `N8N_PAYLOAD_SIZE_MAX=64` is set on n8n. On the laptop that n8n is shared with another project, so it was not changed. `n8n/README.md` describes the limit and the setting.
 
 ### 4. Medium, fixed: tables and code blocks are unreadable for the approver
 - **What happens:** the agent's tables and code blocks show as raw text, such as `| Field | Type | |---|---|`, on the Gate 1 page, in the Google Doc and in the Word file.
 - **Cause:** `md()` in `n8n/build_workflows.py` handles only headings, lists, bold and inline code.
 - **Fix:** one Markdown converter, `n8n/markdown.js`, now serves the pages, emails and documents. It also handles nested lists, quotes and links, and shows any HTML in a text as plain text. The simulated spec now has a table and a code block, so the suites check them.
 
-### 5. Medium, not active today: two Odoo checks at once make Gate 2 fail falsely
+### 5. Medium, fixed: two Odoo checks at once make Gate 2 fail falsely
 - **What happens:** Gate 2 reports "install failed" for a good module when two checks run in one sandbox.
 - **Cause:** in test mode Odoo starts its web server even with `--no-http`, so both checks want the same port. `MAX_PARALLEL_CHECKS` is 2.
-- **Why not active:** the runner does one stage at a time (`MAX_PARALLEL_JOBS` is 1).
-- **Suggested fix:** give each check its own `--http-port`, or set `MAX_PARALLEL_CHECKS` to 1.
+- **Not active at the time:** the runner does one stage at a time (`MAX_PARALLEL_JOBS` is 1).
+- **Fix:** each check gets its own ports. The new test `test_two_checks_at_once` fails on the old code and passes on the new.
 
-### 6. Low: compiled Python files can be committed to the client's repository
-`git add -A` in the runner includes `__pycache__` when the repository has no `.gitignore`. Once, this also made the retrospective stage fail at `git checkout`. In both live builds the agent added a `.gitignore` itself, which hid the problem. Suggested fix: exclude these files in the runner.
+### 6. Low, fixed: compiled Python files can be committed to the client's repository
+`git add -A` in the runner includes `__pycache__` when the repository has no `.gitignore`. Once, this also made the retrospective stage fail at `git checkout`. In both live builds the agent added a `.gitignore` itself, which hid the problem. Fix: the runner leaves these files out of every commit, without touching the client's own `.gitignore`, and the checks no longer create them.
 
-### 7. Low: draft numbers do not match
-The page and Drive said "v1" and "v2" while the document's own text said "v2" and "v3", because the agent counts the questions round too. Suggested fix: give the agent the draft number.
+### 7. Low, fixed: draft numbers do not match
+The page and Drive said "v1" and "v2" while the document's own text said "v2" and "v3", because the agent counts the questions round too. Fix: the runner tells the agent which draft number to write, the same one Gate 1 and Drive show.
 
-### 8. Low: the reviewing agent cannot run `git status` or `git diff`
-It said so in its first review and read the files directly instead. Suggested fix: allow read-only git commands in the review stage.
+### 8. Low, fixed: the reviewing agent was refused `git status` and `git diff`
+It said so in its first review and read the files directly instead. The session logs show that the permission existed. The agent used the repository's full path, or joined the command to others that are not allowed, and the whole line was refused. Fix: the read-only git commands now also work with the full path, and the agent is told to run one command per call. Commands that change anything stay refused.
 
-### 9. Low: a documented test command does not work on Windows
-`runner/tests/test_github_app.py` needs `fcntl`, which exists only on Linux. Suggested fix: document the container command.
+### 9. Low, fixed: a documented test command does not work on Windows
+`runner/tests/test_github_app.py` needs `fcntl`, which exists only on Linux. Fix: the documentation now gives the command that runs it inside the runner, on any host.
 
 ## Live runs
 
@@ -126,16 +127,23 @@ It said so in its first review and read the files directly instead. Suggested fi
 - **Other:** cost limit and no limit, Drive refused, OCA per client, at Gate 1 and in the library, Odoo 16. Drive saving was also tested against the real Drive, on the split layout.
 
 ## After the fixes
-Defects 2 and 4 are fixed and deployed on the laptop, in both layouts.
+The fixes are deployed on the laptop, in both layouts.
 
 | Test | Result |
 |---|---|
-| Runner stage tests, with a new one for the cost of resumed sessions | 15 of 15 pass |
-| Markdown tests, including HTML safety and 7 texts from real runs | 16 of 16 pass |
+| Runner stage tests, with new ones for costs, two checks at once, compiled files, draft numbers and request size | 17 of 17 pass, also with two halves running at the same time |
+| GitHub App unit tests, with the documented command | 20 of 20 pass |
+| Markdown tests, including HTML safety and 7 texts from real runs (after defects 2 and 4) | 16 of 16 pass |
 | Existing suite, both layouts | 27 of 27 pass on each |
-| Extra suite, both layouts | 7 of 8 pass on each (defect 3, not fixed yet) |
-| `happy`, `gate2_fail`, `oca_client` and `drive` again, after the last change to the document style | Pass on both layouts |
-| Drive test against the real Google Drive | Pass on the split layout; Word file also checked by eye |
+| Extra suite, both layouts, with the new `early_timer` | 9 of 9 pass on each |
+| Intake form in Chrome with three files of 9.9 MB, simulated run | Pass: all bytes reached the runner; the run went on to Gate 3 |
+| Runner with four documents of 10 MB in one request | Accepted |
+| Read-only git with the full path, real Claude Code with the review stage's permissions | Pass; a commit is still refused |
+| Drive test against the real Google Drive | Pass on the split layout |
+
+`intake_checks` now sends as many large files as fit in this n8n's request limit: one of 9.9 MB today, four once the limit is raised.
+
+The fixes to what the agent is told (draft number, one command per call) have not been seen in a live run yet.
 
 The corrected cost has not been seen in a live run yet. The next live run shows it: `agent_finished` in the runner log has the stage's own cost (`cost_usd`) and the session's total (`session_cost_usd`).
 
@@ -153,7 +161,7 @@ The corrected cost has not been seen in a live run yet. The next live run shows 
 
 ## Left behind by the tests
 - Several hundred test runs in `ca_runs`, plus their emails in Mailpit.
-- Seven test folders in Google Drive under *Pilot*: R-20261222-5736, 5791, 5793, 5794, 5795, 6559 and 7280, and the test client folder with R-20261222-7312. They can be deleted.
+- Eight test folders in Google Drive under *Pilot*: R-20261222-5736, 5791, 5793, 5794, 5795, 6559, 7280 and 8340, and the test client folder with R-20261222-7312. They can be deleted.
 - The `x_partner_ref_code` module is now in `main` of `test-client-addons`.
 - Settings and clients are back to their earlier values, and no run is open.
 

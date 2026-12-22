@@ -1,7 +1,7 @@
 """
 More end-to-end paths of the CA workflows: the branches run_tests.py does not reach. Same stack, same helpers, no AI, no cost.
 
-    python n8n/tests/run_tests_extra.py                  # every scenario (about 6 minutes)
+    python n8n/tests/run_tests_extra.py                  # every scenario (about 20 minutes)
     python n8n/tests/run_tests_extra.py expiries delivered   # only the named scenarios
 
 Never run it at the same time as run_tests.py: both change ca_settings for a moment and need the runner's queue.
@@ -13,6 +13,8 @@ simulated stage keeps the runner itself busy.
 import base64
 import concurrent.futures as cf
 import json
+import os
+import subprocess
 import sys
 import time
 import urllib.parse
@@ -23,6 +25,7 @@ from run_tests import Fail, check, close, decide, decision_link, github, http, k
     run_row, start, strip, wait_for
 
 RUNNER_TOKEN = t.secret("runner_token")
+N8N_CONTAINER = os.environ.get("N8N_CONTAINER", "n8n-local-n8n-1")
 
 
 # ---------------------------------------------------------------- helpers
@@ -223,10 +226,14 @@ def t_intake_checks():
         check("<script>alert(1)" not in page and "&lt;script&gt;alert(1)" in page, f"the project name is not escaped on the Gate 1 {where}")
         check(all(d["name"] in page for d in docs), f"the Gate 1 {where} does not list every document")
     close(run)
-    # the size limits that are promised: one file just under 10 MB, then several large ones together
+    # the size limits that are promised: files just under 10 MB, as many as fit in one API request to this n8n
+    # (N8N_PAYLOAD_SIZE_MAX, in MB; 16 unless set). The form has no such limit; the runner takes all 4.
+    env = subprocess.run(["docker", "exec", N8N_CONTAINER, "printenv", "N8N_PAYLOAD_SIZE_MAX"], capture_output=True, text=True)
+    fits = min(4, int((int(env.stdout.strip() or 16) * 1024 * 1024 - 100_000) // (9_900_000 * 4 / 3)))
+    print(f"       intake_checks: API requests of up to {fits} x 9.9 MB fit in this n8n", flush=True)
     big = []
-    for n in (1, 2, 3):
-        kinds_ = ("FS", "TS", "BRS")[:n]
+    for n in range(1, fits + 1):
+        kinds_ = ("FS", "TS", "BRS", "CFD")[:n]
         code, ans = post_run(project=f"Large files: {n} x 9.9 MB", documents=[doc_of(k, f"{k}.txt", size=9_900_000) for k in kinds_])
         if code != 202:
             big.append(f"{n} file(s) of 9.9 MB refused: {code} {str(ans)[:200]}")
@@ -357,9 +364,48 @@ def t_delivered():
             wait_for(run, "failed: analyse")
 
 
-SCENARIOS = {f.__name__[2:]: f for f in [t_build_round_limit, t_github_closed, t_intake_checks, t_double_click,
+def t_early_timer():
+    """n8n leaves the timer of a wait running when the answer comes just before the wait's limit, and that timer wakes the
+    run's next wait. The next wait must go on: a gate stays open and takes its decision, a stage gets its result."""
+    LIMIT = 60                                                     # the analyse wait of a sim-slow run, in seconds
+    held, passed = [], []
+
+    def one(delay, approve_at_once):
+        time.sleep(delay)
+        run = start("sim-slow", f"Early timer: {'stage' if approve_at_once else 'gate'} {delay}")
+        t.runner_request(f"{run}-analyse-1")
+        t0 = time.time()
+        time.sleep(LIMIT - 20)                                     # n8n sets its timers once a minute, up to 70 s ahead
+        deliver(run, "analyse", 1, "done", details={"module": "x_early", "ts_draft": "# Early", "acceptance_criteria": ["AC-1 x"]})
+        wait_for(run, "waiting: Gate 1", timeout=30)
+        if approve_at_once:
+            decide(run, "gate1", {"decision": "Approve", "comment": ""})
+        time.sleep(max(0, t0 + LIMIT + 15 - time.time()))          # past the first wait's limit
+        row = run_row(run)
+        if approve_at_once:
+            check(row["pending_gate"] in ("", None, "gate3"), f"the build's wait was ended early: {row['status']} {row['summary']}")
+        else:
+            check(row["status"] == "waiting: Gate 1", f"the gate closed by itself: {row['status']} {row['summary']}")
+            decide(run, "gate1", {"decision": "Approve", "comment": ""})
+        wait_for(run, "waiting: Gate 3", timeout=600)              # the build waits for the runner, busy with the slow stages
+        check(run_row(run)["rounds_build"] == 1, "the build was sent twice")
+        check(not any(k[0] == "gate expired" for k in kinds(run)), "an expiry was logged")
+        node = "Stage result" if approve_at_once else "Decision received"
+        execution = t.api("GET", f"/executions/{run.split('-')[-1]}?includeData=true")
+        runs = execution["data"]["resultData"]["runData"].get(node, [])
+        woken = [r for r in runs if (r["data"]["main"][0] or [{"json": {}}])[0]["json"].get("keep_waiting")
+                 and not (approve_at_once and r["startTime"] / 1000 > t0 + LIMIT + 15)]
+        (passed if approve_at_once else held).append(len(woken))
+        close(run)
+
+    # started half a minute apart, so that n8n has set the timer of at least one run of each kind when its answer comes
+    together(*[lambda d=d, a=a: one(d, a) for d, a in ((0, False), (30, False), (8, True), (38, True))])
+    check(sum(held) and sum(passed), f"n8n woke no run early (gates {held}, stages {passed}), so nothing was tested")
+
+
+SCENARIOS = {f.__name__[2:]: f for f in [t_early_timer, t_build_round_limit, t_github_closed, t_intake_checks, t_double_click,
                                          t_gate4_off_no_limit, t_expiries, t_contract_refused, t_delivered]}
-ALONE = {"gate4_off_no_limit", "expiries", "contract_refused", "delivered"}   # change settings or clients, or fill the runner
+ALONE = {"early_timer", "gate4_off_no_limit", "expiries", "contract_refused", "delivered"}   # change settings or clients, or fill the runner
 
 
 def main():

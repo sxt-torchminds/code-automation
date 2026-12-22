@@ -92,7 +92,7 @@ JOB_RETENTION_DAYS = int(os.environ.get("JOB_RETENTION_DAYS", "30"))   # job fil
 RUN_FOLDER = re.compile(r"^R-\d{8}-\d{1,6}$")
 
 CONTRACT_VERSION = "1"
-MAX_BODY_BYTES = 40_000_000                    # spec documents travel base64-encoded in analyse requests
+MAX_BODY_BYTES = 60_000_000                    # 4 spec documents of 10 MB, base64-encoded (a third more), with room to spare
 MAX_DOCUMENT_BYTES = 10_000_000                 # one document, decoded
 MAX_WEBHOOK_BYTES = 40_000_000                  # GitHub caps a webhook payload at 25 MB (base64 adds a third)
 WORK_DIR = os.environ.get("WORK_DIR", "/work")

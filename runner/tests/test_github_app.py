@@ -1,7 +1,10 @@
 """
 Unit tests for the runner's GitHub App code, against a pretend GitHub served on 127.0.0.1.
 
-    python runner/tests/test_github_app.py
+    docker cp runner/tests/test_github_app.py code-automation-runner-1:/tmp/test_github_app.py
+    docker exec -e RUNNER_DIR=/runner code-automation-runner-1 python3 /tmp/test_github_app.py
+
+It runs inside the runner: the runner's code needs Linux.
 
 The pretend GitHub checks what the real one checks: the app's JSON Web Token must be RS256-signed with the
 app's key and carry the app id, an installation token must be asked for with the repositories and permissions it
@@ -26,8 +29,10 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-RUNNER = os.path.dirname(HERE)
-ROOT = os.path.dirname(RUNNER)
+RUNNER = os.environ.get("RUNNER_DIR") or os.path.dirname(HERE)
+# the image keeps the contract inside the runner's folder, the repository next to it
+CONTRACT = next(p for p in (os.path.join(RUNNER, "contract"), os.path.join(os.path.dirname(RUNNER), "contract"))
+                if os.path.isdir(p))
 APP_ID = 424242
 KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
 
@@ -149,7 +154,7 @@ APP_DIR = tempfile.mkdtemp(prefix="ca-github-app-")
 for k in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"):
     os.environ.pop(k, None)
 os.environ.update(GITHUB_APP_DIR=APP_DIR, GITHUB_API_URL=f"http://127.0.0.1:{SERVER.server_address[1]}",
-                  CONTRACT_DIR=os.path.join(ROOT, "contract"), SECRETS_DIR=APP_DIR)
+                  CONTRACT_DIR=CONTRACT, SECRETS_DIR=APP_DIR)
 sys.path.insert(0, RUNNER)
 import app  # noqa: E402
 
