@@ -70,32 +70,32 @@ limit, and that timer wakes the run's next wait. A run woken early with no answe
 | After | Goes to |
 |---|---|
 | intake | analyse |
-| any stage asks questions (`needs_input`) | **Questions** gate (approver), then the same stage again with the answers |
-| analyse done | **Gate 1** (approver), on draft v1, v2 …: **Approve** → build (continuing the analyse session); **Request changes** + comment → analyse with the feedback, which writes the next draft; **Reject** + comment → run closed as `rejected: Gate 1`, the requester and the approver get the reason, nothing is built. The approver also confirms or changes the **category** (see below). With Google Drive on, the draft is also saved in the client's Drive folder and attached as Word (see "Google Drive") |
+| any stage asks questions (`needs_input`) | **Questions** gate, then the same stage again with the answers |
+| analyse done | **Gate 1**, on draft v1, v2 …: **Approve** → build (continuing the analyse session); **Request changes** + comment → analyse with the feedback, which writes the next draft; **Reject** + comment → run closed as `rejected: Gate 1`, nothing is built. The submitter also confirms or changes the **category** (see below). With Google Drive on, the draft is also saved in the client's Drive folder and attached as Word (see "Google Drive") |
 | build done or failed with checks | **Gate 2** (automatic): every check ok → review; otherwise the run fails with the failing checks |
 | review done | **Gate 3**: Merged → Gate 4 (or retro when Gate 4 is off); Changes requested + comment → build; Closed → run closed |
-| | Test runs: the approver records it on the decision page. Live runs: GitHub reports it (Workflow B); the page stays as a manual fallback |
+| | Test runs: the submitter records it on the decision page. Live runs: GitHub reports it (Workflow B); the page stays as a manual fallback |
 | | Live runs: a review with comments on lines of code passes those comments to the build with the review's summary |
-| Gate 3 merged | **Gate 4** (approver, `gate4_enabled`): Released → retro; UAT failed + defects + comment → build with the feedback |
-| retro done | **Gate 5** (curator): keep, edit (wording, level) or reject each lesson → `remember` with the kept ones, or done |
+| Gate 3 merged | **Gate 4** (`gate4_enabled`): Released → retro; UAT failed + defects + comment → build with the feedback |
+| retro done | **Gate 5**: keep, edit (wording, level) or reject each lesson → `remember` with the kept ones, or done |
 | a temporary failure, or no result in time | **Retry** gate: Retry (same input, new attempt) or Stop. At most 2 retries per stage |
 | a permanent failure | run failed |
 | a gate not answered within `gate_expiry_hours` | run expired (a reminder is sent first, after `reminder_hours`) |
 | more than `max_rounds` attempts at analyse or build | run failed (retries and answered questions do not count as rounds) |
-| the run's agent cost has reached its limit (`max_run_cost_usd`) when a stage is due | **Cost limit** gate (approver): Continue with a higher limit for this run (more than already spent) → that stage; Stop → `failed: cost limit` |
+| the run's agent cost has reached its limit (`max_run_cost_usd`) when a stage is due | **Cost limit** gate: Continue with a higher limit for this run (more than already spent) → that stage; Stop → `failed: cost limit` |
 
 **Notes for the agent.** Every page has a comment box. A comment that sends work back (Request changes,
 Changes requested, UAT failed) reaches that stage as `feedback`. A comment given with an answer that sends nothing
 back (Approve, Merged, Released, Retry, Gate 5) is a **note**: it goes with every later stage as `input.notes`
 (gate, outcome, note, who, when), including retries, so a person can tell the agent how to do something without
-rejecting the work. A Reject comment closes the run and goes to the requester instead.
+rejecting the work. A Reject comment closes the run and is the reason in the closing email.
 
 Each attempt has its own `request_id` (`<run_id>-<stage>-<attempt>`), so the runner never runs one twice and a late
 result of an earlier attempt is recognised and ignored.
 
 ## Gates and links
 
-- Every gate is a branded HTML email to the right person (approver; curator at Gate 5) with the run's facts,
+- Every gate is a branded HTML email to the person who submitted the run, with the run's facts,
   the content to judge and one button. The button opens a decision page served by **CA – decision**.
 - Each link carries a one-time random token (160 bits) stored with the run and compared in constant time. It
   works once, for that gate only, until `gate_expires_at`. The run clears it at the next step.
@@ -106,6 +106,34 @@ result of an earlier attempt is recognised and ignored.
   neither a forwarded email nor the resume URL alone can wake a run.
 - If a run was stopped by hand in n8n, the next answer finds that out, tells the person, and marks the run
   `stopped` in the record with an event.
+
+## Who gets which email
+
+The person who submits a run decides everything about it. The admins (`admin_emails`) are kept informed.
+
+| Email | Submitter | Admins |
+|---|---|---|
+| Run started, run ended (with the run report), run not started | Yes | Copy |
+| Questions, Gates 1, 3, 4 and 5 | **Decides** | No |
+| Cost limit | **Decides** | Copy |
+| Retry (a stage failed) | **Decides** | Copy |
+| Reminder | Yes, with the link | Copy |
+| Workflow error (the run is closed) | What happened, and to start a new run | Own alert, with the link to the execution |
+| Client added or deactivated, OCA repositories changed | Yes | Yes |
+| Weekly OCA library problems | | Yes |
+
+- **A copy has no button and no link** and says that no action is needed. It is made from the submitter's email by
+  taking them out (`adminCopy`), so nobody can decide with it.
+- **One email per person:** an admin who submits a run gets the submitter's email only.
+- **No submitter** (an API run without `requested_by`): the first address in `admin_emails` decides; other admins get
+  the copies.
+- **Every form asks for the person's company email**, because people may share one n8n login. The address must be on a
+  domain in `email_domains`. One that is not is refused with the reason and gets no email: the client forms show the
+  reason on the page; the intake form answers before the checks run, so the first admin gets *Run not started*.
+- **The address is what the person typed, not proof of who they are.** The n8n login is recorded next to it: in the
+  *run started* event, and in the client emails.
+- **Peer review:** the submitter approves the spec, so a different developer should review and merge the pull request
+  at Gate 3. GitHub decides who may merge.
 
 ## The record (data tables)
 
@@ -126,16 +154,16 @@ time to decision, UAT defects, cost per run, lessons kept.
 
 | Column | Default | Meaning |
 |---|---|---|
-| `approver_email` | | Gates 1, 3, 4, questions, retry; failure emails |
-| `curator_email` | the approver | Gate 5 |
 | `sender_email` | | From address of every email |
 | `n8n_url` | | The address people's browsers reach n8n at; links are built from it (the public HTTPS address on the server) |
 | `max_rounds` | 3 | Attempts at analyse or build before the run fails |
 | `gate_expiry_hours` | 336 (14 days) | A gate closes the run as expired after this |
 | `reminder_hours` | 48 | First reminder after this, then at most one a day |
 | `gate4_enabled` | true | Gate 4 (UAT and release sign-off) on or off |
-| `admin_emails` | the approver | Who may use the Add a client form (comma-separated); they also get its confirmation emails |
-| `max_run_cost_usd` | 250 | Agent cost limit per run, in USD (0: none). When a run has reached it, the next stage waits at the Cost limit gate. Each stage also has the runner's own cap (`--max-budget-usd`), so one stage cannot run away either |
+| `admin_emails` | | The admins (comma-separated): they get the copies and alerts ("Who gets which email"). An n8n login may use the client forms only when its email is in this list. With one shared login in the list, everyone who has that login can change clients |
+| `email_domains` | the domains of `admin_emails` | The company's email domains (comma-separated), for example `company.com`. Every address typed on a form or sent by API must be on one of them |
+| `approver_email`, `curator_email` | | No longer used: the submitter decides. `approver_email` stands in only while `admin_emails` is empty |
+| `max_run_cost_usd` | 350 | Agent cost limit per run, in USD (0: none). When a run has reached it, the next stage waits at the Cost limit gate. Each stage also has the runner's own cap (`--max-budget-usd`), so one stage cannot run away either |
 | `drive_enabled` | false | Save each Gate 1 draft in Google Drive and attach it to the email (see "Google Drive") |
 | `drive_root_folder_id` | | The Drive folder that holds one folder per client: the last part of its address in the browser |
 
@@ -182,12 +210,13 @@ page into a Google Doc or export it as Word). Set it up once:
 
 ```json
 {"client": "pilot", "project": "Credit limit check on sales orders", "category": "enhancement", "priority": "normal",
- "mode": "live", "requested_by": "someone@example.com",
+ "mode": "live", "requested_by": "someone@company.com",
  "documents": [{"kind": "FS", "name": "FS-SAL-07.md", "media_type": "text/markdown", "content_base64": "..."}]}
 ```
 
 Answers `202 {"accepted": true, "run_id": "R-…"}`, or `400 {"accepted": false, "errors": [...]}` listing every
-problem. The form and the API go through the same checks: an active client in `ca_clients`, category, priority, a valid branch name, an
+problem. `requested_by` is the person who decides at every gate; without it the first admin does. The form and the API go
+through the same checks: a company email (`email_domains`), an active client in `ca_clients`, category, priority, a valid branch name, an
 FS document, at most 4 documents of different kinds, .pdf/.docx/.md/.txt only, no path characters, at most 10 MB each.
 
 One API request must also fit n8n's own limit, `N8N_PAYLOAD_SIZE_MAX` (16 MB unless set): about 11 MB of files in
@@ -198,7 +227,7 @@ n8n. The form does not have this limit.
 `category` is `enhancement`, `report` or `auto`. With `auto` (the form's "Not sure, let the AI suggest") the analyse
 stage decides which category the specification fits and says why. Gate 1 shows the category with where it came from
 (the requester, or the agent and its reason; the agent's view is shown when it disagrees with the requester). The
-approver is asked to confirm or change it only when something is open: the requester was not sure, or the agent
+submitter is asked to confirm or change it only when something is open: the requester was not sure, or the agent
 disagrees. When requester and agent agree, the category is a fact on the page, not a field (Request changes with a
 comment can still change it). Later stages get the confirmed category, which picks their playbook. `ca_runs.category`
 always holds the current value; `ca_run_events` records "category suggested" and "category changed".
@@ -220,7 +249,7 @@ The client register is the `ca_clients` table. A client is added once its GitHub
 GitHub App (README, "GitHub App") is installed on the client's code repository and on its memory repository. Nothing
 secret is entered anywhere: GitHub access is the app's, with a token limited to the run's repositories each time.
 
-**People:** the **Add a client** form (`/form/ca-add-client`, n8n login, only `admin_emails`): client name, short name,
+**People:** the **Add a client** form (`/form/ca-add-client`, n8n login, only `admin_emails`): your company email, client name, short name,
 code repository, memory repository, default branch (optional, `main`), Odoo version, edition, and the OCA repositories
 the client runs in production (optional). The form offers only the Odoo versions the runner builds and tests on (20.0
 and 16.0: `ODOO_VERSIONS` in `build_workflows.py`), Community or Enterprise; the API refuses any other version with the
@@ -234,7 +263,7 @@ repositories** form (`/form/ca-client-oca`, same people) replaces a client's OCA
 ```json
 {"action": "add", "client": "acme", "display_name": "Acme Sdn Bhd", "code_repo": "acme-co/acme-odoo-addons",
  "memory_repo": "our-company/memory-acme", "default_branch": "main", "version": "20.0", "edition": "community",
- "actor": "admin@example.com"}
+ "actor": "admin@company.com"}
 ```
 
 | Answer | When |
@@ -278,7 +307,7 @@ In n8n:
   cannot be added). An added repository is saved to the client in `ca_clients` (`changed_by` names the run), the
   library fetches it, and the build may depend on it; a declined one reaches the build and review as a decision to
   follow (`input.oca_decisions`). Both are logged (`oca repo added` / `oca repo declined`) and recorded in `gate1`.
-  An addition changes the client register, so the admins get the same "OCA repositories changed" email as for a
+  An addition changes the client register, so the submitter and the admins get the same "OCA repositories changed" email as for a
   change made with the form (the run, what was added, the list before and after, who decided); if that email cannot
   be sent, the run goes on.
 - **Gate 3 and the run report** list every OCA module the change depends on, with its repository, commit and licence
@@ -353,7 +382,7 @@ step:
 3. **The client**: registered in `ca_clients` (the Add a client form checks it), the GitHub App installed on its
    code repository and its memory repository, the client's Odoo version (`20.0` or `16.0`) and edition. For the first
    run use `test-client` (`test-client-addons`, `memory-test-client`), not a real client.
-4. **The cost limit**: `max_run_cost_usd` in `ca_settings` (USD 250). Each stage also has its own cap (runner
+4. **The cost limit**: `max_run_cost_usd` in `ca_settings` (USD 350). Each stage also has its own cap (runner
    README, Stages). When the run reaches the limit, the next stage waits for a Cost limit decision.
 5. **Gate 3 from GitHub** (pick one):
    - **No tunnel (simplest):** nothing to set up. The missed-delivery check asks GitHub every 10 minutes, so a merge
@@ -412,7 +441,8 @@ python n8n/tests/run_tests.py happy github           # some of them
 
 Each scenario starts a real run through the Intake API, reads the real emails in Mailpit, opens and submits the real
 decision pages, sends GitHub webhook deliveries signed with the app's webhook secret (as GitHub does) and checks the
-record through the n8n API. `python n8n/tests/run_tests_extra.py` (about 20 minutes) covers the rarer paths: every
+record through the n8n API. `python n8n/tests/run_tests_extra.py` (about 20 minutes) covers the rarer paths: who
+gets which email, every
 expiry, results the simulation cannot give, size limits, and n8n waking a run too early (below). Run one suite at a
 time. The runner has its own tests (runner README, Tests).
 
@@ -429,7 +459,7 @@ node n8n/tests/test_markdown.js [file.md ...]
 |---|---|
 | `form` | The generated forms: no base branch field, run mode on the laptop form only, "Project name"; the Add a client form (with its OCA field, offering Odoo 20.0 and 16.0) and the Change OCA repositories form need a login and ask for no secret; the deployed intake form lists exactly the active clients; the API's own base branch is used |
 | `clients` | Admin token required; every bad field listed; an Odoo version the runner cannot build refused with the reason; duplicate name or repo refused; a repo the app cannot reach refused; a new client is saved, put on the intake form, confirmed by email, and starts runs from its own branch with its own profile; deactivated, it is off the form and refused (GitHub check simulated) |
-| `category` | "Not sure": analyse suggests the category, Gate 1 shows why and preselects it, the approver changes it, the build gets the confirmed one; a chosen category the agent agrees with is a fact, not a field; one it disputes is asked, the requester's preselected |
+| `category` | "Not sure": analyse suggests the category, Gate 1 shows why and preselects it, the submitter changes it, the build gets the confirmed one; a chosen category the agent agrees with is a fact, not a field; one it disputes is asked, the requester's preselected |
 | `happy` | Every gate by its page, Gate 4 released, a lesson kept with edited wording; record, events, memory decisions, closing email with the run report summary and the full report attached (every section), cost per stage in the record; the FS file reaches the runner byte for byte (SHA-256); the spec's field table and code block are real ones on the page, in the email and in the report |
 | `questions_reject` | Questions loop; the answers reach analyse; Gate 1 Request changes needs a comment, reaches analyse as feedback (not a note), the next draft is v2 and the record names v1; closed at Gate 3 |
 | `gate1_reject` | Gate 1 Reject needs a comment; the run closes as `rejected: Gate 1` without building; the page and the email give the reason |

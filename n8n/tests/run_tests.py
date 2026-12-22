@@ -173,18 +173,39 @@ def wait_for(run_id, want, timeout=300, what=None):
     raise Fail(f"{run_id}: no status '{what or want}' within {timeout} s (last: {last})")
 
 
-def mails(run_id, contains=""):
+TEST_DOMAIN = "code-automation.test"
+
+
+def test_settings():
+    """What both suites change while they run, as {name: value before}: nothing goes to the real Google Drive, and the
+    test people's email domain counts as a company domain. restore_settings puts it back."""
+    s = settings()
+    before = {"drive_enabled": bool(s.get("drive_enabled")), "email_domains": s.get("email_domains") or ""}
+    set_settings(drive_enabled=False, email_domains=", ".join(filter(None, [before["email_domains"], TEST_DOMAIN])))
+    return before
+
+
+def admins():
+    return [a.lower() for a in re.split(r"[;,\s]+", settings()["admin_emails"]) if a]
+
+
+def to_of(msg):
+    return sorted(t["Address"].lower() for t in msg["To"])
+
+
+def mails(run_id, contains="", copies=False):
+    """The run's emails, oldest first: the ones to the person who decides, or (copies) the admins' copies."""
     q = f'subject:"[{run_id}]"'
     res = json.loads(http("GET", f"{MAILPIT}/api/v1/search?" + urllib.parse.urlencode({"query": q, "limit": 200}))[1])
-    msgs = [m for m in res.get("messages", []) if contains in m["Subject"]]
+    msgs = [m for m in res.get("messages", []) if contains in m["Subject"] and (" Copy · " in m["Subject"]) == copies]
     return sorted(msgs, key=lambda m: m["Created"])
 
 
-def mail_waiting(run_id, contains, timeout=120):
+def mail_waiting(run_id, contains, timeout=120, copies=False):
     """The newest email of the run whose subject has this text, waiting for it (a Drive save can delay it)."""
     end = time.time() + timeout
     while True:
-        found = mails(run_id, contains)
+        found = mails(run_id, contains, copies)
         if found:
             return found[-1]
         if time.time() > end:
@@ -763,7 +784,7 @@ def t_cost_limit():
         set_settings(max_run_cost_usd=3)                         # analyse 0.84 + build 2.37 = 3.21 before review
         go, stop = start("sim-pass", "Cost limit: continue"), start("sim-pass", "Cost limit: stop")
     finally:
-        set_settings(max_run_cost_usd=old if old is not None else 250)
+        set_settings(max_run_cost_usd=old if old is not None else 350)
     for run in (go, stop):
         wait_for(run, "waiting: Gate 1")
         decide(run, "gate1", {"decision": "Approve", "comment": ""})
@@ -773,6 +794,12 @@ def t_cost_limit():
     msg, link = decision_link(go, "budget")
     body = strip(mail_html(msg))
     check("USD 3.21" in body and "review stage has not started" in body and "sample figures" in body, body[:400])
+    check(to_of(msg) == [f"requester@{TEST_DOMAIN}"], f"the Cost limit email went to {to_of(msg)}")
+    title = "Cost limit: The run has reached"                     # the project name also starts with "Cost limit:"
+    mail_waiting(go, title, copies=True)                          # sent just after the email with the link
+    copy = mails(go, title, copies=True)
+    check(len(copy) == 1 and to_of(copy[0]) == sorted(admins()) and "USD 3.21" in mail_html(copy[0]) and "<a " not in mail_html(copy[0]),
+          "the admins' copy of the Cost limit email")
     _, page = decide(go, "budget", {"decision": "Continue", "new_limit": "3", "comment": ""}, expect=400)
     check("must be more than 3.21" in page, "a limit below the amount spent was accepted")
     decide(go, "budget", {"decision": "Continue", "new_limit": "", "comment": ""}, expect=400)
@@ -835,6 +862,10 @@ def t_reminders():
     check(len(mails(run, "] Reminder ·")) == 2, "no reminder after 24 more hours")
     check(sum(k[0] == "reminder sent" for k in kinds(run)) == 2, "reminders not logged")
     check(http("GET", link)[0] == 200, "the reminder link does not work")
+    time.sleep(5)
+    copies = mails(run, "Reminder ·", copies=True)
+    check(len(copies) == 2 and all(to_of(m) == sorted(admins()) and "<a " not in mail_html(m) and run_row(run)["gate_token"] not in mail_html(m)
+                                   for m in copies), f"{len(copies)} admin copies of 2 reminders, or one with a link")
     close(run)
 
 
@@ -862,16 +893,17 @@ def t_form():
         wf = json.load(open(os.path.join(ROOT, "n8n", "workflows", target, "ca-code-run.json"), encoding="utf-8"))
         form = next(n for n in wf["nodes"] if n["type"] == "n8n-nodes-base.formTrigger")
         names = [f["fieldName"] for f in form["parameters"]["formFields"]["values"]]
+        check(names[0] == "email" and form["parameters"]["formFields"]["values"][0]["requiredField"], f"{target} form: no required email field first")
         check("base_branch" not in names, f"{target} form still asks for the base branch")
         check(("mode" in names) == (target == "laptop"), f"{target} form: run mode field {'missing' if target == 'laptop' else 'shown'}")
         check(any(f["fieldLabel"] == "Project name" for f in form["parameters"]["formFields"]["values"]), "no 'Project name' field")
         clients = json.load(open(os.path.join(ROOT, "n8n", "workflows", target, "ca-clients.json"), encoding="utf-8"))
         add = next(n for n in clients["nodes"] if n["type"] == "n8n-nodes-base.formTrigger")
         check([f["fieldName"] for f in add["parameters"]["formFields"]["values"]] ==
-              ["display_name", "client", "code_repo", "memory_repo", "default_branch", "version", "edition", "oca_repos"],
+              ["email", "display_name", "client", "code_repo", "memory_repo", "default_branch", "version", "edition", "oca_repos"],
               f"{target}: Add a client form fields changed")
         oca = next(n for n in clients["nodes"] if n["name"] == "Change OCA repositories form")
-        check([f["fieldName"] for f in oca["parameters"]["formFields"]["values"]] == ["client", "oca_repos"]
+        check([f["fieldName"] for f in oca["parameters"]["formFields"]["values"]] == ["email", "client", "oca_repos"]
               and oca["parameters"]["authentication"] == "n8nUserAuth", f"{target}: the Change OCA repositories form")
         check(add["parameters"]["authentication"] == "n8nUserAuth", f"{target}: Add a client form is open to anyone")
         versions = [o["option"] for f in add["parameters"]["formFields"]["values"] if f["fieldName"] == "version"
@@ -930,6 +962,9 @@ def t_clients():
     code, text = admin({**good, "version": "17.0", "simulate": "ok"})
     check(code == 400 and "Odoo version must be 20.0 or 16.0: the runner builds and tests on these versions only for now" in text,
           f"a version the runner cannot build: {code} {text[:300]}")
+    for wrong, why in (("someone@example.com", "Company email must end with"), ("", "Company email is required"), ("x", "must be one email address")):
+        code, text = admin({**good, "email": wrong, "simulate": "ok"})           # as the form sends it
+        check(code == 400 and why in text, f"company email {wrong!r}: {code} {text[:300]}")
     pilot = rows("ca_clients", client="pilot")[0]
     code, text = admin({**good, "client": "pilot"})
     check(code == 409 and "already exists" in text, f"duplicate short name: {code} {text[:200]}")
@@ -950,6 +985,7 @@ def t_clients():
         mail = [m for m in client_mails(key) if "Client added" in m["Subject"]]
         text = strip(mail_html(mail[-1])) if mail else ""
         check("Simulated" in text, "no 'Client added' email")
+        check(len(mail) == 1 and to_of(mail[0]) == sorted({f"admin@{TEST_DOMAIN}", *admins()}), f"'Client added' went to {[to_of(m) for m in mail]}")
         check("Odoo Enterprise for the checks Not available" in text and "checked with Odoo Community only" in text
               and "secrets/odoo-enterprise/token" in text, f"the Enterprise client's email: {text[:600]}")
         code, text = admin({**good, "simulate": "ok"})
@@ -1127,7 +1163,7 @@ def t_oca_gate1():
         check("(OCA: partner-contact not added)" in row["gate1"], f"Gate 1 record: {row['gate1']}")
         build = runner_request(f"{run}-build-1")
         check(build["input"].get("oca_decisions") == [{"repo": "partner-contact", "modules": ["partner_firstname"], "added": False,
-              "decided_by": "approver@code-automation.test"}], f"build input: {build['input'].get('oca_decisions')}")
+              "decided_by": "requester@code-automation.test"}], f"build input: {build['input'].get('oca_decisions')}")
         check("oca_repos" not in build["client_profile"], "a declined repository reached the runner")
         check(rows("ca_clients", client=key)[0]["oca_repos"] in ("", None), "a declined repository was added to the client")
         check(("oca repo declined", "analyse", "gate1", "OCA/partner-contact") in kinds(run), "no 'oca repo declined' event")
@@ -1155,9 +1191,10 @@ def t_oca_gate1():
         text = strip(mail_html(mail[-1])).replace(" ,", ",")
         check(f"during run {run}" in text and "Added at Gate 1 OCA/partner-contact (partner_firstname)" in text
               and "OCA repositories before none" in text and "OCA repositories now OCA/partner-contact" in text
-              and "Decided by approver@code-automation.test" in text and "Test run (simulated)" in text
+              and "Decided by requester@code-automation.test" in text and "Test run (simulated)" in text
               and "Change OCA repositories form" in text, f"the Gate 1 OCA email: {text[:600]}")
         check(mail[-1]["To"] and all(t["Address"] for t in mail[-1]["To"]), "the Gate 1 OCA email has no recipient")
+        check(to_of(mail[-1]) == sorted({f"requester@{TEST_DOMAIN}", *admins()}), f"the Gate 1 OCA email went to {to_of(mail[-1])}")
         decide(run, "gate3", {"outcome": "Closed without merging", "comment": "End of test."})
         wait_for(run, "closed: not merged")
         report = strip(attachment_text(mail_waiting(run, "closed"), f"{run} run report.html"))
@@ -1330,14 +1367,13 @@ def main():
     results = []
     # Test runs never write to the real Google Drive: Drive is off while they start (the drive scenario turns it on
     # for its own runs only), and the setting is put back afterwards.
-    drive_was = bool(settings().get("drive_enabled"))
-    set_settings(drive_enabled=False)
+    before = test_settings()
     try:
         with cf.ThreadPoolExecutor(max_workers=8) as pool:
             results += pool.map(run_one, [n for n in names if n not in ALONE])
         results += [run_one(n) for n in names if n in ALONE]
     finally:
-        set_settings(drive_enabled=drive_was)
+        set_settings(**before)
     left = [r["run_id"] for r in rows("ca_runs") if not r.get("finished_at") and r.get("requested_by") == "requester@code-automation.test"]
     if left:
         print(f"Test runs still open (a failed scenario left them): {', '.join(left)}")

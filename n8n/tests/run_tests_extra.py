@@ -70,6 +70,13 @@ def together(*jobs):
         raise Fail(" || ".join(errors))
 
 
+def wait_until(ready, problem, timeout=60):
+    end = time.time() + timeout
+    while not ready():
+        check(time.time() < end, problem)
+        time.sleep(2)
+
+
 def to_gate3(run):
     wait_for(run, "waiting: Gate 1")
     decide(run, "gate1", {"decision": "Approve", "comment": ""})
@@ -194,6 +201,10 @@ def t_intake_checks():
         "priority": ({"priority": "urgent"}, "Priority must be"),
         "branch": ({"base_branch": "a..b"}, "Base branch is not a valid"),
         "mode": ({"mode": "sim-nothing"}, "Run mode is not one of"),
+        "outside address": ({"requested_by": "someone@example.com"}, "Company email must end with"),
+        "look-alike domain": ({"requested_by": f"someone@{t.TEST_DOMAIN}.example.com"}, "Company email must end with"),
+        "two addresses": ({"requested_by": f"a@{t.TEST_DOMAIN}, b@example.com"}, "must be one email address"),
+        "not an address": ({"requested_by": "Tan"}, "must be one email address"),
         "no documents": ({"documents": []}, "(FS) is required"),
         "documents not a list": ({"documents": "x"}, "(FS) is required"),
         "TS without FS": ({"documents": [doc_of("TS", "a.md")]}, "(FS) is required"),
@@ -352,6 +363,11 @@ def t_delivered():
         found = json.loads(http("GET", f"{t.MAILPIT}/api/v1/search?{q}")[1]).get("messages", [])
         check(found, "no alert email")
         check("was closed as failed" in strip(mail_html(found[0])), "the alert does not name the run")
+        check(t.to_of(found[0]) == sorted(t.admins()) and "Open the execution" in mail_html(found[0]), "the alert is not the admins' own")
+        wait_until(lambda: mails(run, "The run stopped with an error"), "the submitter was not told about the crash")
+        told = mails(run, "The run stopped with an error")
+        check(len(told) == 1 and t.to_of(told[0]) == [f"requester@{t.TEST_DOMAIN}"] and "Start a new run once they have fixed it" in strip(mail_html(told[0])),
+              "the submitter's crash email")
 
     try:
         together(retries, lessons_none, retro_asks, memory_fails, without_checks, crash)
@@ -362,6 +378,85 @@ def t_delivered():
             wait_for(run, "waiting: Retry", timeout=240)
             decide(run, "retry", {"decision": "Stop"})
             wait_for(run, "failed: analyse")
+
+
+def no_action(msg, what, run=""):
+    """An admin copy says so, holds the content and has nothing to click: no link, no token."""
+    page = mail_html(msg)
+    token = (run_row(run) or {}).get("gate_token") if run else ""
+    check("Copy for the admins." in page and "No action is needed" in page, f"{what}: the copy does not say it is one")
+    check("<a " not in page and "href" not in page and "/decision?" not in page, f"{what}: the admin copy has a link")
+    check(not token or token not in page, f"{what}: the admin copy holds the decision token")
+
+
+def t_recipients():
+    """Who gets which email: the submitter decides everything; the admins get copies without links of start, end, Cost
+    limit, Retry and reminders, and nothing of the other gates; an API run without an email goes to the first admin."""
+    admins, me = t.admins(), f"someone.else@{t.TEST_DOMAIN}"
+
+    def one(run, contains, copy):
+        """Exactly one email to the submitter, and one copy to all admins or none."""
+        wait_until(lambda: mails(run, contains), f"{run}: no email '{contains}'")
+        mine = mails(run, contains)
+        check(len(mine) == 1 and t.to_of(mine[0]) == [me], f"{contains}: sent to {[t.to_of(m) for m in mine]}, not to the submitter")
+        if copy:
+            wait_until(lambda: mails(run, contains, copies=True), f"{run}: no admin copy of '{contains}'")
+        copies = mails(run, contains, copies=True)
+        check(len(copies) == (1 if copy else 0), f"{contains}: {len(copies)} admin copies")
+        if copy:
+            check(t.to_of(copies[0]) == sorted(admins), f"{contains}: copy to {t.to_of(copies[0])}")
+            no_action(copies[0], contains, run)
+
+    def whole():
+        run = start("sim-questions", "Recipients: whole run", requested_by=me.upper())
+        check(run_row(run)["requested_by"] == me, "the submitter's address is not stored in lowercase")
+        wait_for(run, "waiting: Questions")
+        one(run, "Your run has started", True)
+        one(run, "The agent needs your answers", False)
+        decide(run, "questions", {"answers": "1. Yes"})
+        for gate, name, fields in (("gate1", "Gate 1", {"decision": "Approve", "comment": ""}), ("gate3", "Gate 3", {"outcome": "Merged", "comment": ""}),
+                                   ("gate4", "Gate 4", {"outcome": "Released", "defects": "0", "comment": ""})):
+            wait_for(run, f"waiting: {name}")
+            one(run, f"{name} ·", False)
+            decide(run, gate, fields)
+        wait_for(run, "waiting: Gate 5")
+        one(run, "Gate 5 ·", False)
+        t.to_gate5_and_done(run)
+        one(run, "The run is complete", True)
+        check(t.attachments(mails(run, "The run is complete", copies=True)[0]), "the admin copy of the end email has no run report")
+        row = run_row(run)
+        check(row["approver"] == me and row["curator"] == me, f"record: {row['approver']} {row['curator']}")
+        check(all(e["actor"] == me for e in t.events(run) if e["kind"] == "gate decided" and e["gate"] != "gate2"), "a decision is not recorded under the submitter")
+
+    def retry():
+        run = start("sim-review-retry", "Recipients: retry", requested_by=me)
+        wait_for(run, "waiting: Gate 1")
+        decide(run, "gate1", {"decision": "Approve", "comment": ""})
+        wait_for(run, "waiting: Retry")
+        one(run, "Retry ·", True)
+        decide(run, "retry", {"decision": "Stop", "comment": ""})
+        wait_for(run, lambda r: r["status"].startswith("failed"), what="failed")
+        one(run, "The run stopped at", True)
+
+    def no_submitter():
+        code, ans = post_run(project="Recipients: no submitter", requested_by="")
+        check(code == 202, f"an API run without an email: {code} {ans}")
+        run = ans["run_id"]
+        wait_for(run, "waiting: Gate 1")
+        msg, _ = decision_link(run, "gate1")
+        check(t.to_of(msg) == admins[:1], f"no submitter: Gate 1 went to {t.to_of(msg)}")
+        check(t.to_of(mails(run, "Your run has started")[0]) == admins[:1], "no submitter: the start email")
+        check(len(mails(run, "Your run has started", copies=True)) == (1 if admins[1:] else 0), "no submitter: the first admin got two emails")
+        close(run)
+
+    def admin_submits():
+        run = start("sim-pass", "Recipients: an admin submits", requested_by=admins[0])
+        wait_for(run, "waiting: Gate 1")
+        check(len(mails(run, "Your run has started")) == 1 and len(mails(run, "Your run has started", copies=True)) == (1 if admins[1:] else 0),
+              "an admin who submits got the start email twice")
+        close(run)
+
+    together(whole, retry, no_submitter, admin_submits)
 
 
 def t_early_timer():
@@ -403,7 +498,7 @@ def t_early_timer():
     check(sum(held) and sum(passed), f"n8n woke no run early (gates {held}, stages {passed}), so nothing was tested")
 
 
-SCENARIOS = {f.__name__[2:]: f for f in [t_early_timer, t_build_round_limit, t_github_closed, t_intake_checks, t_double_click,
+SCENARIOS = {f.__name__[2:]: f for f in [t_recipients, t_early_timer, t_build_round_limit, t_github_closed, t_intake_checks, t_double_click,
                                          t_gate4_off_no_limit, t_expiries, t_contract_refused, t_delivered]}
 ALONE = {"early_timer", "gate4_off_no_limit", "expiries", "contract_refused", "delivered"}   # change settings or clients, or fill the runner
 
@@ -415,14 +510,13 @@ def main():
         raise SystemExit(f"unknown scenario(s): {', '.join(unknown)}; known: {', '.join(SCENARIOS)}")
     t.SCENARIOS = SCENARIOS
     print(f"Running {len(names)} extra scenario(s) against {t.N8N} ({t.LAYOUT} layout: /webhook/{t.P}/...)")
-    drive_was = bool(t.settings().get("drive_enabled"))            # as run_tests.py: nothing goes to the real Drive
-    t.set_settings(drive_enabled=False)
+    before = t.test_settings()                                     # as run_tests.py
     try:
         with cf.ThreadPoolExecutor(max_workers=6) as pool:
             results = list(pool.map(t.run_one, [n for n in names if n not in ALONE]))
         results += [t.run_one(n) for n in names if n in ALONE]
     finally:
-        t.set_settings(drive_enabled=drive_was)
+        t.set_settings(**before)
     failed = [n for n, (s, _) in results if s != "PASS"]
     print(f"\n{len(results) - len(failed)} passed, {len(failed)} failed" + (f": {', '.join(failed)}" if failed else ""))
     sys.exit(1 if failed else 0)

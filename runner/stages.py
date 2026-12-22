@@ -56,7 +56,7 @@ STAGE_MODEL = {s: os.environ.get(f"STAGE_MODEL_{s.upper()}", "").strip() or CLAU
 STAGE_EFFORT = {s: os.environ.get(f"STAGE_EFFORT_{s.upper()}", "").strip().lower() or e
                 for s, (_, e) in STAGE_DEFAULTS.items()}
 STAGE_BUDGET_USD = {s: float(os.environ.get(f"STAGE_BUDGET_{s.upper()}", d))
-                    for s, d in (("analyse", 10), ("build", 40), ("review", 15), ("retro", 5))}
+                    for s, d in (("analyse", 40), ("build", 70), ("review", 45), ("retro", 35))}
 RUNNER_DIR = os.environ.get("RUNNER_DIR", "/runner")
 PROMPTS_DIR = os.path.join(RUNNER_DIR, "prompts")
 PLAYBOOKS_DIR = os.path.join(RUNNER_DIR, "playbooks")
