@@ -134,7 +134,7 @@ def read_secret(name):
 def claude_auth():
     """The one secret file may hold either kind of Claude credential; switching needs no code change."""
     value = read_secret("claude_credential")
-    if value.startswith("sk-ant-api"):
+    if value.startswith(("sk-ant-api", "sk-ant-svc", "sk-ant-usr")):
         return {"ANTHROPIC_API_KEY": value}, "api_key"
     if value.startswith("sk-ant-oat"):
         return {"CLAUDE_CODE_OAUTH_TOKEN": value}, "subscription_token"
