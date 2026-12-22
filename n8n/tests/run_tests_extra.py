@@ -306,7 +306,7 @@ def t_delivered():
              lambda: wait_for(no_checks, "waiting: Gate 1"))
     decide(forget, "gate4", {"outcome": "Released", "defects": "0", "comment": ""})
     wait_for(forget, "waiting: Gate 5")
-    busy = [start("sim-slow", f"Delivered: keeps the runner busy {i}") for i in (1, 2)]        # 2 x 90 seconds
+    busy = [start("sim-slow", f"Delivered: keeps the runner busy {i}") for i in (1, 2)]        # 2 x 135 seconds
     end = time.time() + 60
     while t.runner_job(f"{busy[0]}-analyse-1")["state"] != "running":
         check(time.time() < end, "the busy stage never started")
@@ -375,7 +375,7 @@ def t_delivered():
         check(len(late) < 2, "the runner was free before the results were delivered: run this scenario again")
     finally:
         for run in busy:
-            wait_for(run, "waiting: Retry", timeout=240)
+            wait_for(run, "waiting: Retry", timeout=400)
             decide(run, "retry", {"decision": "Stop"})
             wait_for(run, "failed: analyse")
 
@@ -459,6 +459,33 @@ def t_recipients():
     together(whole, retry, no_submitter, admin_submits)
 
 
+def t_queue():
+    """A stage waiting in the runner's queue is not 'no result': its time limit (1 minute for sim-slow) counts from its
+    start, it is sent once, and after its own full minute without a result the retry gate opens as usual."""
+    first = start("sim-slow", "Queue: keeps the runner busy")      # 135 seconds
+    end = time.time() + 60
+    while t.runner_job(f"{first}-analyse-1")["state"] != "running":
+        check(time.time() < end, "the first stage never started")
+        time.sleep(1)
+    second = start("sim-slow", "Queue: waits its turn")
+    check(t.runner_job(f"{second}-analyse-1")["state"] == "queued", "the second stage did not queue")
+    end = time.time() + 180
+    while t.runner_job(f"{second}-analyse-1")["state"] == "queued":
+        check(time.time() < end, "the second stage never left the queue")
+        check(run_row(second)["pending_gate"] in ("", None), f"while queued: {run_row(second)['status']}")
+        time.sleep(3)
+    began = datetime.fromisoformat(t.runner_job(f"{second}-analyse-1")["started_at"])
+    wait_for(second, "waiting: Retry", timeout=180)
+    result = [e for e in t.events(second) if e["kind"] == "stage result"][-1]
+    waited = (datetime.fromisoformat(result["at"].replace("Z", "+00:00")) - began).total_seconds()
+    check(waited >= 59, f"'no result' only {waited:.0f} s after the stage started")
+    check(sum(k[0] == "stage sent" for k in kinds(second)) == 1, "the queued stage was sent again")
+    wait_for(first, "waiting: Retry", timeout=60)
+    for run in (first, second):
+        decide(run, "retry", {"decision": "Stop"})
+        wait_for(run, "failed: analyse")
+
+
 def t_early_timer():
     """n8n leaves the timer of a wait running when the answer comes just before the wait's limit, and that timer wakes the
     run's next wait. The next wait must go on: a gate stays open and takes its decision, a stage gets its result."""
@@ -482,7 +509,7 @@ def t_early_timer():
         else:
             check(row["status"] == "waiting: Gate 1", f"the gate closed by itself: {row['status']} {row['summary']}")
             decide(run, "gate1", {"decision": "Approve", "comment": ""})
-        wait_for(run, "waiting: Gate 3", timeout=600)              # the build waits for the runner, busy with the slow stages
+        wait_for(run, "waiting: Gate 3", timeout=800)              # the build waits for the runner, busy with the slow stages
         check(run_row(run)["rounds_build"] == 1, "the build was sent twice")
         check(not any(k[0] == "gate expired" for k in kinds(run)), "an expiry was logged")
         node = "Stage result" if approve_at_once else "Decision received"
@@ -498,9 +525,9 @@ def t_early_timer():
     check(sum(held) and sum(passed), f"n8n woke no run early (gates {held}, stages {passed}), so nothing was tested")
 
 
-SCENARIOS = {f.__name__[2:]: f for f in [t_recipients, t_early_timer, t_build_round_limit, t_github_closed, t_intake_checks, t_double_click,
+SCENARIOS = {f.__name__[2:]: f for f in [t_recipients, t_queue, t_early_timer, t_build_round_limit, t_github_closed, t_intake_checks, t_double_click,
                                          t_gate4_off_no_limit, t_expiries, t_contract_refused, t_delivered]}
-ALONE = {"early_timer", "gate4_off_no_limit", "expiries", "contract_refused", "delivered"}   # change settings or clients, or fill the runner
+ALONE = {"queue", "early_timer", "gate4_off_no_limit", "expiries", "contract_refused", "delivered"}   # change settings or clients, or fill the runner
 
 
 def main():

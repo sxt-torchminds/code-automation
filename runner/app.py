@@ -96,11 +96,13 @@ MAX_BODY_BYTES = 60_000_000                    # 4 spec documents of 10 MB, base
 MAX_DOCUMENT_BYTES = 10_000_000                 # one document, decoded
 MAX_WEBHOOK_BYTES = 40_000_000                  # GitHub caps a webhook payload at 25 MB (base64 adds a third)
 WORK_DIR = os.environ.get("WORK_DIR", "/work")
-STAGE_TIMEOUT_MINUTES = {"ping": 5, "analyse": 30, "build": 120, "review": 45, "retro": 20, "remember": 10}
+# n8n waits 10 minutes longer than these (STAGE_WAIT_MINUTES in n8n/build_workflows.py): change both together
+STAGE_TIMEOUT_MINUTES = {"ping": 5, "analyse": 60, "build": 240, "review": 90, "retro": 30, "remember": 10}
 CALLBACK_RETRY_DELAYS = (0, 5, 15, 60, 300)     # seconds before each try: about 6 minutes in total
 KILL_GRACE_SECONDS = 10                         # SIGTERM first; SIGKILL if still alive after this
 SIMULATED_SECONDS = 2                           # a simulated stage answers after this pause
-SIMULATED_SLOW_SECONDS = 90                     # simulate "slow": tests n8n's wait limit
+# simulate "slow" tests n8n's wait limit: longer than that limit (1 minute) plus the minute n8n may take to notice it
+SIMULATED_SLOW_SECONDS = 135
 
 # Only these variables reach child processes; secrets are added per call, and only the ones it needs.
 PASS_THROUGH = ("PATH", "LANG", "TZ", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy",

@@ -97,7 +97,9 @@ MODES = [
     ("sim-slow", "Test: analyse gives no result in time"),
     ("sim-github", "Test: Gate 3 through GitHub events"),
 ]
-STAGE_WAIT_MINUTES = {"analyse": 40, "build": 130, "review": 55, "retro": 30, "remember": 20}
+# How long n8n waits for a stage: the runner's own limit (STAGE_TIMEOUT_MINUTES in runner/app.py) + 10 minutes for the
+# call-back retries. Time in the runner's queue does not count ("Ask the runner").
+STAGE_WAIT_MINUTES = {"analyse": 70, "build": 250, "review": 100, "retro": 40, "remember": 20}
 
 # ---------------------------------------------------------------- data tables (deploy.py creates and migrates them)
 TABLES = {
@@ -2028,8 +2030,10 @@ return [{ json: step }];
     # wait-tracker.js) does not cancel the timer of a wait that was answered just before its limit, and that timer
     # then wakes the run's next wait far too early. A run woken early, with no answer, goes back to waiting.
     code(wf, "Set the time limit", (1900, YS), """
-return [{ json: { wait_until: $now.plus({ minutes: $('Continue').last().json.wait_minutes }).toISO() } }];
-""", notes="When the stage counts as 'no result': its time limit + call-back retries, from now.")
+// From now, or from the moment the stage left the runner's queue ("Still working?" sends count_from).
+const from = $input.first().json.count_from;
+return [{ json: { wait_until: (from ? DateTime.fromISO(from) : $now).plus({ minutes: $('Continue').last().json.wait_minutes }).toISO() } }];
+""", notes="When the stage counts as 'no result': its time limit + call-back retries, from now or from its start.")
     wf.add("Wait for the stage", "n8n-nodes-base.wait", 1.1, {
         "resume": "webhook", "httpMethod": "POST", "incomingAuthentication": "headerAuth",
         "limitWaitTime": True, "limitType": "atSpecifiedTime",
@@ -2044,7 +2048,7 @@ return [{ json: { wait_until: $now.plus({ minutes: $('Continue').last().json.wai
 const step = $('Continue').last().json;
 const j = $input.first().json;
 const out = { kind: 'stage_result', stage: step.stage, request_id: step.request.request_id, at: $now.toISO(),
-  body: null, send_error: null, retryable: false, keep_waiting: false };
+  body: null, send_error: null, retryable: false, keep_waiting: false, no_answer: false };
 if (j.body && typeof j.body === 'object' && j.body.request_id) {
   if (j.body.request_id !== step.request.request_id) out.keep_waiting = true;
   else out.body = j.body;
@@ -2055,16 +2059,42 @@ if (j.body && typeof j.body === 'object' && j.body.request_id) {
   out.retryable = !code || code === 429 || code === 502 || code === 503 || code === 504;
 } else {
   out.keep_waiting = $now.toMillis() < DateTime.fromISO($('Set the time limit').last().json.wait_until).toMillis() - 1000;
+  out.no_answer = !out.keep_waiting;
 }
 return [{ json: out }];
 """)
     if_true(wf, "Stage over?", (2620, YS), "={{ !$json.keep_waiting }}")
+    # The runner works on one stage at a time, so a stage can wait in its queue behind another run's long build.
+    # That is no failure: the time limit counts from the moment the stage starts.
+    if_true(wf, "No answer in time?", (2860, YS), "={{ $json.no_answer === true }}")
+    wf.add("Ask the runner", "n8n-nodes-base.httpRequest", 4.2, {
+        "method": "GET", "url": "=" + RUNNER + "/jobs/{{ $json.request_id }}",
+        "authentication": "genericCredentialType", "genericAuthType": "httpHeaderAuth",
+        "options": {"timeout": 20000}}, (3100, YS), credentials=CODE_RUNNER, retryOnFail=True, maxTries=3,
+        waitBetweenTries=5000, onError="continueRegularOutput",
+        notes="Only when the time limit passed without a result: is the stage still in the runner's queue, or did it "
+              "start late? A runner that does not answer changes nothing: the retry gate opens.")
+    code(wf, "Still working?", (3340, YS), """
+// Queued: wait the full limit again. Running: the limit counts from its start, so a stage that started late keeps its
+// full time. Anything else is 'no result', as before.
+const step = $('Continue').last().json;
+const job = $input.first().json;
+const from = job.state === 'queued' ? $now.toISO() : job.state === 'running' ? job.started_at : null;
+const waits = !!from && DateTime.fromISO(from).plus({ minutes: step.wait_minutes }).toMillis() > $now.toMillis() + 1000;
+return [{ json: waits ? { still_working: true, count_from: from } : { ...$('Stage result').last().json, still_working: false } }];
+""")
+    if_true(wf, "Wait longer?", (3580, YS), "={{ $json.still_working === true }}")
     wf.link("Route", "Send the stage", 0)
     wf.link("Send the stage", "Set the time limit", 0)
     wf.link("Send the stage", "Stage result", 1)
     wf.chain("Set the time limit", "Wait for the stage", "Stage result", "Stage over?")
-    wf.link("Stage over?", "Next step", 0)
+    wf.link("Stage over?", "No answer in time?", 0)
     wf.link("Stage over?", "Wait for the stage", 1)
+    wf.link("No answer in time?", "Ask the runner", 0)
+    wf.link("No answer in time?", "Next step", 1)
+    wf.chain("Ask the runner", "Still working?", "Wait longer?")
+    wf.link("Wait longer?", "Set the time limit", 0)
+    wf.link("Wait longer?", "Next step", 1)
 
     # ---- a gate: email with a one-time link, wait for the decision page (or GitHub)
     YG = 800

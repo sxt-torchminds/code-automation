@@ -67,6 +67,11 @@ recomputed from that history. So the record cannot drift from what happened, and
 wait checks that time. This matters because n8n (2.48.4) keeps the timer of a wait that was answered shortly before its
 limit, and that timer wakes the run's next wait. A run woken early with no answer simply goes on waiting.
 
+**Stage time limits:** analyse 60 minutes, build 240, review 90, retro 30 (runner README); n8n waits 10 minutes longer.
+The runner works on one stage at a time, so a stage may first wait in its queue behind another run. That time does not
+count: when a wait ends without an answer, n8n asks the runner, and goes on waiting while the stage is queued or has not
+had its full time since it started.
+
 | After | Goes to |
 |---|---|
 | intake | analyse |
@@ -442,9 +447,8 @@ python n8n/tests/run_tests.py happy github           # some of them
 Each scenario starts a real run through the Intake API, reads the real emails in Mailpit, opens and submits the real
 decision pages, sends GitHub webhook deliveries signed with the app's webhook secret (as GitHub does) and checks the
 record through the n8n API. `python n8n/tests/run_tests_extra.py` (about 20 minutes) covers the rarer paths: who
-gets which email, every
-expiry, results the simulation cannot give, size limits, and n8n waking a run too early (below). Run one suite at a
-time. The runner has its own tests (runner README, Tests).
+gets which email, every expiry, results the simulation cannot give, size limits, a stage waiting in the runner's queue,
+and n8n waking a run too early (below). Run one suite at a time. The runner has its own tests (runner README, Tests).
 
 The agent's Markdown (spec drafts, findings, release notes) is turned into HTML by one file, `n8n/markdown.js`, which
 `build_workflows.py` puts into the nodes that need it: one parser, with one style for pages and emails and one for

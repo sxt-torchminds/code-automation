@@ -79,8 +79,10 @@ pretend GitHub (Tests, below).
 
 `retryable: true` in the error means sending the stage again (with a new `request_id`) may succeed.
 
-Default time limits (minutes): ping 5, analyse 30, build 120, review 45, retro 20, remember 10. The n8n Wait node's
-limit must be longer than the stage limit plus about 6 minutes of call-back retries.
+Default time limits (minutes): ping 5, analyse 60, build 240, review 90, retro 30, remember 10 (`STAGE_TIMEOUT_MINUTES` in
+`app.py`). The agent stops 10 minutes earlier, so the runner can finish its own work. n8n waits 10 minutes longer than
+the limit (`STAGE_WAIT_MINUTES` in `n8n/build_workflows.py`), for the call-back retries: change both together. Time in
+the queue does not count.
 
 Job files are kept 30 days after delivery (`JOB_RETENTION_DAYS`), then deleted at the next start.
 
@@ -212,7 +214,7 @@ module" still judge only the client's module. The self-test's `oca_refs` lists t
 commits and anything missing.
 
 **Simulation.** A request with `"simulate": "done" | "needs_input" | "failed" | "slow"` gets a realistic sample result
-of that kind after 2 seconds (`slow`: a `done` result after 90 seconds, to test n8n's wait limit), through the same
+of that kind after 2 seconds (`slow`: a `done` result after 135 seconds, to test n8n's wait limit), through the same
 queue, job file and call-back as a real stage. It calls no AI, touches no repository and costs nothing. It echoes what
 it received (documents with their checksums, answers, gate feedback, the continued session), so tests can prove that
 n8n sent the right input. Every simulated result carries `details.simulated: true`, "(simulated)" in its summary, and
