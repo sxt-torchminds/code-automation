@@ -147,3 +147,4 @@ The GitHub App is installed on both.
 - Secrets (API keys, tokens, passwords, the GitHub App's key) are never committed. They live in `secrets/`, which git ignores (see `secrets.example/README.md`).
 - Copy `.env.example` to `.env` on each machine and fill in the values.
 - The server always runs a tagged version (`v1.0.0`, `v1.1.0` …), never an untagged commit.
+<!-- Claude Code setup test: branch, commit, push and draft pull request. -->
