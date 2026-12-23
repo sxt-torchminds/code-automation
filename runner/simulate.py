@@ -22,6 +22,7 @@ QUESTIONS = {
 }
 LARGE_SPEC_MARK = "[large-spec]"   # test hook: a project name containing this gets a ~200 KB spec draft
 OCA_MARK = "[oca]"                 # test hook: analyse proposes OCA repositories for Gate 1 (one checked, one not)
+SECRET_MARK = "[secret]"           # test hook: a failing build is one the secret scan stopped, so it never reached GitHub
 # A sample module per OCA repository, for the dependencies a simulated build reports.
 OCA_SAMPLE_MODULE = {"partner-contact": ("partner_firstname", "AGPL-3"), "server-ux": ("base_tier_validation", "AGPL-3"),
                      "sale-workflow": ("sale_order_type", "AGPL-3"), "web": ("web_responsive", "LGPL-3")}
@@ -178,7 +179,16 @@ def build(request, outcome):
             "tests": {"ok": False, "summary": "3 of 4 passed; test_ac2_override_by_manager failed"},
             "coverage": {"ok": False, "summary": "72% (80% needed)"},
             "outside_module": {"ok": True, "summary": "no change outside the module"},
+            "secrets": {"ok": True, "summary": "no secret in 3 changed files"},
             "ac_tests": {"ok": True, "summary": "AC-1 to AC-3 each have a test"}})
+        if SECRET_MARK in request.get("project", ""):
+            for name in ("tests", "coverage"):
+                result["checks"][name] = {"ok": True, "summary": "passed"}
+            result["checks"]["secrets"] = {"ok": False, "summary": (
+                f"1 possible secret: {module}/models/sale_order.py line 12 (github-pat). Take the value out of the code: read "
+                "it from a system parameter or let the user enter it, and create test keys while the test runs. If it is a "
+                "real one, replace it where it is used. Nothing was pushed to GitHub.")}
+            del result["branch"]
         return result
     extra = received(request)
     return {"status": "done", "branch": branch, "commit": sim_commit(request["request_id"]),
@@ -194,6 +204,7 @@ def build(request, outcome):
                 "tests": {"ok": True, "summary": "4 of 4 passed"},
                 "coverage": {"ok": True, "summary": "91% (80% needed)"},
                 "outside_module": {"ok": True, "summary": "no change outside the module"},
+                "secrets": {"ok": True, "summary": "no secret in 3 changed files"},
                 "ac_tests": {"ok": True, "summary": "AC-1 to AC-3 each have a test"}},
             "details": {"simulated": True, "module": module,
                         **({"oca_dependencies": oca_dependencies(request)} if oca_dependencies(request) else {})}}

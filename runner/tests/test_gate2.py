@@ -8,10 +8,13 @@ Covered: which tests count for an acceptance criterion; the copy of a run's file
 unpacked; the check that needs Git; the agent's git (git_guard.py) and the runner's own Git settings
 (stages.clean_git_settings). The checks on real Odoo, and the running sandboxes, are in test_stages.py.
 """
+import base64
+import hashlib
 import importlib.util
 import io
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -199,7 +202,7 @@ class Arguments(Folder):
     def test_quick_checks_here(self):
         write(self.path("repo", "x_mod", "__manifest__.py"), "{}")
         out = json.loads(self.run_check("--repo", "repo", "--module", "x_mod", "--skip-install").stdout)
-        self.assertEqual(set(out["checks"]), {"manifest", "lint", "dependencies", "outside_module", "ac_tests"})
+        self.assertEqual(set(out["checks"]), {"manifest", "lint", "dependencies", "outside_module", "secrets", "ac_tests"})
         out = json.loads(self.run_check("--repo", "repo", "--module", "../x").stdout)
         self.assertIn("not a valid Odoo module name", out["checks"]["manifest"]["summary"])
 
@@ -301,7 +304,7 @@ class ThroughTheServer(Folder):
     def test_quick_checks(self):
         out = json.loads(self.ask().stdout)
         self.assertTrue(out["ok"], out)
-        self.assertEqual(list(out["checks"]), ["manifest", "lint", "dependencies", "outside_module", "ac_tests"])
+        self.assertEqual(list(out["checks"]), ["manifest", "lint", "dependencies", "outside_module", "secrets", "ac_tests"])
         self.assertEqual(len(out["files_changed"]), 3)
 
     def test_git_part_is_judged_here(self):
@@ -309,6 +312,21 @@ class ThroughTheServer(Folder):
         out = json.loads(self.ask().stdout)
         self.assertFalse(out["ok"])
         self.assertIn("README.md", out["checks"]["outside_module"]["summary"])
+
+    def test_secret_is_judged_here(self):
+        token = re.sub("[^A-Za-z0-9]", "", base64.b64encode(hashlib.sha512(b"made up").digest()).decode())[:36]
+        write(self.path("repo", "x_mod", "api.py"), f'TOKEN = "ghp_{token}"\n')
+        p = self.ask()
+        out = json.loads(p.stdout)
+        self.assertEqual([n for n, c in out["checks"].items() if not c["ok"]], ["secrets"])
+        self.assertIn("x_mod/api.py line 1", out["checks"]["secrets"]["summary"])
+        self.assertNotIn(token, p.stdout + p.stderr)
+
+    def test_no_scanner_is_no_pass(self):
+        with mock.patch.dict(os.environ, {"SECRET_SCANNER": "/nowhere"}):
+            out = json.loads(self.ask().stdout)
+        self.assertFalse(out["checks"]["secrets"]["ok"])
+        self.assertIn("could not run", out["checks"]["secrets"]["summary"])
 
     def test_sandbox_answer_is_only_data(self):
         """A sandbox answer without a check, or with something that is not a plain True, never passes."""
@@ -321,7 +339,7 @@ class ThroughTheServer(Folder):
                 if p.stdout.strip():
                     out = json.loads(p.stdout)
                     self.assertFalse(out["ok"])
-                    self.assertFalse([n for n, c in out["checks"].items() if n != "outside_module" and c["ok"]])
+                    self.assertFalse([n for n, c in out["checks"].items() if n not in check.GIT_CHECKS and c["ok"]])
 
     def test_refusals(self):
         def post(path, data, headers=None):

@@ -18,6 +18,7 @@ Checks (framework, "Gate 2 checks for Odoo"):
   tests           the module's own tests run and pass (at least one test)
   coverage        80% or more of the module's Python code runs during the tests (tests and manifest excluded)
   outside_module  no file outside the module folder changed
+  secrets         no password, token or key in the change (runner/secret_scan.py says what counts)
   ac_tests        every acceptance criterion ID (AC-n) in the technical spec is named by at least one test function (in its
                   name or docstring) that really ran; a comment, or AC-10 for AC-1, does not count
 
@@ -29,7 +30,8 @@ Where it runs: installing the module executes code the agent wrote, so with ODOO
 script sends a copy of what the checks need (the repository's files without .git, the spec, oca.json) to the Gate 2
 sandbox (runner/check_server.py: no secrets, no internet, no access to any run's workspace), which runs the checks on
 that copy. The answer and the Odoo log come back over HTTP; this script writes the log and prints the answer. Nothing the
-sandbox does can reach the workspace. outside_module needs Git, so it is always judged here, never in the sandbox.
+sandbox does can reach the workspace. outside_module and secrets need Git, so they are always judged here, never in the
+sandbox.
 Without ODOO_CHECK_URL (development only) the checks run here, with a minimal environment for Odoo.
 
 OCA: the client's OCA repositories come from oca.json in the run's workspace (the working directory), which the runner
@@ -85,9 +87,10 @@ BASE_REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,199}")
 MAX_BUNDLE_BYTES = int(os.environ.get("CHECK_MAX_BUNDLE_BYTES", "400000000"))     # unpacked; the sandbox refuses more too
 MAX_BUNDLE_FILES = 50_000
 MAX_LOG_BYTES = 20_000_000
-# The order the checks are reported in. The sandbox reports all but outside_module.
-CHECKS = ("manifest", "lint", "dependencies", "install", "tests", "coverage", "outside_module", "ac_tests")
+# The order the checks are reported in. The sandbox reports all but those that need Git (GIT_CHECKS).
+CHECKS = ("manifest", "lint", "dependencies", "install", "tests", "coverage", "outside_module", "secrets", "ac_tests")
 INSTALL_CHECKS = ("install", "tests", "coverage")
+GIT_CHECKS = ("outside_module", "secrets")
 REPO_NAME = re.compile(r"^[a-z0-9][a-z0-9._-]{0,99}$")
 LOCK_WAIT = int(os.environ.get("CHECK_LOCK_WAIT", "600"))
 
@@ -544,6 +547,25 @@ def outside_check(repo, module, base):
     return check(True, f"{len(changed)} file(s) changed, all inside {module}/"), sorted(changed)
 
 
+def secrets_check(repo, base):
+    """No password, token or key in the change. The runner scans once more before it pushes (runner/stages.py)."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    folder = next((p for p in (os.path.join(here, "..", ".."), os.path.join(here, "..", "..", "runner"))
+                   if os.path.isfile(os.path.join(p, "secret_scan.py"))), None)
+    if folder is None:
+        return check(False, "the secret scan is not installed here (runner/secret_scan.py)")
+    sys.path.insert(0, os.path.realpath(folder))
+    try:
+        import secret_scan
+    finally:
+        del sys.path[0]
+    try:
+        result, count = secret_scan.scan_change(repo, base or "HEAD")
+    except secret_scan.ScanFailed as e:
+        return check(False, f"the secret scan could not run: {e}")
+    return check(not result["stop"], secret_scan.summary(result, count))
+
+
 # An acceptance criterion in a test function's name (test_ac1_..., test_ac_1_...) or its docstring (AC-1, AC 1, AC1).
 # The whole number counts: AC-10 says nothing about AC-1.
 AC_IN_SPEC = re.compile(r"\bAC-(\d+)\b")
@@ -715,7 +737,7 @@ def forward(url, o):
         return 2
     checks = {}
     for name in CHECKS:
-        if name == "outside_module" or (o.skip_install and name in INSTALL_CHECKS):
+        if name in GIT_CHECKS or (o.skip_install and name in INSTALL_CHECKS):
             continue
         c = reported.get(name)
         checks[name] = check(c.get("ok") is True, c.get("summary", "")) if isinstance(c, dict) else check(
@@ -724,8 +746,9 @@ def forward(url, o):
 
 
 def finish(o, checks, facts):
-    """Adds the check that needs Git and prints the result."""
+    """Adds the checks that need Git and prints the result."""
     checks["outside_module"], changed = outside_check(o.repo, o.module, o.base)
+    checks["secrets"] = secrets_check(o.repo, o.base)
     checks = {name: checks[name] for name in CHECKS if name in checks}
     return report({"module": o.module, "checks": checks, "files_changed": changed, **facts})
 

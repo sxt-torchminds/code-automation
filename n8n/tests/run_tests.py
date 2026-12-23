@@ -622,6 +622,22 @@ def t_gate2_fail():
     check("Failed" in report and "Gate 2: automated checks" in report and "coverage" in report, "failed run's report incomplete")
 
 
+def t_secret_stop():
+    """The secret scan stopped the build: the email and the report say where, and that nothing is on GitHub."""
+    run = start("sim-gate2-fail", "Credit limit [secret]")
+    wait_for(run, "waiting: Gate 1")
+    decide(run, "gate1", {"decision": "Approve", "comment": ""})
+    row = wait_for(run, "failed: Gate 2")
+    check("secrets" in row["gate2"] and "FAILED" in row["gate2"], row["gate2"])
+    check(not row["branch"], f"a branch that was never pushed: {row['branch']}")
+    msg = mails(run, "failed Gate 2")[-1]
+    body = strip(mail_html(msg))
+    for text in ("secrets", "sale_order.py line 12", "Nothing was pushed to GitHub"):
+        check(text in body, f"failure email lacks {text!r}")
+    report = attachment_text(msg, f"{run} run report.html")
+    check("Nothing was pushed to GitHub" in report, "the run report does not say that nothing was pushed")
+
+
 def t_retry():
     """Review fails (retryable): retry works in one run; stop ends the other."""
     a = start("sim-review-retry", "Retry then pass")
@@ -1361,7 +1377,7 @@ def t_priority():
 
 
 SCENARIOS = {f.__name__[2:]: f for f in [t_form, t_clients, t_category, t_happy, t_questions_reject, t_gate1_reject,
-                                         t_notes, t_build_loops, t_round_limit, t_gate2_fail,
+                                         t_notes, t_build_loops, t_round_limit, t_gate2_fail, t_secret_stop,
                                          t_retry, t_slow, t_live_preflight, t_security, t_github, t_stopped,
                                          t_github_missed, t_large_spec, t_reminders, t_priority, t_expiry, t_drive,
                                          t_cost_limit, t_oca_client, t_oca_gate1, t_oca_sync, t_odoo16]}

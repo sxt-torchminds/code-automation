@@ -38,7 +38,7 @@ move to a supported version.
 2. **Analyse:** the agent checks the spec and asks questions; the person who submitted the run (the submitter) answers them by email.
 3. **Gate 1 (human):** the submitter approves the technical spec and acceptance criteria, asks for changes or rejects it, and confirms the category (the requester's choice, or the agent's suggestion when the requester was not sure).
 4. **Build:** failing tests first, then code until they pass.
-5. **Gate 2 (automatic):** lint, dependencies, install, tests, coverage, no core changes, and a test that ran for every acceptance criterion.
+5. **Gate 2 (automatic):** lint, dependencies, install, tests, coverage, no core changes, no secret in the change, and a test that ran for every acceptance criterion.
 6. **Review:** a second agent reviews the change and opens a pull request.
 7. **Gate 3 (human, in GitHub):** a developer other than the submitter approves the pull request in a GitHub review and merges it; GitHub tells n8n. A merge without an approval, or of another commit than Gate 2 checked, is reported to the admins at once.
 8. **Gate 4 (human):** the submitter records the UAT result and the release (can be switched off).
@@ -149,5 +149,6 @@ The GitHub App is installed on both.
 ## Rules
 
 - Secrets (API keys, tokens, passwords, the GitHub App's key) are never committed. They live in `secrets/`, which git ignores (see `secrets.example/README.md`).
+- Everything the runner sends to GitHub passes a secret scan first: a password, token or key in the code stops the push (`runner/README.md`, Secret scan).
 - Copy `.env.example` to `.env` on each machine and fill in the values.
 - The server always runs a tagged version (`v1.0.0`, `v1.1.0` …), never an untagged commit.

@@ -73,6 +73,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import refs_sync
+import secret_scan
 import simulate
 import stages
 
@@ -133,6 +134,17 @@ def now_iso():
 def read_secret(name):
     with open(os.path.join(SECRETS_DIR, name), encoding="utf-8-sig") as f:
         return f.read().strip()
+
+
+def secret_values():
+    """Everything in the secrets folder, for the secret scan's exact comparison. Never log or return the values."""
+    values = []
+    for name in sorted(os.listdir(SECRETS_DIR)):
+        try:
+            values.append(read_secret(name))
+        except (OSError, UnicodeDecodeError):
+            continue                       # not a secret this service may read, so none it could give away
+    return values
 
 
 def claude_auth():
@@ -964,6 +976,14 @@ def check_agent_settings():
     return {**result, "error": "; ".join(problems)} if problems else result
 
 
+def check_secret_scan():
+    """The secret scanner runs and finds a made-up token. Without it nothing is pushed to GitHub."""
+    try:
+        return {"ok": True, "scanner": secret_scan.selftest()}
+    except (secret_scan.ScanFailed, OSError, subprocess.SubprocessError) as e:
+        return {"ok": False, "error": f"{e}: no stage can push to GitHub until this works"[:300]}
+
+
 def check_oca_refs():
     """The library: the sync service answers; per Odoo version, which OCA repositories are synced (commit), what is
     missing, and whether Odoo Enterprise is held (optional: only when a token is configured)."""
@@ -997,7 +1017,7 @@ def check_oca_refs():
 def selftest():
     checks = {"claude": check_claude(), "github": check_github(), "egress": check_egress(), "test_db": check_database(),
               "gate2_sandbox": check_sandbox(), "odoo_versions": check_odoo_versions(),
-              "agent_settings": check_agent_settings(), "oca_refs": check_oca_refs()}
+              "agent_settings": check_agent_settings(), "secret_scan": check_secret_scan(), "oca_refs": check_oca_refs()}
     result = {"ok": all(c["ok"] for c in checks.values()), "version": VERSION, **checks}
     log("selftest", ok=result["ok"], **{name: c["ok"] for name, c in checks.items()})
     return result
@@ -1543,6 +1563,7 @@ STAGES.update(stages.make(type("RunnerHelpers", (), {k: staticmethod(v) if calla
                  "installation_for": functools.partial(installation_for, delays=GITHUB_RETRY_DELAYS),
                  "installation_token": functools.partial(installation_token, delays=GITHUB_RETRY_DELAYS),
                  "repo_name": repo_name, "run_process": run_process, "base_env": base_env, "claude_auth": claude_auth,
+                 "secret_values": secret_values,
                  "stage_timeout_seconds": stage_timeout_seconds, "db_password": db_password,
                  "oca_sync": oca_sync}.items()})))
 REQUEST_SCHEMA = load_schema("request.schema.json")

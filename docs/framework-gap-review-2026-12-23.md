@@ -25,7 +25,8 @@ the runner and Gate 2, with a few in the n8n state machine.
 
 The document also missed 13 points (section 2). Four of them matter more than most of its own list.
 
-**Update, 2026-12-23:** A, B and C are fixed and tested on the laptop (see "Fixed" under each). The rest is open.
+**Update, 2026-12-23:** A, B and C (see "Fixed" under each) and improvement 2, the secret scan (section 3), are fixed and tested on
+the laptop. The rest is open.
 
 ## 1. The order I recommend
 
@@ -175,7 +176,7 @@ USD 350, while the two live runs cost about USD 2 each, so it will not notice a 
 | # | Improvement | Verdict | What to know |
 |---|---|---|---|
 | 1 | OCA lint with pylint-odoo | **Needed** | *Tested:* the current lint accepts an SQL injection and an undefined name. It is medium, not small: the sandbox has no internet, so the hooks must be built into the image; the 16.0 sandbox has no pre-commit and an old Python (3.9). `pre-commit` is installed in the runner image but never used. Check only the module's folder, and do not let formatters rewrite files |
-| 2 | Secret scan | **Needed** | The document's place is too late. The runner pushes the branch even when Gate 2 fails (`runner/stages.py:968`), so a secret would already be on GitHub. Scan before the push, and do not push when something is found |
+| 2 | Secret scan | **Needed** | The document's place is too late. The runner pushes the branch even when Gate 2 fails (`runner/stages.py:968`), so a secret would already be on GitHub. Scan before the push, and do not push when something is found. **Fixed 2026-12-23:** every push, pull request text and lesson is scanned first (`runner/README.md`, Secret scan) |
 | 3 | Category playbooks | Teammates | See F for your part |
 | 4 | Prove test-first | **Needed** | The prompt asks for it, nothing checks it. Suggested: the agent writes the tests, the runner runs them and records that each AC test fails, commits them, and the same session then writes the code. List later changes to the tests in the pull request |
 | 5 | Gate 2 failure to a person | **Needed** | The framework contradicts itself: the flow table says "to a human", the version 1 steps say "stops the run". Your design follows the second. The first is better. The build session can already be continued, so a gate "try again with a note, or stop" is small |
@@ -205,7 +206,7 @@ USD 350, while the two live runs cost about USD 2 each, so it will not notice a 
 | Gate 1 | Partial | Met | "Request changes" is the framework's rejection; a separate "Reject" is clearer |
 | OCA lint | Gap | Gap | |
 | Install, tests, coverage, criteria | Met | Partial | False passes (B), no upgrade or regression (G) |
-| Secret scan | Gap | Gap | |
+| Secret scan | Gap | Gap | Met since the fix of 2026-12-23 |
 | Licence scan | Partial | Partial | AGPL is already marked in the pull request |
 | Gate 2 failure to a person | Partial | Partial | |
 | AI review and pull request | Met | Met | |

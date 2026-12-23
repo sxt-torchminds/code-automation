@@ -400,7 +400,8 @@ step:
    (`odoo-test-db`) and the egress proxy.
 2. **Self-test**: `docker exec code-automation-runner-1 python3 /runner/app.py selftest`. Every part must say
    `"ok": true`: `claude` (a tiny real call, under USD 0.01), `github` (the app and where it is installed), `egress`
-   (a site off the allowlist is refused), `test_db`, `gate2_sandbox` (one sandbox per Odoo version), `odoo_versions`.
+   (a site off the allowlist is refused), `test_db`, `gate2_sandbox` (one sandbox per Odoo version), `odoo_versions`,
+   `secret_scan` (without it nothing is pushed).
 3. **The client**: registered in `ca_clients` (the Add a client form checks it), the GitHub App installed on its
    code repository and its memory repository, the client's Odoo version (`20.0` or `16.0`) and edition. For the first
    run use `test-client` (`test-client-addons`, `memory-test-client`), not a real client.
@@ -490,6 +491,7 @@ node n8n/tests/test_markdown.js [file.md ...]
 | `build_loops` | Questions at build; Gate 3 changes requested; Gate 4 UAT failed with a defect count; all lessons rejected |
 | `round_limit` | A fourth spec round fails the run with the reason |
 | `gate2_fail` | Failing checks stop the run; the email lists them, with the cost by stage and a run report showing the failed checks |
+| `secret_stop` | A build stopped by the secret scan (project name with `[secret]`): the email and the run report name file and line, say that nothing was pushed, and show no branch |
 | `retry` | A temporary review failure: Retry continues with a new attempt; Stop fails the run |
 | `slow` | No result within the wait limit opens the retry gate; the late result of the first attempt is ignored |
 | `live_preflight` | Live mode reaches the real runner stages: for a client whose repository the GitHub App cannot reach, analyse stops before Claude is called (nothing spent) and the run fails with the plain reason |

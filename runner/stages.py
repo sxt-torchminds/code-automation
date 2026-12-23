@@ -26,6 +26,8 @@ Who does what:
   - The agent's Git commands go through runner/git_guard.py (it is the "git" of this image): no option that writes a file
     or reads one outside the repository. The runner also never trusts the clone's own Git settings: it writes them anew
     before it uses the clone (clean_git_settings), because a setting can name a program to run.
+  - Everything the runner sends to GitHub passes the secret scan first (secret_scan.py): the files of the commit, the
+    pull request's text, the lessons. A secret in the code stops the push; in a text it is taken out.
   - The runner clones, commits, pushes and opens the pull request with a GitHub App installation token that is
     limited to the client's repositories and expires within an hour. The token reaches git through the environment
     (credential helper), never a URL or a file.
@@ -50,6 +52,7 @@ import zlib
 from datetime import datetime
 
 import refs_sync
+import secret_scan
 
 GIT_BASE_URL = os.environ.get("GIT_BASE_URL", "https://github.com").rstrip("/")   # tests point this at local repos
 # Model and effort of each stage. Thinking and checking (analyse, review) and writing the code (build) get the
@@ -850,12 +853,31 @@ Rules:
                 "module is installed.\n\n| Module | Repository | Commit | Licence | How |\n|---|---|---|---|---|\n"
                 + rows + "\n\n") + enterprise
 
+    def own_secrets(token):
+        return [token, *h.secret_values()]
+
+    def without_secrets(token, *texts):
+        """The texts as they may go to GitHub, followed by the number of secrets that were taken out."""
+        try:
+            cleaned, removed = secret_scan.clean_texts(texts, own_secrets(token))
+        except secret_scan.ScanFailed as e:
+            raise h.StageError(f"The secret scan could not run, so nothing was sent to GitHub: {e}")
+        return (*cleaned, removed)
+
     def commit_and_push(job, f, message):
-        """Commits every change in the repo to the run branch and pushes it. Returns the commit, or None."""
+        """Commits every change in the repo to the run branch and pushes it. Returns the commit, or None. With a secret in
+        it (SecretFound), or when the scan cannot run, nothing is committed or pushed."""
         if not git(job, f["repo"], "status", "--porcelain"):
             return None
         git(job, f["repo"], "add", "-A")
-        git(job, f["repo"], "commit", "-q", "-m", message)
+        try:            # what is staged is exactly what the commit, and so GitHub, gets
+            found, _ = secret_scan.scan_change(f["repo"], f"origin/{f['base']}", staged=True, known=own_secrets(f["token"]))
+        except secret_scan.ScanFailed as e:
+            raise h.StageError(f"The secret scan could not run, so nothing was pushed to GitHub: {e}")
+        if found["stop"]:
+            h.log("secret_found", run_id=job["request"]["run_id"], where=secret_scan.places(found["stop"]))
+            raise secret_scan.SecretFound(secret_scan.problem(found))
+        git(job, f["repo"], "commit", "-q", "-m", without_secrets(f["token"], message)[0])
         git(job, f["repo"], "push", "-q", "origin", f"HEAD:refs/heads/{f['branch']}", token=f["token"])
         return git(job, f["repo"], "rev-parse", "HEAD")
 
@@ -863,6 +885,10 @@ Rules:
         exists = bool(git(job, f["repo"], "ls-remote", "--heads", "origin", f["branch"], token=f["token"]))
         if exists:
             git(job, f["repo"], "fetch", "-q", "origin", f"{f['branch']}:refs/remotes/origin/{f['branch']}", token=f["token"])
+        # what an earlier try left behind and never pushed (the secret scan stopped it) does not come along
+        git(job, f["repo"], "reset", "-q", "--hard")
+        git(job, f["repo"], "clean", "-q", "-fd")
+        if exists:
             git(job, f["repo"], "checkout", "-q", "-B", f["branch"], f"origin/{f['branch']}")
         elif create:
             git(job, f["repo"], "checkout", "-q", "-B", f["branch"], f"origin/{f['base']}")
@@ -889,14 +915,19 @@ Rules:
         if os.path.exists(path):
             with open(path, encoding="utf-8") as fh:
                 ts = fh.read()
+        # before the texts are shortened: half a secret is no longer recognised
+        ts, summary, review_report, removed = without_secrets(f["token"], ts, summary, review_report)
         body = (f"**Run {r['run_id']}** · {r['project']} · client {r['client']} · category {r['category']}\n\n"
                 f"{summary}\n\n## Gate 2: automated checks\n\n{checks_table(checks)}\n\n{oca_markdown(f)}"
                 f"## AI review\n\n{review_report or 'No findings.'}\n\n"
                 f"<details><summary>Technical specification (approved at Gate 1)</summary>\n\n{ts[:40000]}\n\n</details>\n\n"
                 "---\nOpened by the code-automation runner. Review here, as a developer other than the requester: "
                 "**Approve** in a review, then **Merge**; or **Request changes**. That decides Gate 3 of the run. A commit "
-                "added to this branch after the checks, or a merge without an approval, is reported to the admins.")[:65000]
-        title = f"[{r['run_id']}] {r['project']}"[:250]
+                "added to this branch after the checks, or a merge without an approval, is reported to the admins.")
+        title, body, more = without_secrets(f["token"], f"[{r['run_id']}] {r['project']}", body)
+        if removed + more:
+            h.log("secret_removed", run_id=r["run_id"], where="pull request", count=removed + more)
+        title, body = title[:250], body[:65000]
 
         def update_open_one():
             """Updates the branch's open pull request. None when there is none."""
@@ -1002,9 +1033,14 @@ Rules:
             raise AgentFailed("The agent changed no file, so there is nothing to check or review.", False, cost, session)
         passed = all(c["ok"] for c in checks.values())
         message = f"{r['run_id']}: {r['project']} (build {attempt}{', Gate 2 passed' if passed else ', Gate 2 failing'})"
-        commit = commit_and_push(job, f, message) or git(job, f["repo"], "rev-parse", "HEAD")
-        result = {"status": "done" if passed else "failed", "summary": answer["summary"][:4000], "branch": f["branch"],
-                  "commit": commit, "files_changed": files[:500], "checks": checks, "session_id": session,
+        where = {"branch": f["branch"]}
+        try:
+            where["commit"] = commit_and_push(job, f, message) or git(job, f["repo"], "rev-parse", "HEAD")
+        except secret_scan.SecretFound as e:
+            checks["secrets"] = {"ok": False, "summary": f"{e}. Nothing was pushed to GitHub."[:1000]}
+            passed, where = False, {}           # no branch or commit to look at: this build never left the runner
+        result = {"status": "done" if passed else "failed", "summary": answer["summary"][:4000], **where,
+                  "files_changed": files[:500], "checks": checks, "session_id": session,
                   "cost_usd": cost, "report": (answer.get("report") or "")[:100000] or None,
                   "details": {"module": f["module"], "attempt": attempt, **oca_details(f)}}
         if not passed:
@@ -1029,9 +1065,12 @@ Rules:
         if git(job, f["repo"], "status", "--porcelain"):
             kept = all(c["ok"] for c in checks.values())
             if kept:
-                commit_and_push(job, f, f"{r['run_id']}: review fixes")
-            else:
-                git(job, f["repo"], "checkout", "-q", "--", ".")
+                try:
+                    commit_and_push(job, f, f"{r['run_id']}: review fixes")
+                except secret_scan.SecretFound as e:
+                    kept, checks["secrets"] = False, {"ok": False, "summary": str(e)[:1000]}
+            if not kept:
+                git(job, f["repo"], "reset", "-q", "--hard")
                 git(job, f["repo"], "clean", "-q", "-fd")
                 failing = ", ".join(k for k, c in checks.items() if not c["ok"])
                 report += (f"\n\n**Note:** the reviewer's own fixes made Gate 2 fail ({failing}), so they were not kept. "
@@ -1086,9 +1125,15 @@ Rules:
         git(job, ws, "clone", "-q", "--depth", "1", remote(repo), "memory-write", token=token)
         if not has_commits(job, path):
             git(job, path, "checkout", "-q", "-b", "main")
-        slug = re.sub(r"[^a-z0-9]+", "-", r["project"].lower()).strip("-")[:60] or "project"
+        # the lessons quote people's own words: a secret in them stays out of the repository, the lesson itself is kept
+        kept = [(str(e.get("statement", "")), str(e.get("evidence") or "")) for e in entries]
+        *texts, project, removed = without_secrets(token, *[t for pair in kept for t in pair], r["project"])
+        entries = [{**e, "statement": texts[2 * i], "evidence": texts[2 * i + 1]} for i, e in enumerate(entries)]
+        if removed:
+            h.log("secret_removed", run_id=r["run_id"], where="memory", count=removed)
+        slug = re.sub(r"[^a-z0-9]+", "-", project.lower()).strip("-")[:60] or "project"
         today = datetime.now().strftime("%Y-%m-%d")       # the runner's own time zone (TZ), as in the run record and emails
-        titles = {"client": f"Lessons: client {r['client']}", "project": f"Lessons: project {r['project']}"}
+        titles = {"client": f"Lessons: client {r['client']}", "project": f"Lessons: project {project}"}
         written = set()
         for e in entries:
             level = lesson_level(e.get("level"))
@@ -1108,11 +1153,13 @@ Rules:
         if not written:
             return {"status": "done", "summary": "No lesson to write.", "cost_usd": None, "details": {"entries": 0}}
         git(job, path, "add", "-A")
-        git(job, path, "commit", "-q", "-m", f"{r['run_id']}: {len(entries)} lesson(s) kept at Gate 5 ({r['project']})")
+        git(job, path, "commit", "-q", "-m", f"{r['run_id']}: {len(entries)} lesson(s) kept at Gate 5 ({project})")
         git(job, path, "push", "-q", "origin", "HEAD", token=token)
         commit = git(job, path, "rev-parse", "HEAD")
         return {"status": "done", "commit": commit, "files_changed": sorted(written), "cost_usd": None,
-                "summary": f"{len(entries)} lesson{'s' if len(entries) != 1 else ''} committed to {repo} ({commit[:7]}).",
+                "summary": f"{len(entries)} lesson{'s' if len(entries) != 1 else ''} committed to {repo} ({commit[:7]})."
+                           + (f" The secret scan took {removed} secret{'s' if removed != 1 else ''} out of the text first."
+                              if removed else ""),
                 "details": {"entries": len(entries)}}
 
     # ------------------------------------------------------------ input checks

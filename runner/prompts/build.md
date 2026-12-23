@@ -17,6 +17,11 @@ the approver added at Gate 1, below). Reuse an OCA module by depending on it and
 and never change the OCA folders. When the spec relies on an OCA repository the approver did not add, build the
 spec's fallback instead. The Gate 2 "dependencies" check fails any other dependency.
 
+Never write a password, token or key into a file, not even one the spec or a document shows: read it from a system
+parameter or a settings field the user fills in, and let a test create the keys it needs while it runs. The Gate 2
+"secrets" check fails such a value, and nothing is pushed to GitHub until it is gone. Never repeat the value in your
+summary or report either.
+
 Change files inside the module folder only. Do not commit: the runner commits and pushes your work, and runs the
 checks once more for Gate 2.
 

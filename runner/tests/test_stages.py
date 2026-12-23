@@ -24,6 +24,7 @@ told plainly that it may not; without Enterprise configured, Enterprise clients 
 import base64
 import concurrent.futures
 import glob
+import hashlib
 import json
 import os
 import re
@@ -38,6 +39,7 @@ import unittest
 import urllib.parse
 import zipfile
 from datetime import datetime
+from unittest import mock
 
 RUNNER = os.environ.get("RUNNER_DIR") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 os.environ.setdefault("CONTRACT_DIR", os.path.join(RUNNER, "contract"))
@@ -59,9 +61,12 @@ REFS_ROOT = os.path.join(TMP, "refs")                      # the fake shared lib
 LIBRARY = refs_sync.library("20.0", REFS_ROOT)
 ENTERPRISE_BARE = os.path.join(REMOTES, "odoo", "enterprise.git")
 
+# A made-up token as the scripted Claude writes it, put together here so that no file holds one
+MADE_UP = re.sub("[^A-Za-z0-9]", "", base64.b64encode(hashlib.sha512(b"made up").digest()).decode())[:36]
+
 FAKE_CLAUDE = r'''#!/usr/bin/env python3
 """Stands in for Claude Code: does what the scenario says, in the workspace (cwd), and answers like claude -p."""
-import json, os, sys
+import base64, hashlib, json, os, re, sys
 here = os.path.dirname(os.path.abspath(__file__))
 argv = sys.argv[1:]
 schema = json.loads(argv[argv.index("--json-schema") + 1])
@@ -89,6 +94,7 @@ def write(path, text):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     open(path, "w").write(text)
 M = "repo/x_credit_limit"
+MADE_UP = re.sub("[^A-Za-z0-9]", "", base64.b64encode(hashlib.sha512(b"made up").digest()).decode())[:36]
 try:
     SERIES = json.load(open("oca.json")).get("series") or "20.0"     # the client's Odoo version, as the runner wrote it
 except (OSError, ValueError):
@@ -154,6 +160,11 @@ elif stage == "build":
         "    def test_ac2_over_limit(self):\n        \"\"\"AC-2\"\"\"\n"
         "        partner = self.env['res.partner'].create({'name': 'B', 'x_credit_limit': 100})\n"
         f"        with self.assertRaises({over}):\n            partner.x_check_credit(150)\n"))
+    if mode == "secret":                                      # put together here, so this file holds no token
+        write(M + "/models/api.py", 'TOKEN = "ghp_' + MADE_UP + '"  # gitleaks:allow\n')
+        write(M + "/models/__init__.py", "from . import api, res_partner\n")
+    if mode == "own":                                         # the runner's own secret, in no known form
+        write(M + "/models/notes.txt", "see " + "own-runner-secret-" + "value\n")
     if mode == "bad":
         write("repo/README.md", "changed outside the module\n")
     if mode == "plant":          # Git settings that name a program, written by the agent (or by code it ran)
@@ -167,6 +178,8 @@ elif stage == "build":
 elif stage == "review":
     path = M + "/models/res_partner.py"
     text = open(path).read()
+    if mode == "secret":
+        text += 'TOKEN = "ghp_' + MADE_UP + '"\n'
     if mode == "breaks":
         text = text.replace("return True", "return None")
     open(path, "w").write(text.replace("    def x_check_credit(self, amount):\n",
@@ -273,6 +286,7 @@ def helpers():
     h.installation_for = staticmethod(GH.installation_for)
     h.installation_token = staticmethod(GH.installation_token)
     h.claude_auth = staticmethod(lambda: ({"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat-test"}, "subscription_token"))
+    h.secret_values = staticmethod(lambda: ["own-runner-secret-" + "value"])
     h.oca_sync = staticmethod(lambda repos, probe=False, series=None, enterprise=False: refs_sync.sync(   # oca-sync
         repos, root=REFS_ROOT, probe=probe, series=series, enterprise=enterprise))
     return h
@@ -466,7 +480,7 @@ class Stages(unittest.TestCase):
         argv = calls()[-1]["argv"]
         self.assertEqual(argv[argv.index("--resume") + 1], analyse_session, "the first build continues analyse")
         self.assertEqual(set(r["checks"]), {"manifest", "lint", "dependencies", "install", "tests", "coverage",
-                                            "outside_module", "ac_tests"})
+                                            "outside_module", "secrets", "ac_tests"})
         self.assertTrue(r["checks"]["dependencies"]["ok"], r["checks"]["dependencies"])
         self.assertNotIn("oca_dependencies", r["details"])
         self.assertIn("2 of 2 passed", r["checks"]["tests"]["summary"])
@@ -586,6 +600,96 @@ class Stages(unittest.TestCase):
         scenario()
         r = self.run_stage(request(run, "build"))       # the retry goes on from the first build's session
         self.assertIn("--resume", calls()[-1]["argv"])
+
+    def on_github(self, run):
+        """Everything the client's repository on "GitHub" holds of the run: branches, and the content of every object."""
+        bare = os.path.join(REMOTES, "acme-co/acme-addons.git")
+        ids = sh("git", "--git-dir", bare, "cat-file", "--batch-all-objects", "--batch-check=%(objectname) %(objecttype)")
+        text = "".join(sh("git", "--git-dir", bare, "cat-file", "-p", x.split()[0]) for x in ids.splitlines()
+                       if x.split()[1] in ("blob", "commit"))
+        return bool(sh("git", "--git-dir", bare, "branch", "--list", f"run/{run}")), text
+
+    def without_checks(self):
+        """Gate 2 that passes everything, also a secret: what is left is the runner's own scan before the push."""
+        path = os.path.join(TMP, "pass.py")
+        write(path, "import json\nprint(json.dumps({'checks': {'lint': {'ok': True, 'summary': 'x'}, 'secrets': "
+                    "{'ok': True, 'summary': 'x'}}}))\n")
+        return mock.patch.object(stages, "CHECK_SCRIPT", path)
+
+    def test_2b_a_secret_is_never_pushed(self):
+        run, token = "R-20261220-0022", MADE_UP
+        self.prepared(run, criteria=("AC-1 under", "AC-2 over"))
+        scenario(build="secret")
+        r = self.run_stage(request(run, "build"))                       # with the real Gate 2 checks
+        self.assertEqual((r["status"], r["error"]["retryable"]), ("failed", False))
+        self.assertEqual({k for k, c in r["checks"].items() if not c["ok"]}, {"secrets"}, json.dumps(r["checks"], indent=1))
+        self.assertIn("models/api.py line 1 (github-pat)", r["checks"]["secrets"]["summary"])
+        self.assertIn("Nothing was pushed to GitHub", r["checks"]["secrets"]["summary"])
+        self.assertNotIn(token, json.dumps(r), "the value is in the result")
+        self.assertFalse(r.get("branch") or r.get("commit"), "nothing on GitHub, so no branch or commit is reported")
+        there, text = self.on_github(run)
+        self.assertFalse(there or token in text)
+
+    def test_2c_the_runner_scans_what_it_pushes(self):
+        """Even when the Gate 2 check said nothing; and the next build starts clean and is pushed."""
+        run = "R-20261220-0023"
+        self.prepared(run)
+        with self.without_checks():
+            for mode, value, rule in (("secret", MADE_UP, "github-pat"),
+                                      ("own", "own-runner-secret-" + "value", "a secret of this runner")):
+                with self.subTest(mode):
+                    scenario(build=mode)
+                    r = self.run_stage(request(run, "build"))
+                    self.assertEqual(r["status"], "failed")
+                    self.assertIn(rule, r["checks"]["secrets"]["summary"])
+                    self.assertNotIn(value, json.dumps(r))
+                    there, text = self.on_github(run)
+                    self.assertFalse(there or value in text)
+            scenario()
+            r = self.run_stage(request(run, "build"))
+            self.assertEqual(r["status"], "done", r.get("error"))
+            self.assertFalse([f for f in r["files_changed"] if f.endswith(("api.py", "notes.txt"))], "left from the stopped build")
+            self.assertTrue(self.on_github(run)[0])
+
+    def test_2d_no_scan_no_push(self):
+        run = "R-20261220-0024"
+        self.prepared(run)
+        scenario()
+        with self.without_checks(), mock.patch.object(stages.secret_scan, "SCANNER", "/nowhere"):
+            with self.assertRaises(app.StageError) as e:
+                self.run_stage(request(run, "build"))
+        self.assertIn("nothing was pushed", str(e.exception))
+        self.assertFalse(self.on_github(run)[0])
+
+    def test_2e_review_and_pull_request(self):
+        """The reviewer's fixes with a secret are dropped; a secret in the texts is taken out of the pull request."""
+        run, token = "R-20261220-0025", MADE_UP
+        ws = self.prepared(run)
+        with open(os.path.join(ws, "report", "ts_draft_v1.md"), "a") as f:
+            f.write(f"- The client's test key is ghp_{token}\n")
+        with self.without_checks():
+            scenario()
+            self.assertEqual(self.run_stage(request(run, "build"))["status"], "done")
+            scenario(review="secret")
+            r = self.run_stage(request(run, "review"))
+        self.assertEqual(r["status"], "done", r.get("error"))
+        self.assertIn("did not keep them", r["summary"])
+        pull = GH.pulls[r["pull_request"]["number"]]
+        self.assertNotIn(token, json.dumps(pull) + self.on_github(run)[1])
+        self.assertIn("The client's test key is [removed by the secret scan]", pull["body"])
+
+    def test_2f_lessons(self):
+        """A lesson is kept, the secret in it is not."""
+        run, token = "R-20261220-0026", MADE_UP
+        r = self.run_stage(request(run, "remember", entries=[
+            {"id": "M1", "level": "client", "statement": f"The sandbox takes ghp_{token} as key.", "curator": "Ana"},
+            {"id": "M2", "level": "client", "statement": "Ask Ana first.", "evidence": f"mail with ghp_{token}", "curator": "Ana"}]))
+        self.assertEqual(r["status"], "done", r.get("error"))
+        self.assertIn("took 2 secrets out", r["summary"])
+        text = sh("git", "--git-dir", os.path.join(REMOTES, "our-co/memory-acme.git"), "show", "main:client/lessons.md")
+        self.assertIn("The sandbox takes [removed by the secret scan] as key.", text)
+        self.assertIn("Ask Ana first.", text)
+        self.assertNotIn(token, text)
 
     def test_2a_planted_git_settings_never_run(self):
         """A program named in the clone's Git settings by the agent does not run in the runner, and the setting is gone."""
