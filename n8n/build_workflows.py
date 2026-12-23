@@ -692,6 +692,9 @@ ${formHtml ? `<div class="card">${formHtml}</div>` : ''}
 }
 const radios = (name, options, value, required) => `<div class="choices">${options.map((o) =>
   `<label class="choice"><input type="radio" name="${esc(name)}" value="${esc(o)}"${required ? ' required' : ''}${value === o ? ' checked' : ''}> ${esc(o)}</label>`).join('')}</div>`;
+// Every client has its own memory: a lesson is filed for the client or for one of its projects, never for other clients.
+const LESSON_LEVELS = ['client', 'project'];
+const LEVEL_HINT = 'Client: used in every later run for this client. Project: filed under this project. No other client ever sees it.';
 function fieldHtml(f, values) {
   const v = values?.[f.name] ?? f.value ?? '';
   const star = f.required ? ' <span class="req">*</span>' : '';
@@ -703,7 +706,7 @@ function fieldHtml(f, values) {
     return `<div class="lesson"><h3>${esc(f.name)} ${f.sensitive ? badge('Holds client data', C.warn, C.warn_soft) : ''}</h3><div class="ev">Evidence: ${esc(f.evidence || 'not given')} · Suggested level: ${esc(f.level)}</div>
 <fieldset><legend>Decision <span class="req">*</span></legend>${radios(`${f.name}__decision`, ['Keep', 'Reject'], val('decision', ''), true)}</fieldset>
 <label class="field" for="${esc(f.name)}__statement">Wording (edit before keeping, if needed)</label><textarea id="${esc(f.name)}__statement" name="${esc(f.name)}__statement">${esc(val('statement', f.statement))}</textarea><div style="height:12px"></div>
-<fieldset><legend>Level</legend>${radios(`${f.name}__level`, ['global', 'client', 'project'], val('level', f.level), true)}<div class="hint">Global lessons are shared with every client, so they must hold no client data.</div></fieldset></div>`;
+<fieldset><legend>Level</legend>${radios(`${f.name}__level`, LESSON_LEVELS, val('level', f.level), true)}<div class="hint">${LEVEL_HINT}</div></fieldset></div>`;
   }
   return `<label class="field" for="${esc(f.name)}">${esc(f.label)}${star}</label><textarea id="${esc(f.name)}" name="${esc(f.name)}" placeholder="${esc(f.placeholder ?? '')}"${f.required ? ' required' : ''}>${esc(v)}</textarea>${hint}<div style="height:16px"></div>`;
 }
@@ -848,8 +851,7 @@ for (const f of gatePage.fields) {
     const decision = val(`${f.name}__decision`), statement = val(`${f.name}__statement`), level = val(`${f.name}__level`) || f.level;
     if (!['Keep', 'Reject'].includes(decision)) errors.push(`${f.name}: choose Keep or Reject.`);
     if (decision === 'Keep' && !statement) errors.push(`${f.name}: the wording cannot be empty when you keep it.`);
-    if (!['global', 'client', 'project'].includes(level)) errors.push(`${f.name}: choose a level.`);
-    if (decision === 'Keep' && level === 'global' && f.sensitive) errors.push(`${f.name} holds client data, so it cannot be global. Choose client or project, or reject it.`);
+    if (!LESSON_LEVELS.includes(level)) errors.push(`${f.name}: choose a level, client or project.`);
     lessons.push({ id: f.name, decision, statement, original_statement: f.statement, level, suggested_level: f.level,
       evidence: f.evidence ?? '', sensitive: !!f.sensitive, edited: decision === 'Keep' && statement !== f.statement });
     continue;
@@ -867,6 +869,17 @@ if (errors.length) {
   return [{ json: { ok: false, code: 400, html: pageHtml({ kicker: gatePage.kicker, title: gatePage.title, intro: gatePage.intro, run: row,
     contentHtml: gatePage.content_html, formHtml: decisionForm(b, gatePage, b), notice }) } }];
 }
+// Gate 5: the submitter's own lesson joins the kept ones and is filed the same way, also when every proposed one is rejected.
+const proposed = lessons.length;
+if (b.gate === 'gate5') {
+  if (answer.own_lesson) {
+    let n = 1;
+    while (lessons.some((l) => l.id === `OWN${n}`)) n++;
+    lessons.push({ id: `OWN${n}`, decision: 'Keep', statement: answer.own_lesson, original_statement: '', level: answer.own_level || 'client',
+      suggested_level: '', evidence: '', sensitive: false, edited: false, added: true });
+  }
+  delete answer.own_lesson; delete answer.own_level;
+}
 if (lessons.length) answer.lessons = lessons;
 // Gate 1 OCA proposals: one Add / Do not add per proposal, kept only with Approve (Request changes asks for a new draft).
 const ocaFields = gatePage.fields.filter((f) => f.oca_repo);
@@ -874,10 +887,10 @@ for (const f of ocaFields) delete answer[f.name];
 if (ocaFields.length && answer.decision === 'Approve')
   answer.oca = ocaFields.map((f) => ({ repo: f.oca_repo, modules: f.oca_modules ?? [], added: val(f.name) === 'Add to the client' }));
 const main = answer.decision ?? answer.outcome ?? '';
-const kept = lessons.filter((l) => l.decision === 'Keep');
+const kept = lessons.filter((l) => l.decision === 'Keep' && !l.added), added = lessons.length - proposed;
 const PAST = { Approve: 'approved', 'Request changes': 'changes requested', Reject: 'rejected', Merged: 'merged', 'Changes requested': 'changes requested',
   'Closed without merging': 'closed without merging', Released: 'released', 'UAT failed': 'UAT failed', Retry: 'retry', Stop: 'stopped', Continue: 'limit raised' };
-answer.label = PAST[main] ?? (lessons.length ? `${kept.length} of ${lessons.length} kept` : 'answered');
+answer.label = PAST[main] ?? (lessons.length ? `${kept.length} of ${proposed} kept${added ? `, ${added} added` : ''}` : 'answered');
 const comment = answer.comment || answer.answers || '';
 // The decision names the document it judged (Gate 1: the draft's version, and its Drive copy when there is one).
 if (gatePage.document) answer.document = gatePage.document;
@@ -1060,9 +1073,9 @@ function simulateFor(stage, attempt) {
 // to it (oldest first), the notes people left for the agent at any gate, and for build the analyse session to continue.
 const FEEDBACK_TO = { gate1: { 'Request changes': 'analyse' }, gate3: { 'Changes requested': 'build' }, gate4: { 'UAT failed': 'build' } };
 const outcomeOf = (a) => a?.decision ?? a?.outcome ?? '';
-// A note: a comment given with an answer that sends nothing back (Approve, Merged, Released, Retry, the Gate 5
-// decisions). It goes to every later stage, so the agent follows what the person asked for. Feedback (a change
-// request) goes to the stage that redoes the work instead, and a Gate 1 rejection ends the run.
+// A note: a comment given with an answer that sends nothing back (Approve, Merged, Released, Retry). It goes to every
+// later stage, so the agent follows what the person asked for. Feedback (a change request) goes to the stage that
+// redoes the work instead, and a Gate 1 rejection ends the run.
 const isNote = (d) => !!(d.answer && d.gate !== 'questions' && String(d.answer.comment ?? '').trim()
   && !FEEDBACK_TO[d.gate]?.[outcomeOf(d.answer)] && !(d.gate === 'gate1' && outcomeOf(d.answer) === 'Reject'));
 const notesSoFar = () => decisions.filter(isNote).map((d) => ({ gate: d.gate, outcome: outcomeOf(d.answer) || d.answer.label || '',
@@ -1214,7 +1227,7 @@ if (inp.kind === 'start') {
       const kept = (a.lessons ?? []).filter((l) => l.decision === 'Keep');
       next = kept.length
         ? toStage('remember', 'Gate 5', { entries: kept.map((l) => ({ id: l.id, statement: l.statement, level: l.level,
-            evidence: l.evidence, sensitive: l.sensitive, edited: l.edited, curator: a.actor, source_run: run.run_id })) })
+            evidence: l.evidence, sensitive: l.sensitive, edited: l.edited, added: !!l.added, curator: a.actor, source_run: run.run_id })) })
         : toFinish('done', { reason: 'Every proposed lesson was rejected at Gate 5.' });
     } else if (g === 'budget') {
       if (a.decision === 'Continue') {
@@ -1362,15 +1375,17 @@ if (gate === 'questions') {
         hint: 'Required when UAT failed. With Released, an optional note the agent reads in the retro (for example what the client asked for).' }],
     submit: 'Record the result', button: 'Record the result' };
 } else if (gate === 'gate5') {
-  const lessons = ctx.candidates ?? [];
+  const lessons = (ctx.candidates ?? []).map((l) => ({ ...l, level: l.level === 'project' ? 'project' : 'client' }));
   page = { kicker: 'Gate 5 · memory', title: 'Decide what the agent remembers',
-    intro: 'The agent proposes these lessons. Keep, edit or reject each one, and set its level. Only what you keep is committed to the memory repo and used in later runs.',
+    intro: 'The agent proposes these lessons. Keep, edit or reject each one, and set its level. You can add a lesson of your own. Only what you keep or add is committed to the client\'s memory repo and used in its later runs.',
     content_html: callout(md(ctx.summary), C.accent, C.accent_soft),
     email_html: callout(md(ctx.summary), C.accent, C.accent_soft)
       + dataTable(['Lesson', 'Level', 'Statement', 'Evidence'], lessons.map((l) => [`<strong>${esc(l.id)}</strong>${l.sensitive ? '<br>' + badge('client data', C.warn, C.warn_soft) : ''}`, esc(l.level), esc(l.statement), esc(l.evidence ?? '')])),
     fields: [...lessons.map((l) => ({ name: l.id, type: 'lesson', level: l.level, statement: l.statement, evidence: l.evidence ?? '', sensitive: !!l.sensitive })),
-      { name: 'comment', type: 'textarea', label: 'Note for the agent (optional)', placeholder: 'For example a lesson the agent missed',
-        hint: 'Sent with the kept lessons to the step that writes them to the memory repo.' }],
+      { name: 'own_lesson', type: 'textarea', label: 'Add your own lesson (optional)', placeholder: 'For example a lesson the agent missed',
+        hint: 'Saved to the memory repo as you write it, also when you reject every lesson above.' },
+      { name: 'own_level', type: 'radio', label: 'Level of your own lesson', options: ['client', 'project'], value: 'client',
+        hint: 'Only used when you add a lesson.' }],
     submit: 'Save the decisions', button: 'Review the lessons' };
 } else if (gate === 'retry') {
   page = { kicker: `Retry · ${ctx.stage} stage`, title: `The ${ctx.stage} stage failed, and a retry may work`,
@@ -1498,7 +1513,7 @@ if (finishing) {
     + `<h2>Decisions</h2>` + (entries.length ? docTable(['Gate', 'Decision', 'When', 'By', 'Comment'], entries.map((e) => [esc(GATE_NAMES[e.gate] ?? e.gate), esc(cap(e.label)), esc(when(e.at)), esc(e.by), esc(String(e.comment).slice(0, 1500))])) : '<p>None.</p>')
     + `<h2>Time and agent cost</h2>` + (figures.length ? docTable(['Stage', 'Model', 'Attempts', 'Agent time', 'Cost'], [...stageRows, stageTotal]) : '<p>No stage ran.</p>')
     + (run.mode !== 'live' ? '<p style="color:#6b7280;font-size:9pt">Test run: sample results and sample cost figures, nothing was charged.</p>' : '')
-    + (lessons.length ? `<h2>Lessons (Gate 5)</h2>` + docTable(['Lesson', 'Decision', 'Level', 'Statement'], lessons.map((l) => [esc(l.id), l.decision === 'Keep' ? (l.edited ? 'Kept, edited' : 'Kept') : 'Rejected', esc(l.decision === 'Keep' ? l.level : ''), esc(l.statement)])) : '')
+    + (lessons.length ? `<h2>Lessons (Gate 5)</h2>` + docTable(['Lesson', 'Decision', 'Level', 'Statement'], lessons.map((l) => [esc(l.id), l.decision === 'Keep' ? (l.added ? 'Added' : l.edited ? 'Kept, edited' : 'Kept') : 'Rejected', esc(l.decision === 'Keep' ? l.level : ''), esc(l.statement)])) : '')
     + (review?.report ? `<h2>Review findings</h2>` + docMd(review.report, 2) : '')
     + (retroB?.details?.release_notes ? `<h2>Release notes</h2>` + docMd(retroB.details.release_notes, 2) : '')
     + (retroB?.details?.ts_asbuilt ? `<h2>As-built technical specification</h2>` + docMd(retroB.details.ts_asbuilt, 2) : '');
@@ -1532,7 +1547,7 @@ if (notice === 'started') {
     body: callout(esc(j.reason || 'Done.'), C.ok, C.ok_soft) + factsTable([
       ['Pull request', pr ? link(pr) : 'none'],
       ['Files changed', files.length ? `${files.length}: ${files.slice(0, 6).map((f) => `<code>${esc(f)}</code>`).join(', ')}${files.length > 6 ? ' …' : ''}` : 'none'],
-      ['Lessons kept', esc(kept.map((l) => `${l.id} (${l.level}${l.edited ? ', edited' : ''})`).join(', ') || 'none')],
+      ['Lessons kept', esc(kept.map((l) => `${l.id} (${l.level}${l.added ? ', added' : l.edited ? ', edited' : ''})`).join(', ') || 'none')],
       ...(ocaRepos.length || ocaDeps.length ? [['OCA dependencies', ocaDeps.length ? ocaDeps.map((d) => `<code>${esc(d.module)}</code> (OCA/${esc(d.repo)} <code>${esc(String(d.commit ?? '').slice(0, 12))}</code>)`).join(', ') : 'none']] : []),
       ['Memory commit', esc(remembered?.commit ?? 'none')],
       ['Rounds', `analyse ${$('Next step').last().json.row.rounds_analyse}, build ${$('Next step').last().json.row.rounds_build}`],
@@ -2182,7 +2197,7 @@ return [{ json: { kind: 'decision', gate: step.gate, ctx: step.gate_ctx, answer,
 const d = $('Decision received').last().json;
 const run = $('New run').first().json;
 return d.answer.lessons.map((l) => ({ json: { run_id: run.run_id, client: run.client, project: run.project,
-  candidate_id: l.id, decision: l.decision === 'Keep' ? (l.edited ? 'kept, edited' : 'kept') : 'rejected',
+  candidate_id: l.id, decision: l.decision === 'Keep' ? (l.added ? 'added' : l.edited ? 'kept, edited' : 'kept') : 'rejected',
   statement: l.decision === 'Keep' ? l.statement : '', original_statement: l.original_statement, evidence: l.evidence,
   suggested_level: l.suggested_level, final_level: l.decision === 'Keep' ? l.level : '', sensitive: l.sensitive,
   curator: d.answer.actor ?? '', decided_at: d.answer.decided_at } }));

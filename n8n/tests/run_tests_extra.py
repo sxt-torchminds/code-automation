@@ -341,7 +341,7 @@ def t_delivered():
 
     def memory_fails():
         decide(forget, "gate5", {"M1__decision": "Keep", "M1__level": "client", "M1__statement": "x",
-                                 "M2__decision": "Reject", "M2__level": "global", "M2__statement": "y"})
+                                 "M2__decision": "Reject", "M2__level": "client", "M2__statement": "y"})
         deliver(forget, "remember", 1, "failed", error={"code": "stage_error", "message": "The memory repo is archived.", "retryable": False})
         row = wait_for(forget, "failed: remember")
         check("The memory repo is archived." in row["summary"], row["summary"])

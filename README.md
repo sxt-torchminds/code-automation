@@ -43,7 +43,8 @@ move to a supported version.
 7. **Gate 3 (human, in GitHub):** a developer other than the submitter reviews and merges the pull request; GitHub tells n8n.
 8. **Gate 4 (human):** the submitter records the UAT result and the release (can be switched off).
 9. **Retro:** as-built TS and proposed lessons.
-10. **Gate 5 (human):** the submitter keeps, edits or rejects each lesson; the kept ones go to the client's memory repo.
+10. **Gate 5 (human):** the submitter keeps, edits or rejects each lesson and can add one; these go to the client's memory repo. Lessons are
+    filed per client or per project: no client's run ever reads another client's memory.
 
 The admins get copies of the start, end, cost limit, retry and reminder emails, without links (`n8n/README.md`, "Who gets
 which email").

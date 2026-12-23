@@ -20,7 +20,9 @@ and tested on real Odoo 16 in the 16.0 sandbox (ODOO_CHECK_URL_16). Odoo Enterpr
 (never the real one): an Enterprise client may depend on its modules and Gate 2 installs them; a Community client is
 told plainly that it may not; without Enterprise configured, Enterprise clients are checked with Community only.
 """
+import base64
 import concurrent.futures
+import glob
 import json
 import os
 import re
@@ -31,6 +33,8 @@ import sys
 import tempfile
 import time
 import unittest
+import urllib.parse
+import zipfile
 from datetime import datetime
 
 RUNNER = os.environ.get("RUNNER_DIR") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -484,20 +488,28 @@ class Stages(unittest.TestCase):
         self.assertEqual(r["status"], "done")
         cands = {c["id"]: c for c in r["memory_candidates"]}
         self.assertEqual(set(cands), {"M1", "M2", "M3"})
-        self.assertEqual(cands["M2"]["level"], "client", "a sensitive lesson can never be global")
+        self.assertEqual((cands["M1"]["level"], cands["M2"]["level"], cands["M2"]["sensitive"]), ("client", "client", True),
+                         "there is no level above the client")
         self.assertEqual(cands["M3"]["level"], "project")
         self.assertEqual(r["details"]["release_notes"], "- Customers have a credit limit.")
         self.assertTrue(os.path.exists(os.path.join(ws, "report", "ts_asbuilt.md")))
 
         r = self.run_stage(request(run, "remember", entries=[
             {"id": "M1", "statement": "Use self.env._ for messages.", "level": "global", "curator": "dev-c"},
-            {"id": "M2", "statement": "ACME's limit is 100 EUR.", "level": "client", "edited": True}]))
+            {"id": "M2", "statement": "ACME's limit is 100 EUR.", "level": "client", "edited": True},
+            {"id": "OWN1", "statement": "Reviews are on Fridays.\r\n\r\nNever on Mondays.", "level": "project", "added": True,
+             "curator": "ana@example.com"}]))
         self.assertEqual(r["status"], "done")
-        self.assertEqual(r["files_changed"], ["client/lessons.md", "global/lessons.md"])
-        self.assertIn("2 lesson(s) kept at Gate 5", self.remote_log("our-co/memory-acme", "main"))
+        self.assertEqual(r["files_changed"], ["client/lessons.md", "projects/customer-credit-limit/lessons.md"])
+        self.assertIn("3 lesson(s) kept at Gate 5", self.remote_log("our-co/memory-acme", "main"))
         shown = sh("git", "--git-dir", os.path.join(REMOTES, "our-co/memory-acme.git"), "show", "main:client/lessons.md")
         self.assertIn("ACME's limit is 100 EUR.", shown)
         self.assertIn("(edited)", shown)
+        self.assertIn("- Use self.env._ for messages.", shown, "an old global lesson is filed for the client")
+        own = sh("git", "--git-dir", os.path.join(REMOTES, "our-co/memory-acme.git"), "show",
+                 "main:projects/customer-credit-limit/lessons.md")
+        self.assertIn("- Reviews are on Fridays.\n  Never on Mondays.\n  _", own, "several lines stay one list item")
+        self.assertIn("added by ana@example.com", own)
         self.assertIn("Module names start with x_.", sh("git", "--git-dir", os.path.join(REMOTES, "our-co/memory-acme.git"),
                                                        "show", "main:client/conventions.md"), "earlier memory is kept")
         self.assertNotIn("agent", r, "remember calls no agent, so its result names no model")
@@ -653,6 +665,78 @@ class Stages(unittest.TestCase):
         finally:
             os.environ.pop("TZ") if old is None else os.environ.update(TZ=old)
             time.tzset()
+
+    def docx(self, path, media, body=""):
+        """A small Word document with these pictures ({zip path: bytes}); the first one is shown in the text."""
+        ns = ('xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/'
+              'officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" '
+              'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"')
+        rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+        shown = next(iter(media), "word/media/none.png")[len("word/"):]
+        picture = ('<w:p><w:r><w:drawing><wp:inline><wp:extent cx="95250" cy="95250"/><wp:docPr id="1" name="p"/><a:graphic><a:graphicData '
+                   'uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:blipFill><a:blip r:embed="rId1"/></pic:blipFill>'
+                   '</pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>') if media else ""
+        with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+            z.writestr("[Content_Types].xml", '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" '
+                       'ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>'
+                       '<Default Extension="png" ContentType="image/png"/><Override PartName="/word/document.xml" ContentType="application/vnd.'
+                       'openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>')
+            z.writestr("_rels/.rels", f'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" '
+                       f'Type="{rel}/officeDocument" Target="word/document.xml"/></Relationships>')
+            z.writestr("word/_rels/document.xml.rels", '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                       f'<Relationship Id="rId1" Type="{rel}/image" Target="{shown}"/></Relationships>')
+            z.writestr("word/document.xml", f'<w:document {ns}><w:body><w:p><w:r><w:t>The field goes below Phone. {body}</w:t></w:r></w:p>'
+                       f'{picture}</w:body></w:document>')
+            for name, data in media.items():
+                z.writestr(name, data)
+
+    def test_4e_pictures_in_word_documents(self):
+        """The agent gets a document's pictures as files, linked where they belong. A document that cannot be trusted
+        writes nothing outside its folder, and one that cannot be opened stops nothing."""
+        png = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")
+        run = "R-20261220-0060"
+        spec = os.path.join(TMP, "work", run, "spec")
+        os.makedirs(spec)
+        self.docx(os.path.join(spec, "FS-Asset form (v1.5).docx"), {
+            "word/media/image1.png": png, "word/media/image10.png": png, "word/media/image2.jpeg": png, "word/media/image9.emf": b"EMF",
+            "word/media/../../../../evil.png": b"x", "/word/media/abs.png": b"x", "word/media/.hidden.png": b"x", "other/image3.png": b"x",
+            "word/media/image4.png": b"0" * 2000}, body="See media/image1.png.")
+        self.docx(os.path.join(spec, "TS-plain.docx"), {})
+        with open(os.path.join(spec, "BRS-broken.docx"), "wb") as f:
+            f.write(b"not a Word document")
+        with open(os.path.join(spec, "OTHER-notes.md"), "w") as f:
+            f.write("![](media/image1.png)\n")
+        scenario()
+        old, stages.MAX_PICTURE_BYTES = stages.MAX_PICTURE_BYTES, 1000
+        try:
+            r = self.run_stage(request(run, "analyse"))
+        finally:
+            stages.MAX_PICTURE_BYTES = old
+        self.assertEqual(r["status"], "done", r.get("error"))
+        folder = "FS-Asset form (v1.5).docx.images"
+        self.assertEqual(sorted(os.listdir(os.path.join(spec, folder))), ["evil.png", "image1.png", "image10.png", "image2.jpeg", "image9.emf"],
+                         "only the document's own media, by bare name, without the one that is too large")
+        self.assertFalse(glob.glob(os.path.join(TMP, "**", "evil.png"), recursive=True) != [os.path.join(spec, folder, "evil.png")])
+        with open(os.path.join(spec, "FS-Asset form (v1.5).docx.md")) as f:
+            text = f.read()
+        link = re.search(r'(?:src="|\]\()([^\s"\')]+image1\.png)', text)
+        self.assertTrue(link, text)
+        self.assertTrue(os.path.isfile(os.path.join(spec, urllib.parse.unquote(link[1]))), "the link leads to the picture: " + link[1])
+        self.assertIn("See media/image1.png.", text, "the document's own words stay as they are")
+        with open(os.path.join(spec, "OTHER-notes.md")) as f:
+            self.assertEqual(f.read(), "![](media/image1.png)\n", "only the copies the runner made are changed")
+        with open(os.path.join(TMP, "work", run, "CLAUDE.md")) as f:
+            facts = f.read()
+        self.assertIn(f"- spec/{folder}/: 4 you can open with the Read tool; not readable for you: image9.emf", facts)
+        self.assertNotIn("TS-plain.docx.images", facts, "a document without pictures is not listed")
+        before = os.stat(os.path.join(spec, folder)).st_mtime_ns
+        self.run_stage(request(run, "analyse", feedback=[{"comment": "Shorter."}]))
+        self.assertEqual(os.stat(os.path.join(spec, folder)).st_mtime_ns, before, "unpacked once")
+
+        plain = "R-20261220-0061"                                   # no document with pictures: CLAUDE.md is as before
+        self.run_stage(request(plain, "analyse"))
+        with open(os.path.join(TMP, "work", plain, "CLAUDE.md")) as f:
+            self.assertNotIn("## Pictures", f.read())
 
     def test_4b_every_promised_document_fits(self):
         """4 documents of 10 MB, in base64, with the rest of the request."""

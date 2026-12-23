@@ -225,7 +225,7 @@ def retro(request, outcome):
                 {"id": "M1", "level": "client", "sensitive": True,
                  "statement": f"{request['client']}: overrides of business rules are logged in the chatter.",
                  "evidence": f"Asked during analysis of run {request['run_id']}; confirmed at Gate 1."},
-                {"id": "M2", "level": "global", "sensitive": False,
+                {"id": "M2", "level": "client", "sensitive": False,
                  "statement": "In Odoo 16, list views are still written as <tree>; <list> arrives in Odoo 18.",
                  "evidence": "Lint flagged a <list> view in the first build attempt."}],
             "details": {"simulated": True,

@@ -95,8 +95,8 @@ Job files are kept 30 days after delivery (`JOB_RETENTION_DAYS`), then deleted a
 | `analyse` | Reads the spec documents and the client's memory; asks questions, or writes the technical spec draft (`details.ts_draft`, module name, acceptance criteria, category) | reads only | USD 40 |
 | `build` | Tests first, then the module, on branch `run/<run-id>`; runs the Gate 2 checks itself until they pass (at most five full runs); then the runner runs them once more, commits and pushes | edits `repo/` only | USD 70 |
 | `review` | A second agent (new session) reviews the change against the spec and fixes small things; the runner keeps the fixes only if Gate 2 still passes, then opens (or updates) the pull request with the checks, the review and the spec | edits `repo/` only | USD 45 |
-| `retro` | After the merge: as-built spec, release notes, at most five lessons for the memory (a sensitive lesson is never global) | reads only | USD 35 |
-| `remember` | Appends the lessons kept at Gate 5 to the memory repo (`global/`, `client/` or `projects/<project>/lessons.md`) and commits | no | - |
+| `retro` | After the merge: as-built spec, release notes, at most five lessons for the client's memory | reads only | USD 35 |
+| `remember` | Appends the lessons kept or added at Gate 5 to the memory repo (`client/` or `projects/<project>/lessons.md`) and commits | no | - |
 
 The caps are Claude Code's `--max-budget-usd` per stage (`STAGE_BUDGET_ANALYSE`, `_BUILD`, `_REVIEW`, `_RETRO`); n8n's
 cost limit (`max_run_cost_usd`, USD 350) covers the whole run. A stage that hits its cap fails with the cost kept, and
@@ -128,7 +128,7 @@ ran with (`agent`), and the run report shows them per stage.
 
 | Path | What |
 |---|---|
-| `spec/` | The spec documents (saved at analyse), with a Markdown copy of each Word file (pandoc) |
+| `spec/` | The spec documents (saved at analyse), with a Markdown copy of each Word file (pandoc) and its pictures (`<document>.images/`, linked in the copy). The agent opens PNG, JPEG, GIF and WebP; other formats (EMF, WMF drawings) are named to it as not readable, so it asks when one matters. CLAUDE.md lists them |
 | `repo/` | The client's code repository: cloned at analyse, fetched again at every stage |
 | `memory/` | The client's memory repository (read-only for the agent) |
 | `report/` | `ts_draft_v<n>.md` per draft, `ts_approved.md` (the last draft, fixed when the first build starts), `ts_asbuilt.md`, Gate 2 logs |
