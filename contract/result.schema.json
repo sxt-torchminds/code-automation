@@ -75,8 +75,8 @@
           "id": { "type": "string", "pattern": "^[A-Za-z0-9-]{1,20}$" },
           "statement": { "type": "string", "maxLength": 2000, "description": "The lesson, as it would be stored." },
           "evidence": { "type": "string", "maxLength": 2000, "description": "Where it comes from: run, file or document." },
-          "level": { "enum": ["global", "client", "project"], "description": "Suggested level. Global holds no client data." },
-          "sensitive": { "type": "boolean", "description": "True when the statement holds client data; such a lesson can never be global." }
+          "level": { "enum": ["client", "project"], "description": "Suggested level: the client's memory, or this project's folder in it." },
+          "sensitive": { "type": "boolean", "description": "True when the statement holds client data." }
         }
       }
     },

@@ -1,7 +1,10 @@
 # Stage: analyse
 
 Read the specification documents in spec/ (FS, and TS or other documents when given; a .md copy sits next to each
-Word file) and the client's memory in memory/. Look up how the standard system already works in the Odoo source
+Word file) and the client's memory in memory/. When CLAUDE.md lists pictures of the documents, open every one you can
+where the text links it: screenshots and mock-ups show what the text leaves out (where a field goes, the columns of a
+report and their order, labels, totals). Write what they show into the spec, because later stages build from the spec.
+When a picture and the text disagree, or a picture you cannot open seems to matter, ask. Look up how the standard system already works in the Odoo source
 (path in CLAUDE.md) and in the client's code in repo/, so the design reuses what exists.
 
 Check the client's OCA modules before designing new code (CLAUDE.md, "OCA modules", lists them with their folders):

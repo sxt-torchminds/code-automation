@@ -7,9 +7,10 @@ The change is merged. Compare the code in repo/ (base branch, now including the 
   difference marked and explained
 - release_notes: a short Markdown list for the client: what changed, for whom, anything to configure
 - memory_candidates: at most five lessons worth keeping for the next runs, each with a short id (M1, M2 ...),
-  the statement as it should be stored, the evidence (run, file or document), a suggested level (global: true
-  for any Odoo project, no client data; client: this client; project: this project only) and sensitive=true
-  when the statement holds client data (then it can never be global). Prefer conventions, decisions and pitfalls
-  over facts that are in the code anyway.
+  the statement as it should be stored, the evidence (run, file or document), a suggested level (client:
+  useful for this client's next projects, technical lessons included; project: this project only) and sensitive=true
+  when the statement holds client data. The memory belongs to this client alone. Name the Odoo version, or the OCA
+  module, a technical lesson applies to. Prefer conventions, decisions and pitfalls over facts that are in the code
+  anyway.
 
 Return status "done".

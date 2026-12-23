@@ -332,16 +332,17 @@ def review_payload(run_id, state, body):
     return p
 
 
-def to_gate5_and_done(run_id, keep=("M2",)):
-    """From Gate 5 open: keep the named lessons (M2 edited), reject the rest, wait for done."""
+def to_gate5_and_done(run_id, keep=("M2",), **own):
+    """From Gate 5 open: keep the named lessons (M2 edited), reject the rest, add a lesson when given (own_lesson,
+    own_level), wait for done."""
     wait_for(run_id, "waiting: Gate 5")
     fields = {}
     for cid in ("M1", "M2"):
         fields[f"{cid}__decision"] = "Keep" if cid in keep else "Reject"
-        fields[f"{cid}__level"] = "client" if cid == "M1" else "global"
+        fields[f"{cid}__level"] = "client" if cid == "M1" else "project"
         fields[f"{cid}__statement"] = ("In Odoo 16 views use <tree>, not <list> (edited by the curator)."
                                        if cid == "M2" else "Pilot client: credit limit is per company.")
-    decide(run_id, "gate5", fields)
+    decide(run_id, "gate5", {**fields, **own})
     return wait_for(run_id, "done")
 
 
@@ -358,7 +359,7 @@ def close(run_id):
 # ---------------------------------------------------------------- scenarios
 
 def t_happy():
-    """All gates by the decision pages: questions-free path, Gate 4 released, one lesson kept (edited)."""
+    """All gates by the decision pages: questions-free path, Gate 4 released, one lesson kept (edited) and one added."""
     run = start("sim-pass", "Happy path")
     row, pilot = run_row(run), rows("ca_clients", client="pilot")[0]
     check(row["base_branch"] == pilot["default_branch"], "no base branch given, but the run did not use the client's default")
@@ -380,21 +381,33 @@ def t_happy():
     check("Thank you" in page, "no confirmation page")
     wait_for(run, "waiting: Gate 4")
     decide(run, "gate4", {"outcome": "Released", "defects": "0", "comment": ""})
-    row = to_gate5_and_done(run)
+    wait_for(run, "waiting: Gate 5")
+    msg, link = decision_link(run, "gate5")
+    page = http("GET", link)[1]
+    levels = re.findall(r'name="M1__level" value="([^"]*)"', page)
+    check(levels == ["client", "project"], f"the Gate 5 levels are {levels}")
+    check("Add your own lesson" in page and "lobal" not in strip(page) and "lobal" not in strip(mail_html(msg)),
+          "the Gate 5 page or email still speaks of a global level, or lacks the submitter's own lesson")
+    row = to_gate5_and_done(run, own_lesson="  Dates are shown as DD/MM/YYYY.\nAlso in reports.  ", own_level="project")
+    check(row["gate5"].startswith("1 of 2 kept, 1 added"), f"gate5: {row['gate5']}")
     check(row["gate1"].startswith("approved") and "merged" in row["gate3"] and "released" in row["gate4"], f"gate columns: {row}")
     check(row["gate2"].startswith("passed"), f"gate2: {row['gate2']}")
     check(row["rounds_analyse"] == 1 and row["rounds_build"] == 1, "rounds")
     check(row["pr_url"] and row["branch"] == f"run/{run}" and row["commit"], "branch/pr/commit")
     check(not row["gate_token"] and not row["pending_gate"], "token not cleared")
     mem = rows("ca_memory_decisions", run_id=run)
-    check(sorted((m["candidate_id"], m["decision"]) for m in mem) == [("M1", "rejected"), ("M2", "kept, edited")], f"memory {mem}")
+    check(sorted((m["candidate_id"], m["decision"]) for m in mem) == [("M1", "rejected"), ("M2", "kept, edited"), ("OWN1", "added")], f"memory {mem}")
+    entries = runner_request(f"{run}-remember-1")["input"]["entries"]
+    check([(e["id"], e["level"], e["added"]) for e in entries] == [("M2", "project", False), ("OWN1", "project", True)]
+          and entries[1]["statement"].replace("\r\n", "\n") == "Dates are shown as DD/MM/YYYY.\nAlso in reports." and entries[1]["curator"],
+          f"remember entries: {entries}")
     check(any(k[0] == "stage sent" and k[1] == "remember" for k in kinds(run)), "remember not sent")
     remember = [e for e in events(run) if e["kind"] == "stage result" and e["stage"] == "remember"]
     check(remember and remember[-1]["outcome"] == "done", "remember result")
     done = mails(run, "The run is complete")
     check(done, "no done email")
     body = strip(mail_html(done[-1]))
-    check("M2 (global, edited)" in body and "Gate 4" in body, "done email lacks lessons or decisions")
+    check("M2 (project, edited), OWN1 (project, added)" in body and "Gate 4" in body, "done email lacks lessons or decisions")
     # the run report: figures in the record, a summary in the email, the full report attached
     check(row["cost_usd"] == 4.23 and row["cost_by_stage"] == "analyse 0.84 · build 2.37 · review 0.61 · retro 0.33 · remember 0.08",
           f"cost figures: {row['cost_usd']} / {row['cost_by_stage']}")
@@ -460,7 +473,7 @@ def t_gate1_reject():
 
 def t_notes():
     """A note given with an answer that sends nothing back reaches every later stage: Gate 1 approve, retry, Gate 3
-    merged, Gate 4 released, Gate 5."""
+    merged, Gate 4 released. A lesson added at Gate 5 is saved although every proposed one is rejected."""
     run = start("sim-review-retry", "Notes for the agent")
     wait_for(run, "waiting: Gate 1")
     decide(run, "gate1", {"decision": "Approve", "comment": "Use the parent company's credit limit."})
@@ -479,11 +492,13 @@ def t_notes():
     retro = notes_of(f"{run}-retro-1")
     check([n[0] for n in retro] == ["gate1", "retry", "gate3", "gate4"], f"retro notes: {retro}")
     decide(run, "gate5", {"M1__decision": "Reject", "M1__level": "client", "M1__statement": "x",
-                          "M2__decision": "Keep", "M2__level": "global", "M2__statement": "In Odoo 16 use <tree>.",
-                          "comment": "Also remember the Friday reviews."})
-    wait_for(run, "done")
+                          "M2__decision": "Reject", "M2__level": "client", "M2__statement": "y",
+                          "own_lesson": "The client reviews on Fridays."})
+    row = wait_for(run, "done")
+    check(row["gate5"].startswith("0 of 2 kept, 1 added"), f"gate5: {row['gate5']}")
     remember = runner_request(f"{run}-remember-1")["input"]
-    check(remember["notes"][-1]["note"] == "Also remember the Friday reviews." and len(remember["entries"]) == 1,
+    check([n["gate"] for n in remember["notes"]] == ["gate1", "retry", "gate3", "gate4"]
+          and [(e["id"], e["statement"], e["level"]) for e in remember["entries"]] == [("OWN1", "The client reviews on Fridays.", "client")],
           f"remember input: {remember}")
 
 
@@ -691,10 +706,12 @@ def t_security():
     decide(run, "gate4", {"outcome": "Released", "defects": "x", "comment": ""}, expect=400)
     decide(run, "gate4", {"outcome": "Released", "defects": "0", "comment": ""})
     wait_for(run, "waiting: Gate 5")
-    # a lesson that holds client data cannot be kept as global
+    # there is no level above the client, whatever is posted
     _, page = decide(run, "gate5", {"M1__decision": "Keep", "M1__level": "global", "M1__statement": "x",
-                                    "M2__decision": "Keep", "M2__level": "global", "M2__statement": "y"}, expect=400)
-    check("cannot be global" in page, "sensitive lesson accepted as global")
+                                    "M2__decision": "Keep", "M2__level": "client", "M2__statement": "y",
+                                    "own_lesson": "z", "own_level": "global"}, expect=400)
+    check("M1: choose a level, client or project." in page and "Level of your own lesson: choose one of the options." in page,
+          "a global lesson was accepted")
     to_gate5_and_done(run, keep=("M1", "M2"))
     mem = {m["candidate_id"]: m for m in rows("ca_memory_decisions", run_id=run)}
     check(mem["M1"]["final_level"] == "client" and mem["M1"]["sensitive"] is True, f"M1 {mem.get('M1')}")

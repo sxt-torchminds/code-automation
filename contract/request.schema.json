@@ -103,7 +103,7 @@
     },
     "input": {
       "type": "object",
-      "description": "Stage input. answers: the human's answers to the stage's questions. feedback: [{gate, outcome, comment, decided_by}] for work sent back to this stage (Gate 1 Request changes, Gate 3 Changes requested, Gate 4 UAT failed). notes: [{gate, outcome, note, decided_by, at}] what people wrote with an answer that sent nothing back, for every later stage. oca_decisions: [{repo, modules, added, decided_by}] the OCA repositories proposed at analyse and decided at Gate 1 (build, review). resume_session: the session of an earlier stage to continue (build continues analyse). entries: the lessons kept at Gate 5 (remember). ping takes {\"delay_seconds\": 0-3600}."
+      "description": "Stage input. answers: the human's answers to the stage's questions. feedback: [{gate, outcome, comment, decided_by}] for work sent back to this stage (Gate 1 Request changes, Gate 3 Changes requested, Gate 4 UAT failed). notes: [{gate, outcome, note, decided_by, at}] what people wrote with an answer that sent nothing back, for every later stage. oca_decisions: [{repo, modules, added, decided_by}] the OCA repositories proposed at analyse and decided at Gate 1 (build, review). resume_session: the session of an earlier stage to continue (build continues analyse). entries: the lessons kept or added at Gate 5 (remember): [{id, statement, level: client or project, evidence, sensitive, edited, added, curator, source_run}]. ping takes {\"delay_seconds\": 0-3600}."
     },
     "simulate": {
       "enum": ["done", "needs_input", "failed", "slow"],

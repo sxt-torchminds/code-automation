@@ -82,18 +82,18 @@ had its full time since it started.
 | | Test runs: the submitter records it on the decision page. Live runs: GitHub reports it (Workflow B); the page stays as a manual fallback |
 | | Live runs: a review with comments on lines of code passes those comments to the build with the review's summary |
 | Gate 3 merged | **Gate 4** (`gate4_enabled`): Released → retro; UAT failed + defects + comment → build with the feedback |
-| retro done | **Gate 5**: keep, edit (wording, level) or reject each lesson → `remember` with the kept ones, or done |
+| retro done | **Gate 5**: keep, edit (wording, level: client or project) or reject each lesson, and optionally add one → `remember` with the kept and added ones, or done when there is none |
 | a temporary failure, or no result in time | **Retry** gate: Retry (same input, new attempt) or Stop. At most 2 retries per stage |
 | a permanent failure | run failed |
 | a gate not answered within `gate_expiry_hours` | run expired (a reminder is sent first, after `reminder_hours`) |
 | more than `max_rounds` attempts at analyse or build | run failed (retries and answered questions do not count as rounds) |
 | the run's agent cost has reached its limit (`max_run_cost_usd`) when a stage is due | **Cost limit** gate: Continue with a higher limit for this run (more than already spent) → that stage; Stop → `failed: cost limit` |
 
-**Notes for the agent.** Every page has a comment box. A comment that sends work back (Request changes,
-Changes requested, UAT failed) reaches that stage as `feedback`. A comment given with an answer that sends nothing
-back (Approve, Merged, Released, Retry, Gate 5) is a **note**: it goes with every later stage as `input.notes`
-(gate, outcome, note, who, when), including retries, so a person can tell the agent how to do something without
-rejecting the work. A Reject comment closes the run and is the reason in the closing email.
+**Notes for the agent.** Every page has a comment box, except Gate 5, which has *Add your own lesson*. A comment that
+sends work back (Request changes, Changes requested, UAT failed) reaches that stage as `feedback`. A comment given
+with an answer that sends nothing back (Approve, Merged, Released, Retry) is a **note**: it goes with every later
+stage as `input.notes` (gate, outcome, note, who, when), including retries, so a person can tell the agent how to do
+something without rejecting the work. A Reject comment closes the run and is the reason in the closing email.
 
 Each attempt has its own `request_id` (`<run_id>-<stage>-<attempt>`), so the runner never runs one twice and a late
 result of an earlier attempt is recognised and ignored.
@@ -105,7 +105,7 @@ result of an earlier attempt is recognised and ignored.
 - Each link carries a one-time random token (160 bits) stored with the run and compared in constant time. It
   works once, for that gate only, until `gate_expires_at`. The run clears it at the next step.
 - Answers are checked on the server: required comments (Gate 1 Request changes and Reject, Changes requested, UAT failed), the defect count, a new cost limit above what was spent,
-  and that a lesson holding client data is never kept as global. A wrong answer shows the page again with the
+  and that a lesson has a level, client or project. A wrong answer shows the page again with the
   problems listed and the person's input kept.
 - Only CA – decision and CA – GitHub events hold the `Gate decision` credential that the run's Wait node checks, so
   neither a forwarded email nor the resume URL alone can wake a run.
@@ -146,7 +146,7 @@ The person who submits a run decides everything about it. The admins (`admin_ema
 |---|---|---|
 | `ca_runs` | run | at every step (the row is recomputed from the run's history) |
 | `ca_run_events` | event: run started, stage sent, stage result, gate opened, gate decided, gate expired, reminder sent, cost limit raised, document saved / not saved (Google Drive), GitHub event ignored / caught up / check failed, run finished | appended, never changed |
-| `ca_memory_decisions` | lesson decided at Gate 5: kept / kept, edited / rejected, original and final wording, levels, curator | appended |
+| `ca_memory_decisions` | lesson decided at Gate 5: kept / kept, edited / rejected / added (the submitter's own, `OWN1`), original and final wording, levels, curator | appended |
 | `ca_settings` | the one settings row | by people |
 | `ca_clients` | client: short name, name, code repo, memory repo, default branch, Odoo version and edition, OCA repositories (`oca_repos`, comma-separated), active, who added or changed it and when | by CA – clients, and by CA – code run when Gate 1 adds an OCA repository; by people for small edits |
 
@@ -466,17 +466,17 @@ node n8n/tests/test_markdown.js [file.md ...]
 | `form` | The generated forms: no base branch field, run mode on the laptop form only, "Project name"; the Add a client form (with its OCA field, offering Odoo 20.0 and 16.0) and the Change OCA repositories form need a login and ask for no secret; the deployed intake form lists exactly the active clients; the API's own base branch is used |
 | `clients` | Admin token required; every bad field listed; an Odoo version the runner cannot build refused with the reason; duplicate name or repo refused; a repo the app cannot reach refused; a new client is saved, put on the intake form, confirmed by email, and starts runs from its own branch with its own profile; deactivated, it is off the form and refused (GitHub check simulated) |
 | `category` | "Not sure": analyse suggests the category, Gate 1 shows why and preselects it, the submitter changes it, the build gets the confirmed one; a chosen category the agent agrees with is a fact, not a field; one it disputes is asked, the requester's preselected |
-| `happy` | Every gate by its page, Gate 4 released, a lesson kept with edited wording; record, events, memory decisions, closing email with the run report summary and the full report attached (every section), cost per stage in the record; the FS file reaches the runner byte for byte (SHA-256); the spec's field table and code block are real ones on the page, in the email and in the report |
+| `happy` | Every gate by its page, Gate 4 released, a lesson kept with edited wording and one added by the submitter; record, events, memory decisions, closing email with the run report summary and the full report attached (every section), cost per stage in the record; the FS file reaches the runner byte for byte (SHA-256); the spec's field table and code block are real ones on the page, in the email and in the report |
 | `questions_reject` | Questions loop; the answers reach analyse; Gate 1 Request changes needs a comment, reaches analyse as feedback (not a note), the next draft is v2 and the record names v1; closed at Gate 3 |
 | `gate1_reject` | Gate 1 Reject needs a comment; the run closes as `rejected: Gate 1` without building; the page and the email give the reason |
-| `notes` | A note with Approve, Retry, Merged, Released and Gate 5 reaches every later stage (build, the retried review, retro, remember), in order, and not the attempt before it |
+| `notes` | A note with Approve, Retry, Merged and Released reaches every later stage (build, the retried review, retro, remember), in order, and not the attempt before it; a lesson added at Gate 5 is saved when every proposed one is rejected |
 | `build_loops` | Questions at build; Gate 3 changes requested; Gate 4 UAT failed with a defect count; all lessons rejected |
 | `round_limit` | A fourth spec round fails the run with the reason |
 | `gate2_fail` | Failing checks stop the run; the email lists them, with the cost by stage and a run report showing the failed checks |
 | `retry` | A temporary review failure: Retry continues with a new attempt; Stop fails the run |
 | `slow` | No result within the wait limit opens the retry gate; the late result of the first attempt is ignored |
 | `live_preflight` | Live mode reaches the real runner stages: for a client whose repository the GitHub App cannot reach, analyse stops before Claude is called (nothing spent) and the run fails with the plain reason |
-| `security` | API token required; every bad field reported; forged, other-gate and used links refused; the resume URL alone cannot wake a run; bad answers re-shown; client data never global |
+| `security` | API token required; every bad field reported; forged, other-gate and used links refused; the resume URL alone cannot wake a run; bad answers re-shown; a level other than client or project refused |
 | `github_missed` | Missed deliveries: a gate opened moments ago and an open pull request are left alone; a change request found on GitHub (with its line comment) decides Gate 3, recorded as found by the check and logged as caught up; the merge is then found at once with Check GitHub now |
 | `cost_limit` | The limit reached before review opens the Cost limit gate (review not sent); a limit at or below the amount spent, or none, is refused; Continue goes on with the new limit (logged, the comment reaches the agent); Stop ends as `failed: cost limit` with an email |
 | `github` | The Gate 3 page offers no hand-made outcome, and a Merged posted to it anyway is refused while the pull request is open; GitHub's ping answered; unsigned, wrongly signed and malformed deliveries refused (401); events from other repos, other branches, unknown runs and approvals ignored and logged; changes requested (with the review's line comments, simulated) and merge wake the run; a late event is ignored |

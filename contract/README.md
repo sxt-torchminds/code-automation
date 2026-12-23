@@ -57,5 +57,6 @@ n8n reads `cost_usd`, `duration_seconds`, `files_changed`, `report` (review), an
 `details.release_notes` (retro) into the run report and the run record. Simulated results carry sample costs, which
 n8n labels as such.
 
-`memory_candidates` from `retro` carry `id`, `statement`, `evidence`, `level` (global, client, project) and
-`sensitive` (holds client data, so it can never be global).
+`memory_candidates` from `retro` carry `id`, `statement`, `evidence`, `level` (client, project) and `sensitive`
+(holds client data). There is no level above the client: every client's memory is its own. A lesson the submitter
+adds at Gate 5 reaches `remember` as an entry like the others, with `added: true`.
