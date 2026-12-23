@@ -297,6 +297,20 @@ def clean_git_settings(path, url):
         fh.write(GIT_SETTINGS.format(url=url))
 
 
+# What the review and the retro are told about the change requests of Gate 3 and Gate 4, which the build got before them.
+ASKED_LATER = {
+    "review": "People asked for the change requests above after the spec was approved, and the build has worked on them. They "
+              "count like the spec, and where they differ from it, they win. Check that each one is met and tested. Never "
+              "undo one, and never report one as missing from the spec.",
+    "retro": "People asked for the change requests above after the spec was approved, so what was built for them was requested. "
+             "In ts_asbuilt, give each one as a difference, with who asked for it. Never call one unrequested, in a lesson or "
+             "anywhere else."}
+
+MERGED_BEFORE = ("\n\n## Your earlier work is merged\n\nThe pull request of your earlier work was merged. repo/ now starts "
+                 "from {base} as it is today: it has your work, and maybe changes other people made since. Read the files "
+                 "again before you change them, and change only what is asked for now.")
+
+
 class AgentFailed(Exception):
     """Claude Code ended without a usable answer. Keeps what the stage cost."""
 
@@ -713,7 +727,7 @@ Rules:
                     return fh.read()
         raise h.StageError(f"No instructions for the {name} stage (runner/prompts/{name}.md is missing).")
 
-    def from_people(inp):
+    def from_people(inp, stage):
         parts = []
         if inp.get("answers"):
             parts.append("## Answers to your questions\n\n" + inp["answers"])
@@ -726,6 +740,8 @@ Rules:
                 continue
             parts.append(f"## Change request ({fb.get('gate')}, {fb.get('outcome')}, by {fb.get('decided_by', '')})\n\n"
                          + str(fb.get("comment", "")))
+        if inp.get("feedback") and stage in ASKED_LATER:
+            parts.append(ASKED_LATER[stage])
         notes = inp.get("notes") or []
         if notes:
             parts.append("## Notes from the approver (follow them)\n\n" + "\n".join(
@@ -884,24 +900,47 @@ Rules:
             h.log("secret_found", run_id=job["request"]["run_id"], where=secret_scan.places(found["stop"]))
             raise secret_scan.SecretFound(secret_scan.problem(found))
         git(job, f["repo"], "commit", "-q", "-m", without_secrets(f["token"], message)[0])
-        git(job, f["repo"], "push", "-q", "origin", f"HEAD:refs/heads/{f['branch']}", token=f["token"])
+        # a branch started again after its merge has a new history: replace the merged one, and only that one (the lease)
+        lease = [f"--force-with-lease=refs/heads/{f['branch']}:{f['merged_tip']}"] if f.get("merged_tip") else []
+        git(job, f["repo"], "push", "-q", *lease, "origin", f"HEAD:refs/heads/{f['branch']}", token=f["token"])
         return git(job, f["repo"], "rev-parse", "HEAD")
 
+    def is_ancestor(job, f, commit, ref):
+        """Whether ref holds this commit already."""
+        return git(job, f["repo"], "merge-base", commit, ref, ok_codes=(0, 1)) == commit
+
+    def merged_already(job, f, tip):
+        """Whether everything on the run branch is in the base branch: merged with its commits, or squashed or rebased
+        into others (then only GitHub knows, from the pull request that ended at exactly this commit)."""
+        if is_ancestor(job, f, tip, f"origin/{f['base']}"):
+            return True
+        owner = f["code_repo"].split("/")[0]
+        status, prs = h.github("GET", f"/repos/{f['code_repo']}/pulls?state=closed&head={owner}:{f['branch']}&per_page=100",
+                               auth=f["token"])
+        if status != 200 or not isinstance(prs, list):
+            raise h.GitHubError(f"GitHub did not list the pull requests of {f['branch']} (HTTP {status})")
+        return any(pr.get("merged_at") and pr["head"]["sha"] == tip and pr["base"]["ref"] == f["base"] for pr in prs)
+
     def checkout_run_branch(job, f, create):
-        """The run branch as GitHub has it. For a build (create) also a new one; and when the secret scan stopped the last
-        build, that build's files are kept: they are nowhere else, and the agent goes on from them."""
+        """The run branch as GitHub has it. For a build (create) also a new one, and one started again from the base branch
+        when its pull request was merged (a repair after a failed UAT): after a squash merge the old branch could never
+        be merged again. When the secret scan stopped the last build, that build's files are kept: they are nowhere else,
+        and the agent goes on from them."""
         exists = bool(git(job, f["repo"], "ls-remote", "--heads", "origin", f["branch"], token=f["token"]))
         if exists:
-            git(job, f["repo"], "fetch", "-q", "origin", f"{f['branch']}:refs/remotes/origin/{f['branch']}", token=f["token"])
+            git(job, f["repo"], "fetch", "-q", "origin", f"+{f['branch']}:refs/remotes/origin/{f['branch']}", token=f["token"])
         head = git(job, f["repo"], "rev-parse", "HEAD")
+        tip = git(job, f["repo"], "rev-parse", f"origin/{f['branch']}") if exists else None
+        if create and exists and merged_already(job, f, tip):
+            f["merged_tip"] = tip
         if (create and state(f["ws"]).get("not_pushed") == head
-                and (not exists or git(job, f["repo"], "rev-parse", f"origin/{f['branch']}") == head)):
+                and (not exists or tip == head or (f.get("merged_tip") and is_ancestor(job, f, head, f"origin/{f['base']}")))):
             git(job, f["repo"], "reset", "-q")
             return
         # anything else an earlier stage left behind does not come along
         git(job, f["repo"], "reset", "-q", "--hard")
         git(job, f["repo"], "clean", "-q", "-fd")
-        if exists:
+        if exists and not f.get("merged_tip"):
             git(job, f["repo"], "checkout", "-q", "-B", f["branch"], f"origin/{f['branch']}")
         elif create:
             git(job, f["repo"], "checkout", "-q", "-B", f["branch"], f"origin/{f['base']}")
@@ -991,7 +1030,7 @@ Rules:
         version = len(glob.glob(os.path.join(f["ws"], "report", "ts_draft_v*.md"))) + 1
         number = (f"\n\n## Draft number\n\nA draft you return now is draft v{version}. Where the specification or the "
                   f"summary names its version, write v{version}.")
-        answer, session, cost = agent(job, "analyse", instructions(r["category"], "analyse") + from_people(inp) + number, f,
+        answer, session, cost = agent(job, "analyse", instructions(r["category"], "analyse") + from_people(inp, "analyse") + number, f,
                                       resume)
         state(f["ws"], sessions={**st.get("sessions", {}), "analyse": session})
         if answer["status"] == "needs_input":
@@ -1019,7 +1058,7 @@ Rules:
     def build(job):
         r = job["request"]
         inp = r.get("input") or {}
-        f = prepare(job, {"contents": "write"})
+        f = prepare(job, {"contents": "write", "pull_requests": "read"})
         if not f["module"]:
             raise h.StageError("No module name from the analyse stage of this run (run.json): run analyse first.")
         approved = os.path.join(f["ws"], "report", "ts_approved.md")
@@ -1035,7 +1074,8 @@ Rules:
         resume = st.get("sessions", {}).get("build") or inp.get("resume_session")
         attempt = st.get("builds", 0) + 1
         state(f["ws"], builds=attempt)
-        answer, session, cost = agent(job, "build", instructions(r["category"], "build") + from_people(inp), f,
+        answer, session, cost = agent(job, "build", instructions(r["category"], "build") + from_people(inp, "build")
+                                      + (MERGED_BEFORE.format(base=f["base"]) if f.get("merged_tip") else ""), f,
                                       resume)
         state(f["ws"], sessions={**st.get("sessions", {}), "build": session})
         if answer["status"] == "needs_input":
@@ -1068,7 +1108,7 @@ Rules:
         inp = r.get("input") or {}
         f = prepare(job, {"contents": "write", "pull_requests": "write"})
         checkout_run_branch(job, f, create=False)
-        answer, session, cost = agent(job, "review", instructions(r["category"], "review") + from_people(inp), f)
+        answer, session, cost = agent(job, "review", instructions(r["category"], "review") + from_people(inp, "review"), f)
         if answer["status"] == "needs_input":
             return asked(answer, session, cost)
         report = (answer.get("report") or "").strip()
@@ -1095,7 +1135,7 @@ Rules:
                 False: "The reviewer's fixes broke Gate 2, so the runner did not keep them. "}[kept]
         return {"status": "done", "summary": f"{answer['summary']} {done}Pull request #{pr['number']} is open."[:4000],
                 "branch": f["branch"], "commit": git(job, f["repo"], "rev-parse", "HEAD"), "pull_request": pr,
-                "files_changed": changed_files(job, f)[:500], "report": report[:100000] or None,
+                "files_changed": changed_files(job, f)[:500], "checks": checks, "report": report[:100000] or None,
                 "session_id": session, "cost_usd": cost, **({"details": oca_details(f)} if oca_details(f) else {})}
 
     def retro(job):
@@ -1103,7 +1143,7 @@ Rules:
         inp = r.get("input") or {}
         f = prepare(job, {"contents": "read"})
         git(job, f["repo"], "checkout", "-q", "--detach", f"origin/{f['base']}")
-        answer, session, cost = agent(job, "retro", instructions(r["category"], "retro") + from_people(inp), f)
+        answer, session, cost = agent(job, "retro", instructions(r["category"], "retro") + from_people(inp, "retro"), f)
         if answer["status"] == "needs_input":
             return asked(answer, session, cost)
         seen, candidates = set(), []

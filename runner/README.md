@@ -87,7 +87,7 @@ Default time limits (minutes): ping 5, analyse 60, build 240, review 90, retro 3
 the limit (`STAGE_WAIT_MINUTES` in `n8n/build_workflows.py`), for the call-back retries: change both together. Time in
 the queue does not count.
 
-Job files are kept 30 days after delivery (`JOB_RETENTION_DAYS`), then deleted at the next start.
+Job files are deleted 30 days after delivery (see Workspace, Cleanup).
 
 ## Stages
 
@@ -137,11 +137,27 @@ ran with (`agent`), and the run report shows them per stage.
 | `CLAUDE.md` | The run's facts for the agent, rewritten before every stage: client, versions, paths, the Gate 2 command, the rules of the client's Odoo version and edition |
 | `run.json` | What the runner keeps between stages: module name, agent sessions, build and review counts |
 
-Workspaces are deleted at runner start-up once untouched for 30 days (`JOB_RETENTION_DAYS`).
+**Cleanup.** At start-up and then once a day the runner deletes what is older than 30 days (`JOB_RETENTION_DAYS`): the
+workspace of a run whose last stage is that long ago, the agent's sessions of that run (they quote the same code and
+documents), and delivered jobs. A run with a stage waiting, running or not yet delivered is never touched. Keep the
+number of days well above n8n's `gate_expiry_hours` (14 days): a run can wait that long at a gate, and its next stage
+needs the workspace. Log events: `workspace_deleted`, `sessions_deleted`, `cleanup_failed` (tried again a day later).
 
 **Sessions.** Answers to questions and Gate 1 change requests continue the analyse session; the first build continues
 analyse's session (it knows the spec); a retry, another try after a failed Gate 2, a Gate 3 change request or a failed UAT continues the build's own
 session. Review and retro start fresh. Sessions live in the `claude_data` volume.
+
+**The run branch after a merge.** When UAT fails, the pull request is merged already. The build then starts the run
+branch again from the base branch as it is now, tells the agent so, and the review opens a new pull request that holds
+only the repair. Without this, the repair of a squash-merged change could never be merged (a conflict in every file).
+The runner takes a branch as merged when the base branch holds its last commit, or when GitHub says that a pull request
+that ended at exactly this commit was merged into it. Only then is the branch on GitHub replaced
+(`--force-with-lease`, for that one commit); its commits stay visible in the merged pull request. A branch with a later
+commit is never replaced.
+
+**Change requests after Gate 1.** The review and the retro get the change requests of Gate 3 and Gate 4 too, with the
+rule that they count like the spec: the review checks that they are met and never undoes one, and the retro never
+calls one unrequested. `review` also returns `checks`, of the final commit with the reviewer's fixes.
 
 **What the agent may do** (`--permission-mode dontAsk`: anything not listed is refused, nobody is asked):
 
@@ -265,6 +281,11 @@ The GitHub App code, against a pretend GitHub (seconds):
 
     docker cp runner/tests/test_github_app.py code-automation-runner-1:/tmp/test_github_app.py
     docker exec -e RUNNER_DIR=/runner code-automation-runner-1 python3 /tmp/test_github_app.py
+
+The cleanup of old client data, in a temporary folder (under a second):
+
+    docker cp runner/tests/test_cleanup.py code-automation-runner-1:/tmp/test_cleanup.py
+    docker exec -e RUNNER_DIR=/runner code-automation-runner-1 python3 /tmp/test_cleanup.py
 
 The secret scan, with the real scanner and secrets made up while it runs (seconds):
 

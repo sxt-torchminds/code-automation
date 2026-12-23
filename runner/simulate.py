@@ -196,18 +196,22 @@ def build(request, outcome):
             or f"sim-{request['run_id']}-build",
             "summary": f"Built {module} on branch {branch}; all Gate 2 checks passed (simulated)."
                        + (" " + " ".join(x for x in extra if x and not x.startswith("#")) if extra else ""),
-            "checks": {
-                "lint": {"ok": True, "summary": "0 issues"},
-                "dependencies": {"ok": True, "summary": "every dependency is standard Odoo, the client's repository or "
-                                                        "the client's OCA repositories"},
-                "install": {"ok": True, "summary": "installed in a fresh database"},
-                "tests": {"ok": True, "summary": "4 of 4 passed"},
-                "coverage": {"ok": True, "summary": "91% (80% needed)"},
-                "outside_module": {"ok": True, "summary": "no change outside the module"},
-                "secrets": {"ok": True, "summary": "no secret in 3 changed files"},
-                "ac_tests": {"ok": True, "summary": "AC-1 to AC-3 each have a test"}},
+            "checks": build_checks(),
             "details": {"simulated": True, "module": module,
                         **({"oca_dependencies": oca_dependencies(request)} if oca_dependencies(request) else {})}}
+
+
+def build_checks():
+    return {
+        "lint": {"ok": True, "summary": "0 issues"},
+        "dependencies": {"ok": True, "summary": "every dependency is standard Odoo, the client's repository or "
+                                                "the client's OCA repositories"},
+        "install": {"ok": True, "summary": "installed in a fresh database"},
+        "tests": {"ok": True, "summary": "4 of 4 passed"},
+        "coverage": {"ok": True, "summary": "91% (80% needed)"},
+        "outside_module": {"ok": True, "summary": "no change outside the module"},
+        "secrets": {"ok": True, "summary": "no secret in 3 changed files"},
+        "ac_tests": {"ok": True, "summary": "AC-1 to AC-3 each have a test"}}
 
 
 def review(request, outcome, code_repo):
@@ -220,6 +224,9 @@ def review(request, outcome, code_repo):
             "summary": "Review passed; 2 findings fixed; pull request opened (simulated: the link opens the "
                        "repository's pull request list).",
             "pull_request": {"url": f"{repo_page}/pulls", "number": 1},
+            # of the final commit: the reviewer added a test, so the figures differ from the build's
+            "checks": {**build_checks(), "tests": {"ok": True, "summary": "5 of 5 passed"},
+                       "coverage": {"ok": True, "summary": "93% (80% needed)"}},
             "report": "## Review\n\n- Missing translation of the error message: fixed.\n- Unused import: removed.",
             "details": {"simulated": True, "findings_fixed": 2,
                         **({"oca_dependencies": oca_dependencies(request)} if oca_dependencies(request) else {})}}

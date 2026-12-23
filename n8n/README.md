@@ -81,7 +81,7 @@ had its full time since it started.
 | review done | **Gate 3**: Merged → Gate 4 (or retro when Gate 4 is off), after the merge check (see "GitHub events"); Changes requested + comment → build; Closed → run closed |
 | | Test runs: the submitter records it on the decision page. Live runs: GitHub reports it (Workflow B); the page stays as a manual fallback |
 | | Live runs: a review with comments on lines of code passes those comments to the build with the review's summary |
-| Gate 3 merged | **Gate 4** (`gate4_enabled`): Released → retro; UAT failed + defects + comment → build with the feedback |
+| Gate 3 merged | **Gate 4** (`gate4_enabled`): Released → retro; UAT failed + defects + comment → build with the feedback, on a run branch started again from the merged base branch, then a new pull request (`runner/README.md`, The run branch after a merge) |
 | retro done | **Gate 5**: keep, edit (wording, level: client or project) or reject each lesson, and optionally add one → `remember` with the kept and added ones, or done when there is none |
 | a temporary failure, or no result in time | **Retry** gate: Retry (same input, new attempt) or Stop. At most 2 retries per stage |
 | a permanent failure | run failed |
@@ -100,7 +100,8 @@ The email and the page show every check, the branch, the cost so far and the tri
 - `ca_runs.gate2` holds the latest automatic result, then the decisions.
 
 **Notes for the agent.** Every page has a comment box, except Gate 5, which has *Add your own lesson*. A comment that
-sends work back (Request changes, Changes requested, UAT failed) reaches that stage as `feedback`. A comment given
+sends work back (Request changes, Changes requested, UAT failed) reaches that stage as `feedback`; the review and the
+retro after a build get the build's too, so neither takes a requested change for one nobody asked for. A comment given
 with an answer that sends nothing back (Approve, Merged, Released, Retry, Try again) is a **note**: it goes with every later
 stage as `input.notes` (gate, outcome, note, who, when), including retries, so a person can tell the agent how to do
 something without rejecting the work. A Reject comment closes the run and is the reason in the closing email.
@@ -162,9 +163,14 @@ The person who submits a run decides everything about it. The admins (`admin_ema
 | `ca_clients` | client: short name, name, code repo, memory repo, default branch, Odoo version and edition, OCA repositories (`oca_repos`, comma-separated), active, who added or changed it and when | by CA – clients, and by CA – code run when Gate 1 adds an OCA repository; by people for small edits |
 
 `ca_runs` holds the status, stage, rounds, one column per gate (every decision, oldest first, with who, when and the
-comment, and at Gate 1 the draft version it judged), the Gate 2 checks, branch, commit, pull request, files changed, the client's OCA repositories and the OCA modules the change depends on (`oca_repos`, `oca_dependencies`), agent session, cost (total, per stage, the run's limit), agent minutes, the open gate, the run's Google Drive folder, and links to the n8n
+comment, and at Gate 1 the draft version it judged), the Gate 2 checks (of the final commit, with the reviewer's fixes), branch, commit, pull request, files changed, the client's OCA repositories and the OCA modules the change depends on (`oca_repos`, `oca_dependencies`), agent session, cost (total, per stage, the run's limit), agent minutes, the open gate, the run's Google Drive folder, and links to the n8n
 execution. Together with `ca_run_events` it gives the framework's metrics: approvals at first submission, rounds,
 time to decision, UAT defects, cost per run, lessons kept.
+
+**How long n8n keeps the documents.** A run's execution holds the uploaded documents. n8n deletes finished executions by
+its own setting, `EXECUTIONS_DATA_MAX_AGE` (n8n's default: 336 hours, 14 days; not set on the laptop, so the default
+counts). It applies to every workflow of that n8n, so check it on the server and agree the time with the clients. The
+runner's copies are deleted after 30 days (`runner/README.md`, Cleanup).
 
 ### Settings (`ca_settings`)
 
@@ -499,7 +505,7 @@ node n8n/tests/test_markdown.js [file.md ...]
 | `questions_reject` | Questions loop; the answers reach analyse; Gate 1 Request changes needs a comment, reaches analyse as feedback (not a note), the next draft is v2 and the record names v1; closed at Gate 3 |
 | `gate1_reject` | Gate 1 Reject needs a comment; the run closes as `rejected: Gate 1` without building; the page and the email give the reason |
 | `notes` | A note with Approve, Retry, Merged and Released reaches every later stage (build, the retried review, retro, remember), in order, and not the attempt before it; a lesson added at Gate 5 is saved when every proposed one is rejected |
-| `build_loops` | Questions at build; Gate 3 changes requested; Gate 4 UAT failed with a defect count; all lessons rejected |
+| `build_loops` | Questions at build; Gate 3 changes requested; Gate 4 UAT failed with a defect count; all lessons rejected; the change requests of Gates 3 and 4 reach every later build and review, and the retro |
 | `round_limit` | A fourth spec round fails the run with the reason |
 | `gate2_fail` | Failing checks open the Gate 2 decision: email and page list them with the branch, cost and tries left; the admins get a copy without links; an answer without a decision is refused. Stop ends the run with the reason, the cost by stage and a run report showing the failed checks. Try again twice, then the run ends by itself; the tries are not rounds and every note reaches the build |
 | `gate2_retry` | Try again: the build continues its session with the failed checks and the note, passes, and the run goes on to review; a later change request is a new round without the old failures |

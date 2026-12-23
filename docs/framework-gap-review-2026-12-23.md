@@ -26,7 +26,10 @@ the runner and Gate 2, with a few in the n8n state machine.
 The document also missed 13 points (section 2). Four of them matter more than most of its own list.
 
 **Update, 2026-12-23:** A, B and C (see "Fixed" under each) and improvements 2, the secret scan, and 5, the decision after a failed Gate 2
-(section 3), are fixed and tested on the laptop. The rest is open.
+(section 3), are fixed and tested on the laptop.
+
+**Update, 2026-12-24:** D and E are fixed too, with the two findings of the live test (`docs/test-report-2026-12-24.md`):
+the review and the retro now get the change requests of Gates 3 and 4, and Gate 3 shows the checks of the final commit. The rest is open.
 
 ## 1. The order I recommend
 
@@ -103,6 +106,8 @@ The document also missed 13 points (section 2). Four of them matter more than mo
   commit. The next pull request then has an add/add conflict, which nobody in the run can solve. A normal merge works.
 - **Fix:** when the branch's last pull request is merged, start the repair from the current main, for example on the same branch reset to main.
   The same step also solves a branch left behind by another run's merge.
+- **Fixed 2026-12-24:** as proposed (`runner/README.md`, The run branch after a merge). Tested for a squash merge, a normal merge, a
+  deleted branch and a repair the secret scan stopped.
 
 ### E. Medium: old client data is deleted only when the runner restarts
 
@@ -110,6 +115,8 @@ The document also missed 13 points (section 2). Four of them matter more than mo
   memory past the 30 days. The runner README does say "at runner start-up"; the effect is the problem.
 - Also, n8n keeps every finished execution of CA – code run, with the uploaded documents inside, for as long as n8n's own retention allows.
 - **Fix:** run the same cleanup once a day in the runner. Decide a retention time for the executions, and agree it with clients.
+- **Fixed 2026-12-24:** the cleanup runs daily, and also deletes the agent's sessions of the run, which quote the same code
+  (`runner/README.md`, Cleanup). **Open, your decision:** n8n's retention time (14 days by default) on the server.
 
 ### F. Medium, blocks the teammates' work: playbooks and graph are not fully connected
 

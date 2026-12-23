@@ -1081,6 +1081,9 @@ function simulateFor(stage, attempt) {
 // What a stage needs to know: the answers to its own questions, the feedback of every change request sent back
 // to it (oldest first), the notes people left for the agent at any gate, and for build the analyse session to continue.
 const FEEDBACK_TO = { gate1: { 'Request changes': 'analyse' }, gate3: { 'Changes requested': 'build' }, gate4: { 'UAT failed': 'build' } };
+// The review and the retro get the build's change requests too: otherwise they take what people asked for after Gate 1 for
+// something nobody requested.
+const HEARS = { review: 'build', retro: 'build' };
 const outcomeOf = (a) => a?.decision ?? a?.outcome ?? '';
 // A note: a comment given with an answer that sends nothing back (Approve, Merged, Released, Retry, Try again). It goes to every
 // later stage, so the agent follows what the person asked for. Feedback (a change request) goes to the stage that
@@ -1094,7 +1097,7 @@ function stageInput(stage, extra = {}) {
   const input = {};
   const answers = decisions.filter((d) => d.gate === 'questions' && d.ctx?.stage === stage && d.answer).map((d) => d.answer.answers);
   if (answers.length) input.answers = answers.join('\n\n');
-  const feedback = decisions.filter((d) => d.answer && FEEDBACK_TO[d.gate]?.[outcomeOf(d.answer)] === stage)
+  const feedback = decisions.filter((d) => d.answer && FEEDBACK_TO[d.gate]?.[outcomeOf(d.answer)] === (HEARS[stage] ?? stage))
     .map((d) => ({ gate: d.gate, outcome: outcomeOf(d.answer), decided_by: d.answer.actor ?? '',
       comment: [d.answer.comment, d.answer.defects != null ? `UAT defects: ${d.answer.defects}` : ''].filter(Boolean).join(' · ') }));
   // The build goes on after a failed Gate 2: what failed goes with it (what the person wrote is a note, below).
@@ -1203,7 +1206,7 @@ if (inp.kind === 'start') {
   } else if (st === 'review') {
     const build = doneOf('build');
     next = toGate('gate3', { stage: st, summary: b.summary, pr_url: b.pull_request?.url ?? '', branch: b.branch ?? build?.branch ?? '',
-      checks: build?.checks ?? {}, source: run.mode === 'live' || run.mode === 'sim-github' ? 'github' : 'page',
+      checks: b.checks ?? build?.checks ?? {}, source: run.mode === 'live' || run.mode === 'sim-github' ? 'github' : 'page',
       oca_dependencies: b.details?.oca_dependencies ?? build?.details?.oca_dependencies ?? [] });
   } else if (st === 'retro') {
     const candidates = b.memory_candidates ?? [];
@@ -1284,8 +1287,8 @@ const all = [...steps, next];
 const rounds = (stage) => sendsOf(stage, all).filter((s) => isRound(s.cause)).length;
 const gateHist = (g) => decisions.filter((d) => d.gate === g)
   .map((d) => d.answer ? d.answer.record : `expired ${DateTime.fromISO(d.at).toFormat('yyyy-MM-dd HH:mm')}`).join(' | ');
-const builds = results.filter((r) => r.stage === 'build' && r.body?.checks);
-const lastBuild = builds.at(-1)?.body;
+// the automatic checks that count: of the last build, or of the review after it (which adds the reviewer's fixes)
+const checked = results.filter((r) => ['build', 'review'].includes(r.stage) && r.body?.checks).at(-1);
 const latest = (f) => results.map((r) => r.body?.[f]).filter(Boolean).at(-1) ?? '';
 const reviewDone = doneOf('review');
 const finishStatus = { done: 'done', closed: 'closed: not merged', expired: `expired: ${GATE_NAMES[next.gate] ?? ''}`,
@@ -1298,7 +1301,7 @@ const row = {
   rounds_analyse: rounds('analyse'), rounds_build: rounds('build'),
   gate1: gateHist('gate1'), gate3: gateHist('gate3'), gate4: gateHist('gate4'), gate5: gateHist('gate5'),
   // the latest automatic result, then what people decided about failed ones
-  gate2: [lastBuild ? `${lastBuild.status === 'done' && Object.values(lastBuild.checks).every((c) => c.ok) ? 'passed' : 'failed'} ${DateTime.fromISO(builds.at(-1).at).toFormat('yyyy-MM-dd HH:mm')}: ${checksText(lastBuild.checks)}` : '', gateHist('gate2')].filter(Boolean).join(' | '),
+  gate2: [checked ? `${checked.body.status === 'done' && Object.values(checked.body.checks).every((c) => c.ok) ? 'passed' : 'failed'} ${DateTime.fromISO(checked.at).toFormat('yyyy-MM-dd HH:mm')}: ${checksText(checked.body.checks)}` : '', gateHist('gate2')].filter(Boolean).join(' | '),
   branch: latest('branch'), pr_url: reviewDone?.pull_request?.url ?? '',
   // the commit Gate 2 checked last: the build's, then the review's (which adds the reviewer's fixes). Gate 3 compares it
   // with the commit that was merged.
@@ -1549,7 +1552,8 @@ let report = null;
 if (finishing) {
   const g5 = decisions.filter((d) => d.gate === 'gate5' && d.answer).at(-1)?.answer;
   const lessons = g5?.lessons ?? [];
-  const checks = Object.entries(lastBuild?.checks ?? {});
+  // of the last build, or of the review after it (which adds the reviewer's fixes)
+  const checks = Object.entries(results.filter((r) => ['build', 'review'].includes(r.stage) && r.body?.checks).at(-1)?.body.checks ?? {});
   // OCA: what the change depends on (module, repository, commit), the client's OCA repositories for this run, and the
   // Gate 1 decisions on proposed ones. Nothing for a client without OCA, so its report is as before.
   const ocaDecided = ocaDecisionsOf(decisions);

@@ -90,7 +90,9 @@ MAX_PARALLEL_JOBS = int(os.environ.get("MAX_PARALLEL_JOBS", "1"))
 MAX_QUEUED_JOBS = int(os.environ.get("MAX_QUEUED_JOBS", "20"))
 PRIORITY_AGING_MINUTES = int(os.environ.get("PRIORITY_AGING_MINUTES", "60"))
 PRIORITY_RANK = {"high": 0, "normal": 1, "low": 2}
-JOB_RETENTION_DAYS = int(os.environ.get("JOB_RETENTION_DAYS", "30"))   # job files and run workspaces
+JOB_RETENTION_DAYS = int(os.environ.get("JOB_RETENTION_DAYS", "30"))   # job files, run workspaces, agent sessions
+CLAUDE_SESSIONS = os.path.join(os.path.expanduser("~"), ".claude", "projects")
+DELETED = ".deleted-"                                                       # a folder on its way out (see prune)
 RUN_FOLDER = re.compile(r"^R-\d{8}-\d{1,6}$")
 
 CONTRACT_VERSION = "1"
@@ -1326,27 +1328,61 @@ def deliver(job, retry_delays=CALLBACK_RETRY_DELAYS, timeout=30):
     return False
 
 
-def prune_workspaces(cutoff):
-    """Deletes run workspaces (client code, memory, spec documents) untouched since the cutoff. Every stage
-    rewrites the workspace's CLAUDE.md, so its age is the time since the run's last stage."""
-    if not os.path.isdir(WORK_DIR):
-        return
-    for name in os.listdir(WORK_DIR):
-        ws = os.path.join(WORK_DIR, name)
-        if not (RUN_FOLDER.match(name) and os.path.isdir(ws)):
-            continue
-        last = max(os.path.getmtime(p) for p in (ws, os.path.join(ws, "CLAUDE.md"), os.path.join(ws, "run.json"))
-                   if os.path.exists(p))
-        if datetime.fromtimestamp(last, timezone.utc) < cutoff:
-            shutil.rmtree(ws, ignore_errors=True)
-            log("workspace_deleted", run_id=name, days=JOB_RETENTION_DAYS)
+def delete_old_folder(path, files, cutoff, run_id, event):
+    """Deletes a run's folder when it and these files in it are untouched since the cutoff, and no stage of the run waits,
+    runs or has a result on its way. It is renamed first, so a stage never finds half a folder."""
+    with LOCK:
+        last = max(os.path.getmtime(p) for p in (path, *files) if os.path.exists(p))
+        if datetime.fromtimestamp(last, timezone.utc) >= cutoff:
+            return
+        if any(j["request"]["run_id"] == run_id and j["state"] not in ("delivered", "undeliverable") for j in JOBS.values()):
+            return
+        gone = os.path.join(os.path.dirname(path), DELETED + os.path.basename(path))
+        os.rename(path, gone)
+    shutil.rmtree(gone, ignore_errors=True)
+    if os.path.exists(gone):
+        log("cleanup_failed", run_id=run_id, folder=gone, error="some files could not be deleted; tried again at the next cleanup")
+    else:
+        log(event, run_id=run_id, days=JOB_RETENTION_DAYS)
+
+
+def prune(cutoff=None):
+    """Deletes what is older than JOB_RETENTION_DAYS: run workspaces (client code, memory, spec documents), the agent's
+    sessions of those runs (they quote the same), and delivered jobs. Every stage rewrites the workspace's CLAUDE.md,
+    so its age is the time since the run's last stage. At start-up and then once a day."""
+    cutoff = cutoff or datetime.now(timezone.utc) - timedelta(days=JOB_RETENTION_DAYS)
+    sessions = re.sub(r"[^A-Za-z0-9]", "-", os.path.join(WORK_DIR, ""))         # how Claude Code names a folder's sessions
+    for root, prefix, inside, event in ((WORK_DIR, "", ("CLAUDE.md", "run.json"), "workspace_deleted"),
+                                        (CLAUDE_SESSIONS, sessions, None, "sessions_deleted")):
+        for name in os.listdir(root) if os.path.isdir(root) else ():
+            path = os.path.join(root, name)
+            try:
+                if name.startswith(DELETED):                 # an earlier cleanup was interrupted
+                    shutil.rmtree(path, ignore_errors=True)
+                elif name.startswith(prefix) and RUN_FOLDER.match(name[len(prefix):]) and os.path.isdir(path):
+                    files = [os.path.join(path, x) for x in (os.listdir(path) if inside is None else inside)]
+                    delete_old_folder(path, files, cutoff, name[len(prefix):], event)
+            except OSError as e:                             # one folder never stops the others
+                log("cleanup_failed", folder=path, error=str(e)[:200])
+    with LOCK:
+        for request_id, job in list(JOBS.items()):
+            if job["state"] in ("delivered", "undeliverable") and datetime.fromisoformat(job["updated_at"]) < cutoff:
+                del JOBS[request_id]
+                if os.path.exists(job_path(request_id)):
+                    os.remove(job_path(request_id))
+
+
+def daily_cleanup(every=24 * 3600):
+    while not STOPPING.wait(every):
+        try:
+            prune()
+        except Exception as e:                               # tried again tomorrow
+            log("cleanup_failed", error=str(e)[:200])
 
 
 def recover():
     """At start-up, finish what the previous runner process left behind (restart, crash or power loss)."""
     os.makedirs(JOBS_DIR, exist_ok=True)
-    cutoff = datetime.now(timezone.utc) - timedelta(days=JOB_RETENTION_DAYS)
-    prune_workspaces(cutoff)
     to_deliver, to_queue = [], []
     for name in sorted(os.listdir(JOBS_DIR)):
         path = os.path.join(JOBS_DIR, name)
@@ -1363,10 +1399,6 @@ def recover():
             log("job_file_unreadable", file=name, error=str(e)[:200])
             continue
         state = job["state"]
-        if state in ("delivered", "undeliverable"):
-            if datetime.fromisoformat(job["updated_at"]) < cutoff:
-                os.remove(path)
-                continue
         JOBS[request_id] = job
         if state == "queued":
             to_queue.append(job)
@@ -1377,6 +1409,7 @@ def recover():
             log("job_interrupted", request_id=request_id, found="at start-up")
         elif state == "finished":
             to_deliver.append(job)
+    prune()                                                  # with every job known, so no run still at work is touched
     for job in sorted(to_queue, key=lambda j: j["accepted_at"]):
         enqueue(job["request"]["request_id"])
         log("job_requeued", request_id=job["request"]["request_id"])
@@ -1581,6 +1614,7 @@ if __name__ == "__main__":
         threading.Thread(target=worker, daemon=True).start()
     recover()
     threading.Thread(target=startup_oca_sync, daemon=True).start()
+    threading.Thread(target=daily_cleanup, daemon=True).start()
     try:
         github_app = f"app {app_config()['app_id']}"
     except GitHubError as e:

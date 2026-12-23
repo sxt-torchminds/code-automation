@@ -141,7 +141,7 @@ elif stage == "build":
     write(M + "/models/res_partner.py", (
         "from odoo import _, fields, models\nfrom odoo.exceptions import UserError\n\n\n"
         "class ResPartner(models.Model):\n    _inherit = 'res.partner'\n\n"
-        "    x_credit_limit = fields.Float(string='Credit limit')\n\n"
+        "    x_credit_limit = fields.Float(string='Credit limit'" + (", help='" + mode + "'" if mode.startswith("uat") else "") + ")\n\n"
         "    def x_check_credit(self, amount):\n        self.ensure_one()\n"
         "        if self.x_credit_limit and amount > self.x_credit_limit:\n"
         "            raise UserError(" + message + ")\n        return True\n"))
@@ -258,6 +258,9 @@ class FakeGitHub:
         self.calls.append((method, path, body))
         if method == "GET" and "/pulls?" in path:
             branch = urllib.parse.parse_qs(path.split("?")[1])["head"][0].split(":", 1)[1]        # as GitHub filters
+            if "state=closed" in path:
+                return 200, [{**p, "head": {"ref": branch, "sha": p["sha"]}, "base": {"ref": p["base"]}}
+                             for p in self.pulls.values() if p["state"] == "closed" and p["head"] == branch]
             return 200, [p for p in self.pulls.values() if p["state"] == "open" and p["head"] == branch]
         if method == "POST" and path.endswith("/pulls"):
             n = len(self.pulls) + 1
@@ -750,6 +753,123 @@ class Stages(unittest.TestCase):
         self.assertIn("were not kept", r["report"])
         self.assertIn("broke Gate 2, so the runner did not keep them. Pull request #", r["summary"])
         self.assertNotIn("review fixes", self.remote_log("acme-co/acme-addons", f"run/{run}"))
+
+    def test_3a_repair_after_a_merge(self):
+        """UAT failed after the merge: the repair starts from the base branch as it is now, so its pull request holds only
+        the repair and can be merged, also when the first one was squashed."""
+        repo, me = "acme-co/repair-addons", os.path.join(TMP, "maintainer")
+        bare = make_remote(repo, {"README.md": "ACME repairs\n"})
+        self.addCleanup(GH.installed.discard, repo)
+        GH.installed.add(repo)
+        sh("git", "clone", "-q", bare, me)
+        for key, value in (("user.name", "t"), ("user.email", "t@t")):
+            sh("git", "config", key, value, cwd=me)
+
+        def stage(run, name, **inp):
+            req = request(run, name, **inp)
+            req["client_profile"]["code_repo"] = CODE_URL.replace("acme-co/acme-addons", repo)
+            r = self.run_stage(req)
+            self.assertEqual(r["status"], "done", json.dumps(r.get("checks"), indent=1) + str(r.get("error")))
+            return r
+
+        def tip(ref):
+            return sh("git", "--git-dir", bare, "rev-parse", ref)
+
+        def first(run, how):
+            """Built, reviewed and merged by a maintainer, whose main also gets a change of somebody else."""
+            self.prepared(run, criteria=("AC-1 under", "AC-2 over"))
+            scenario(build="uat " + run)
+            stage(run, "build")
+            pr = GH.pulls[stage(run, "review")["pull_request"]["number"]]
+            sh("git", "pull", "-q", cwd=me)
+            head = f"origin/run/{run}"
+            if how == "squash":
+                sh("git", "merge", "-q", "--squash", head, cwd=me)
+                sh("git", "commit", "-q", "-m", "squashed", cwd=me)
+            else:
+                sh("git", "merge", "-q", "--no-ff", "-m", "merged", head, cwd=me)
+            write(os.path.join(me, "other", run), "somebody else's change\n")
+            sh("git", "add", "-A", cwd=me)
+            sh("git", "commit", "-q", "-m", "other", cwd=me)
+            sh("git", "push", "-q", "origin", "main", cwd=me)
+            pr.update(state="closed", merged_at="2026-12-24T00:00:00Z", sha=tip(f"run/{run}"))
+            return pr
+
+        def mergeable(run, files):
+            """The run branch merges into main without a conflict, and changes these files only."""
+            sh("git", "fetch", "-q", "origin", cwd=me)
+            sh("git", "checkout", "-q", "--detach", "origin/main", cwd=me)
+            sh("git", "merge", "-q", "--no-ff", "-m", "try", f"origin/run/{run}", cwd=me)
+            changed = sh("git", "diff", "--name-only", "origin/main", "HEAD", cwd=me).split()
+            sh("git", "checkout", "-q", "main", cwd=me)
+            self.assertEqual(changed, files)
+
+        model = f"{MODULE}/models/res_partner.py"
+        uat = [{"gate": "gate4", "outcome": "UAT failed", "decided_by": "ana@example.com", "comment": "Ignored for notes."}]
+        with self.subTest("squashed, with the real Gate 2"):
+            run = "R-20261220-0031"
+            merged = first(run, "squash")
+            scenario(build="uat repair")
+            lose_connection(["push", "after"])                      # the push worked, its answer was lost: tried again
+            r = stage(run, "build", feedback=uat)
+            self.assertEqual(r["files_changed"], [model], "only the repair")
+            prompt = calls()[-1]["argv"][1]
+            self.assertIn("Your earlier work is merged", prompt)
+            self.assertNotIn("count like the spec", prompt)
+            mergeable(run, [model])
+            r = stage(run, "review", feedback=uat)
+            self.assertNotEqual(r["pull_request"]["number"], merged["number"], "a merged pull request cannot be used again")
+            self.assertTrue(r["checks"]["tests"]["ok"])
+            prompt = calls()[-1]["argv"][1]
+            self.assertIn("Change request (gate4, UAT failed, by ana@example.com)", prompt)
+            self.assertIn("count like the spec", prompt)
+            mergeable(run, [model])
+            stage(run, "retro", feedback=uat)
+            self.assertIn("Never call one unrequested", calls()[-1]["argv"][1])
+        with self.without_checks():
+            with self.subTest("the next build of a repair goes on from the repair"):
+                before = tip(f"run/{run}")
+                scenario(build="uat repair again")
+                stage(run, "build")
+                self.assertEqual(tip(f"run/{run}~1"), before)
+                self.assertNotIn("Your earlier work is merged", calls()[-1]["argv"][1])
+            with self.subTest("merged with its commits"):
+                run = "R-20261220-0032"
+                first(run, "merge")
+                scenario(build="uat repair")
+                self.assertEqual(stage(run, "build")["files_changed"], [model])
+                mergeable(run, [model])
+            with self.subTest("the branch was deleted after the merge"):
+                run = "R-20261220-0033"
+                first(run, "squash")
+                sh("git", "push", "-q", "origin", "--delete", f"run/{run}", cwd=me)
+                scenario(build="uat repair")
+                self.assertEqual(stage(run, "build")["files_changed"], [model])
+                mergeable(run, [model])
+            with self.subTest("a repair stopped by the secret scan keeps its files"):
+                run = "R-20261220-0034"
+                first(run, "squash")
+                scenario(build="secret")
+                req = request(run, "build")
+                req["client_profile"]["code_repo"] = CODE_URL.replace("acme-co/acme-addons", repo)
+                old = tip(f"run/{run}")
+                self.assertIn("github-pat", self.run_stage(req)["checks"]["secrets"]["summary"])
+                self.assertEqual(tip(f"run/{run}"), old, "pushed with a secret")
+                scenario(build="repair")
+                self.assertIn("repaired api.py", stage(run, "build")["summary"])
+                self.assertNotEqual(tip(f"run/{run}"), old)
+                mergeable(run, [model])
+            with self.subTest("a commit that came after the merge is not thrown away"):
+                run = "R-20261220-0035"
+                first(run, "squash")
+                sh("git", "fetch", "-q", "origin", cwd=me)
+                sh("git", "checkout", "-q", "-B", "late", f"origin/run/{run}", cwd=me)
+                sh("git", "commit", "-q", "--allow-empty", "-m", "late", cwd=me)
+                sh("git", "push", "-q", "origin", f"HEAD:run/{run}", cwd=me)
+                sh("git", "checkout", "-q", "main", cwd=me)
+                scenario(build="uat repair")
+                stage(run, "build")
+                self.assertIn("late", self.remote_log(repo, f"run/{run}"))
 
     def test_4_agent_failures_keep_the_cost(self):
         run = "R-20261220-0004"

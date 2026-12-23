@@ -393,7 +393,10 @@ def t_happy():
     row = to_gate5_and_done(run, own_lesson="  Dates are shown as DD/MM/YYYY.\nAlso in reports.  ", own_level="project")
     check(row["gate5"].startswith("1 of 2 kept, 1 added"), f"gate5: {row['gate5']}")
     check(row["gate1"].startswith("approved") and "merged" in row["gate3"] and "released" in row["gate4"], f"gate columns: {row}")
-    check(row["gate2"].startswith("passed"), f"gate2: {row['gate2']}")
+    # the figures of the final commit, with the reviewer's fixes, not the build's
+    check(row["gate2"].startswith("passed") and "5 of 5 passed" in row["gate2"], f"gate2: {row['gate2']}")
+    gate3 = strip(mail_html(decision_link(run, "gate3")[0]))
+    check("93% (80% needed)" in gate3 and "91%" not in gate3, "Gate 3 shows the checks from before the review's fixes")
     check(row["rounds_analyse"] == 1 and row["rounds_build"] == 1, "rounds")
     check(row["pr_url"] and row["branch"] == f"run/{run}" and row["commit"], "branch/pr/commit")
     check(not row["gate_token"] and not row["pending_gate"], "token not cleared")
@@ -594,6 +597,12 @@ def t_build_loops():
     wait_for(run, "waiting: Gate 5")
     row = to_gate5_and_done(run, keep=())
     check("rejected" in row["summary"], f"summary: {row['summary']}")
+    # what people asked for after Gate 1 reaches the build, and the review and the retro after it
+    asked = lambda request_id: [(f["gate"], f["outcome"]) for f in runner_request(request_id)["input"].get("feedback", [])]
+    gate3, gate4 = ("gate3", "Changes requested"), ("gate4", "UAT failed")
+    for request_id, want in (("review-1", []), ("build-3", [gate3]), ("review-2", [gate3]), ("build-4", [gate3, gate4]),
+                             ("review-3", [gate3, gate4]), ("retro-1", [gate3, gate4])):
+        check(asked(f"{run}-{request_id}") == want, f"{request_id} got {asked(f'{run}-{request_id}')}")
     check("UAT failed" in row["gate4"] and "UAT defects: 2" in row["gate4"], f"gate4 record: {row['gate4']}")
 
 
@@ -675,6 +684,7 @@ def t_gate2_retry():
     check(notes_of(f"{run}-build-2")[-1][2] == "Use the manager group of sale.", "the note did not reach the build")
     check(sent.get("resume_session"), "the build does not continue its session")
     check(notes_of(f"{run}-review-1")[-1][2] == "Use the manager group of sale.", "the note did not reach the review")
+    check("feedback" not in runner_request(f"{run}-review-1")["input"], "the review got the failed checks as a change request")
     decide(run, "gate3", {"outcome": "Changes requested", "comment": "Rename the field."})
     row = wait_for(run, lambda r: r["status"] == "waiting: Gate 3" and r["rounds_build"] == 2, what="Gate 3 again")
     later = runner_request(f"{run}-build-3")["input"]

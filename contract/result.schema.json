@@ -40,7 +40,7 @@
     },
     "checks": {
       "type": "object",
-      "description": "Gate 2 automated checks: name to {\"ok\": true|false, \"summary\": \"...\"}."
+      "description": "Gate 2 automated checks (build; review: of the final commit, with the reviewer's fixes): name to {\"ok\": true|false, \"summary\": \"...\"}."
     },
     "commit": {
       "type": ["string", "null"],
