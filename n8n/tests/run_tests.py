@@ -608,32 +608,94 @@ def t_round_limit():
     check(mails(run, "stopped at the analyse stage"), "no failure email")
 
 
-def t_gate2_fail():
-    run = start("sim-gate2-fail", "Gate 2 failure")
+def to_gate2(run):
     wait_for(run, "waiting: Gate 1")
     decide(run, "gate1", {"decision": "Approve", "comment": ""})
-    row = wait_for(run, "failed: Gate 2")
-    check(row["gate2"].startswith("failed") and "FAILED" in row["gate2"], row["gate2"])
-    msg = mails(run, "failed Gate 2")[-1]
+    return wait_for(run, "waiting: Gate 2")
+
+
+def builds_sent(run):
+    return [e["request_id"] for e in events(run) if e["kind"] == "stage sent" and e["stage"] == "build"]
+
+
+def t_gate2_fail():
+    """A failed Gate 2 is a person's decision. Stop ends the run with the reason; after two more tries it ends by itself."""
+    stop, again = start("sim-gate2-fail", "Gate 2 failure: stop"), start("sim-gate2-fail", "Gate 2 failure: try until the end")
+    row = to_gate2(stop)
+    check(row["gate2"].startswith("failed") and "FAILED" in row["gate2"] and not row["finished_at"], row["gate2"])
+    msg, link = decision_link(stop, "gate2")
+    check(to_of(msg) == [f"requester@{TEST_DOMAIN}"], f"the Gate 2 email went to {to_of(msg)}")
+    page = http("GET", link)[1]
+    for where, text in (("email", strip(mail_html(msg))), ("page", strip(page))):
+        for part in ("did not pass the automated checks", "test_ac2_override_by_manager", "72% (80% needed)", "2 of 2", "Agent cost so far"):
+            check(part in text, f"Gate 2 {where} lacks {part!r}")
+        check(f"run/{stop}" in text, f"Gate 2 {where} does not name the branch")
+    title = "Gate 2 · automated checks"
+    mail_waiting(stop, title, copies=True)
+    copy = mails(stop, title, copies=True)
+    check(len(copy) == 1 and to_of(copy[0]) == sorted(admins()) and "<a " not in mail_html(copy[0]), "the admins' copy of the Gate 2 email")
+    decide(stop, "gate2", {"comment": "no decision given"}, expect=400)
+    _, done = decide(stop, "gate2", {"decision": "Stop", "comment": "The client dropped the request."})
+    check("The run is closed" in done, "the confirmation does not say that the run is closed")
+    row = wait_for(stop, "failed: Gate 2")
+    check("Stopped at Gate 2 by" in row["summary"] and "dropped the request" in row["summary"], row["summary"])
+    check("stopped" in row["gate2"] and builds_sent(stop) == [f"{stop}-build-1"], f"{row['gate2']} {builds_sent(stop)}")
+    msg = mail_waiting(stop, "failed Gate 2")
     body = strip(mail_html(msg))
-    check("failing checks" in body, "failure email lacks the failing checks")
-    check("Time and agent cost by stage" in body, "failure email lacks the cost by stage")
-    report = attachment_text(msg, f"{run} run report.html")
+    for part in ("failing checks", "Time and agent cost by stage", "dropped the request"):
+        check(part in body, f"failure email lacks {part!r}")
+    report = attachment_text(msg, f"{stop} run report.html")
     check("Failed" in report and "Gate 2: automated checks" in report and "coverage" in report, "failed run's report incomplete")
+
+    to_gate2(again)
+    for n, left in ((2, "1 of 2"), (3, None)):
+        decide(again, "gate2", {"decision": "Try again", "comment": f"Hint {n}"})
+        if left:
+            wait_for(again, lambda r: r["status"] == "waiting: Gate 2" and len(builds_sent(again)) == n, what=f"Gate 2 after build {n}")
+            check(left in strip(mail_html(decision_link(again, "gate2")[0])), f"the email after build {n} does not say {left}")
+    row = wait_for(again, "failed: Gate 2")
+    check("still failed after 2 more tries" in row["summary"], row["summary"])
+    check(row["rounds_build"] == 1 and len(builds_sent(again)) == 3, f"rounds {row['rounds_build']}, builds {builds_sent(again)}")
+    check([n[2] for n in notes_of(f"{again}-build-3")] == ["Hint 2", "Hint 3"], f"notes {notes_of(f'{again}-build-3')}")
+
+
+def t_gate2_retry():
+    """Try again: the next build gets what failed and the note, passes, and the run goes on. A later change request starts a
+    new round without the old failures, and with both tries again."""
+    run = start("sim-gate2-retry", "Gate 2: try again")
+    to_gate2(run)
+    decide(run, "gate2", {"decision": "Try again", "comment": "Use the manager group of sale."})
+    row = wait_for(run, "waiting: Gate 3")
+    check(row["gate2"].startswith("passed") and "try again" in row["gate2"] and "manager group" in row["gate2"], row["gate2"])
+    check(row["rounds_build"] == 1, f"a try counted as a round: {row['rounds_build']}")
+    sent = runner_request(f"{run}-build-2")["input"]
+    back = sent["feedback"][-1]
+    check(back["gate"] == "gate2" and back["decided_by"] == f"requester@{TEST_DOMAIN}", f"feedback {back}")
+    check("- tests: 3 of 4 passed" in back["comment"] and "- coverage: 72%" in back["comment"] and "lint" not in back["comment"], back["comment"])
+    check(notes_of(f"{run}-build-2")[-1][2] == "Use the manager group of sale.", "the note did not reach the build")
+    check(sent.get("resume_session"), "the build does not continue its session")
+    check(notes_of(f"{run}-review-1")[-1][2] == "Use the manager group of sale.", "the note did not reach the review")
+    decide(run, "gate3", {"outcome": "Changes requested", "comment": "Rename the field."})
+    row = wait_for(run, lambda r: r["status"] == "waiting: Gate 3" and r["rounds_build"] == 2, what="Gate 3 again")
+    later = runner_request(f"{run}-build-3")["input"]
+    check([f["gate"] for f in later["feedback"]] == ["gate3"], f"old failures sent again: {later['feedback']}")
+    close(run)
 
 
 def t_secret_stop():
-    """The secret scan stopped the build: the email and the report say where, and that nothing is on GitHub."""
+    """The secret scan stopped the build: the gate, the last email and the report say where, and that nothing is on GitHub."""
     run = start("sim-gate2-fail", "Credit limit [secret]")
-    wait_for(run, "waiting: Gate 1")
-    decide(run, "gate1", {"decision": "Approve", "comment": ""})
-    row = wait_for(run, "failed: Gate 2")
+    row = to_gate2(run)
     check("secrets" in row["gate2"] and "FAILED" in row["gate2"], row["gate2"])
     check(not row["branch"], f"a branch that was never pushed: {row['branch']}")
-    msg = mails(run, "failed Gate 2")[-1]
-    body = strip(mail_html(msg))
-    for text in ("secrets", "sale_order.py line 12", "Nothing was pushed to GitHub"):
-        check(text in body, f"failure email lacks {text!r}")
+    gate = strip(mail_html(decision_link(run, "gate2")[0]))
+    decide(run, "gate2", {"decision": "Stop", "comment": ""})
+    wait_for(run, "failed: Gate 2")
+    msg = mail_waiting(run, "failed Gate 2")
+    for name, body in (("gate", gate), ("failure", strip(mail_html(msg)))):
+        for text in ("secrets", "sale_order.py line 12", "Nothing was pushed to GitHub"):
+            check(text in body, f"{name} email lacks {text!r}")
+    check("not on GitHub" in gate, "the gate does not say that the branch is not on GitHub")
     report = attachment_text(msg, f"{run} run report.html")
     check("Nothing was pushed to GitHub" in report, "the run report does not say that nothing was pushed")
 
@@ -825,6 +887,7 @@ def t_cost_limit():
     try:
         set_settings(max_run_cost_usd=3)                         # analyse 0.84 + build 2.37 = 3.21 before review
         go, stop = start("sim-pass", "Cost limit: continue"), start("sim-pass", "Cost limit: stop")
+        gate2 = start("sim-gate2-retry", "Cost limit: at Gate 2")
     finally:
         set_settings(max_run_cost_usd=old if old is not None else 350)
     for run in (go, stop):
@@ -851,6 +914,16 @@ def t_cost_limit():
     check(notes_of(f"{go}-review-1")[-1][2] == "Large change; approved by the PM.", "the comment did not reach the agent")
     check(run_row(go)["cost_limit_usd"] == 20, f"limit in the record: {run_row(go)['cost_limit_usd']}")
     close(go)
+    # reached when a person asks for another build after a failed Gate 2: Continue sends that build, still the same round
+    to_gate2(gate2)
+    decide(gate2, "gate2", {"decision": "Try again", "comment": "Once more."})
+    wait_for(gate2, "waiting: Cost limit")
+    check(len(builds_sent(gate2)) == 1, "a build was sent past the limit")
+    decide(gate2, "budget", {"decision": "Continue", "new_limit": "20", "comment": ""})
+    row = wait_for(gate2, "waiting: Gate 3")
+    check(row["rounds_build"] == 1 and runner_request(f"{gate2}-build-2")["input"]["feedback"][-1]["gate"] == "gate2",
+          "the build after the Cost limit gate lost what failed, or counted as a round")
+    close(gate2)
     decide(stop, "budget", {"decision": "Stop", "new_limit": "", "comment": "Too expensive for this change."})
     row = wait_for(stop, "failed: cost limit")
     check("Too expensive" in row["summary"] and row["finished_at"], row["summary"])
@@ -1377,7 +1450,8 @@ def t_priority():
 
 
 SCENARIOS = {f.__name__[2:]: f for f in [t_form, t_clients, t_category, t_happy, t_questions_reject, t_gate1_reject,
-                                         t_notes, t_build_loops, t_round_limit, t_gate2_fail, t_secret_stop,
+                                         t_notes, t_build_loops, t_round_limit, t_gate2_fail, t_gate2_retry,
+                                         t_secret_stop,
                                          t_retry, t_slow, t_live_preflight, t_security, t_github, t_stopped,
                                          t_github_missed, t_large_spec, t_reminders, t_priority, t_expiry, t_drive,
                                          t_cost_limit, t_oca_client, t_oca_gate1, t_oca_sync, t_odoo16]}

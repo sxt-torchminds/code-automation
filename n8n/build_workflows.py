@@ -107,6 +107,7 @@ MODES = [
     ("sim-questions", "Test: analyse asks questions first"),
     ("sim-build-questions", "Test: build asks a question"),
     ("sim-gate2-fail", "Test: build fails Gate 2"),
+    ("sim-gate2-retry", "Test: build fails Gate 2 once, trying again works"),
     ("sim-review-retry", "Test: review fails once, a retry works"),
     ("sim-slow", "Test: analyse gives no result in time"),
     ("sim-github", "Test: Gate 3 through GitHub events"),
@@ -891,7 +892,7 @@ if (ocaFields.length && answer.decision === 'Approve')
 const main = answer.decision ?? answer.outcome ?? '';
 const kept = lessons.filter((l) => l.decision === 'Keep' && !l.added), added = lessons.length - proposed;
 const PAST = { Approve: 'approved', 'Request changes': 'changes requested', Reject: 'rejected', Merged: 'merged', 'Changes requested': 'changes requested',
-  'Closed without merging': 'closed without merging', Released: 'released', 'UAT failed': 'UAT failed', Retry: 'retry', Stop: 'stopped', Continue: 'limit raised' };
+  'Closed without merging': 'closed without merging', Released: 'released', 'UAT failed': 'UAT failed', Retry: 'retry', 'Try again': 'try again', Stop: 'stopped', Continue: 'limit raised' };
 answer.label = PAST[main] ?? (lessons.length ? `${kept.length} of ${proposed} kept${added ? `, ${added} added` : ''}` : 'answered');
 const comment = answer.comment || answer.answers || '';
 // The decision names the document it judged (Gate 1: the draft's version, and its Drive copy when there is one).
@@ -1033,6 +1034,10 @@ const stamp = $now.toFormat('yyyy-MM-dd HH:mm');
 const STATUS = { analyse: 'analysing', build: 'building', review: 'reviewing', retro: 'retro', remember: 'remembering' };
 const WAIT = __WAIT__;
 const MAX_RETRIES = 2;            // per stage, through the retry gate
+const MAX_GATE2_TRIES = 2;        // more builds after a failed Gate 2, per round (a new round: Gate 1, Gate 3 or UAT sent it)
+const GATE2_AGAIN = 'Gate 2 try again';
+// A round = a new attempt at the work because a person asked for something else. The rest repeats the same work.
+const isRound = (cause) => !['retry', 'answers', GATE2_AGAIN].includes(cause);
 const events = [];
 const ev = (kind, f = {}) => events.push({ run_id: run.run_id, at: now, kind, stage: '', gate: '', outcome: '', actor: '',
   detail: '', request_id: '', session_id: '', cost_usd: 0, execution_id: run.execution_id, ...f,
@@ -1067,6 +1072,7 @@ function simulateFor(stage, attempt) {
   if (sc === 'sim-questions' && stage === 'analyse' && attempt === 1) return 'needs_input';
   if (sc === 'sim-build-questions' && stage === 'build' && attempt === 1) return 'needs_input';
   if (sc === 'sim-gate2-fail' && stage === 'build') return 'failed';
+  if (sc === 'sim-gate2-retry' && stage === 'build' && attempt === 1) return 'failed';
   if (sc === 'sim-review-retry' && stage === 'review' && attempt === 1) return 'failed';
   if (sc === 'sim-slow' && stage === 'analyse' && attempt === 1) return 'slow';
   return 'done';
@@ -1076,13 +1082,14 @@ function simulateFor(stage, attempt) {
 // to it (oldest first), the notes people left for the agent at any gate, and for build the analyse session to continue.
 const FEEDBACK_TO = { gate1: { 'Request changes': 'analyse' }, gate3: { 'Changes requested': 'build' }, gate4: { 'UAT failed': 'build' } };
 const outcomeOf = (a) => a?.decision ?? a?.outcome ?? '';
-// A note: a comment given with an answer that sends nothing back (Approve, Merged, Released, Retry). It goes to every
+// A note: a comment given with an answer that sends nothing back (Approve, Merged, Released, Retry, Try again). It goes to every
 // later stage, so the agent follows what the person asked for. Feedback (a change request) goes to the stage that
 // redoes the work instead, and a Gate 1 rejection ends the run.
 const isNote = (d) => !!(d.answer && d.gate !== 'questions' && String(d.answer.comment ?? '').trim()
   && !FEEDBACK_TO[d.gate]?.[outcomeOf(d.answer)] && !(d.gate === 'gate1' && outcomeOf(d.answer) === 'Reject'));
 const notesSoFar = () => decisions.filter(isNote).map((d) => ({ gate: d.gate, outcome: outcomeOf(d.answer) || d.answer.label || '',
   note: String(d.answer.comment).trim(), decided_by: d.answer.actor ?? '', at: d.answer.decided_at ?? d.at }));
+const gate2Failing = (body) => Object.entries(body?.checks ?? {}).filter(([, c]) => !c.ok).map(([n, c]) => [n, c.summary]);
 function stageInput(stage, extra = {}) {
   const input = {};
   const answers = decisions.filter((d) => d.gate === 'questions' && d.ctx?.stage === stage && d.answer).map((d) => d.answer.answers);
@@ -1090,6 +1097,10 @@ function stageInput(stage, extra = {}) {
   const feedback = decisions.filter((d) => d.answer && FEEDBACK_TO[d.gate]?.[outcomeOf(d.answer)] === stage)
     .map((d) => ({ gate: d.gate, outcome: outcomeOf(d.answer), decided_by: d.answer.actor ?? '',
       comment: [d.answer.comment, d.answer.defects != null ? `UAT defects: ${d.answer.defects}` : ''].filter(Boolean).join(' · ') }));
+  // The build goes on after a failed Gate 2: what failed goes with it (what the person wrote is a note, below).
+  const failed = stage === 'build' ? gate2Failing(results.filter((r) => r.stage === 'build' && r.body?.checks).at(-1)?.body) : [];
+  if (failed.length) feedback.push({ gate: 'gate2', outcome: 'Try again', decided_by: decisions.filter((d) => d.gate === 'gate2' && d.answer).at(-1)?.answer.actor ?? '',
+    comment: failed.map(([name, why]) => `- ${name}: ${why}`).join('\n') });
   if (feedback.length) input.feedback = feedback;
   const notes = notesSoFar();
   if (notes.length) input.notes = notes;
@@ -1109,9 +1120,8 @@ function retryInput(stage) {
 function toStage(stage, cause, extra) {
   const earlier = sendsOf(stage);
   const attempt = earlier.length + 1;
-  const counts = (c) => c !== 'retry' && c !== 'answers';   // a round = a new attempt at the work, not a retry or answered questions
-  const round = earlier.filter((s) => counts(s.cause)).length + (counts(cause) ? 1 : 0);
-  if (counts(cause) && round > run.max_rounds) {
+  const round = earlier.filter((s) => isRound(s.cause)).length + (isRound(cause) ? 1 : 0);
+  if (isRound(cause) && round > run.max_rounds) {
     return toFinish('failed', { stage, over_limit: true, reason: stage === 'analyse'
       ? `The technical spec was not approved after ${run.max_rounds} rounds (max_rounds in ca_settings). Read the comments in the decisions below, clarify the specification, then start a new run.`
       : `The ${stage} stage needed more than ${run.max_rounds} rounds (max_rounds in ca_settings). Read the comments in the decisions below, then start a new run.` });
@@ -1164,13 +1174,21 @@ if (inp.kind === 'start') {
     next = toGate('questions', { stage: st, questions: b.questions ?? [], summary: b.summary });
   } else if (st === 'build' && (b.status === 'failed' && b.checks || b.status === 'done')) {
     const checks = b.checks ?? {};
-    const failing = Object.entries(checks).filter(([, c]) => !c.ok).map(([n, c]) => [n, c.summary]);
+    const failing = gate2Failing(b);
     const passed = b.status === 'done' && Object.keys(checks).length > 0 && failing.length === 0;
     ev('gate decided', { gate: 'gate2', stage: 'build', outcome: passed ? 'passed' : 'failed', actor: 'n8n (automatic)',
       detail: Object.keys(checks).length ? checksText(checks) : 'The build reported no checks.' });
+    const reason = Object.keys(checks).length ? (b.error?.message ?? b.summary) : 'The build reported no Gate 2 checks, so Gate 2 cannot pass.';
+    // Every check must pass before the review. When one fails, a person decides: the agent goes on from its own work, or
+    // the run stops. After MAX_GATE2_TRIES more builds in this round the run ends: more of the same would only cost money.
+    const sends = sendsOf('build');
+    const tries = sends.slice(sends.findLastIndex((s) => isRound(s.cause)) + 1).filter((s) => s.cause === GATE2_AGAIN).length;
     next = passed ? toStage('review', 'Gate 2 passed')
+      : failing.length && tries < MAX_GATE2_TRIES
+      ? toGate('gate2', { stage: 'build', summary: reason, reason, failing, checks, tries, tries_left: MAX_GATE2_TRIES - tries,
+          branch: b.branch ?? '', spent: spent() })
       : toFinish('failed', { stage: 'build', gate2_failed: true, failing,
-          reason: Object.keys(checks).length ? (b.error?.message ?? b.summary) : 'The build reported no Gate 2 checks, so Gate 2 cannot pass.' });
+          reason: reason + (tries ? ` Gate 2 still failed after ${tries} more tries.` : '') });
   } else if (b.status === 'failed') {
     next = retryOrFail(b.error?.message ?? b.summary, b.error?.retryable === true);
   } else if (st === 'analyse') {
@@ -1199,6 +1217,8 @@ if (inp.kind === 'start') {
     ev('gate expired', { gate: g, stage: inp.ctx?.stage ?? '', detail: `No answer within ${run.expiry_hours} hours.` });
     next = g === 'retry'
       ? toFinish('failed', { stage: inp.ctx.stage, reason: `${inp.ctx.reason} Nobody asked for a retry before the link expired.` })
+      : g === 'gate2'
+      ? toFinish('failed', { stage: 'build', gate2_failed: true, failing: inp.ctx.failing, reason: `${inp.ctx.reason} Nobody decided at Gate 2 before the link expired.` })
       : g === 'budget'
       ? toFinish('failed', { stage: inp.ctx.stage, cost_limit: true, reason: `${inp.ctx.summary} Nobody raised the limit before the link expired.` })
       : toFinish('expired', { gate: g, reason: `${GATE_NAMES[g] ?? g} was not answered within ${run.expiry_hours} hours, so the run was closed.` });
@@ -1248,7 +1268,10 @@ if (inp.kind === 'start') {
         next = toStage(inp.ctx.stage, inp.ctx.cause, inp.ctx.extra ?? undefined);
       } else next = toFinish('failed', { stage: inp.ctx.stage, cost_limit: true,
         reason: `${inp.ctx.summary} Stopped at the cost limit by ${a.actor ?? 'the person who decided'}${a.comment ? ': ' + a.comment : '.'}` });
-    } else if (g === 'retry') next = a.decision === 'Retry' ? toStage(inp.ctx.stage, 'retry')
+    } else if (g === 'gate2') next = a.decision === 'Try again' ? toStage('build', GATE2_AGAIN)
+      : toFinish('failed', { stage: 'build', gate2_failed: true, failing: inp.ctx.failing,
+        reason: `${inp.ctx.reason} Stopped at Gate 2 by ${a.actor ?? 'the person who decided'}${a.comment ? ': ' + a.comment : '.'}` });
+    else if (g === 'retry') next = a.decision === 'Retry' ? toStage(inp.ctx.stage, 'retry')
       : toFinish('failed', { stage: inp.ctx.stage, reason: `${inp.ctx.reason} Stopped at the retry gate by ${a.actor}.` });
     else throw new Error(`Unknown gate ${g}`);
   }
@@ -1258,7 +1281,7 @@ if (inp.kind === 'start') {
 
 // ---- the ca_runs row, recomputed from the whole history (steps so far + this one)
 const all = [...steps, next];
-const rounds = (stage) => sendsOf(stage, all).filter((s) => s.cause !== 'retry' && s.cause !== 'answers').length;
+const rounds = (stage) => sendsOf(stage, all).filter((s) => isRound(s.cause)).length;
 const gateHist = (g) => decisions.filter((d) => d.gate === g)
   .map((d) => d.answer ? d.answer.record : `expired ${DateTime.fromISO(d.at).toFormat('yyyy-MM-dd HH:mm')}`).join(' | ');
 const builds = results.filter((r) => r.stage === 'build' && r.body?.checks);
@@ -1274,7 +1297,8 @@ const row = {
   category: categoryNow().value,
   rounds_analyse: rounds('analyse'), rounds_build: rounds('build'),
   gate1: gateHist('gate1'), gate3: gateHist('gate3'), gate4: gateHist('gate4'), gate5: gateHist('gate5'),
-  gate2: lastBuild ? `${lastBuild.status === 'done' && Object.values(lastBuild.checks).every((c) => c.ok) ? 'passed' : 'failed'} ${DateTime.fromISO(builds.at(-1).at).toFormat('yyyy-MM-dd HH:mm')}: ${checksText(lastBuild.checks)}` : '',
+  // the latest automatic result, then what people decided about failed ones
+  gate2: [lastBuild ? `${lastBuild.status === 'done' && Object.values(lastBuild.checks).every((c) => c.ok) ? 'passed' : 'failed'} ${DateTime.fromISO(builds.at(-1).at).toFormat('yyyy-MM-dd HH:mm')}: ${checksText(lastBuild.checks)}` : '', gateHist('gate2')].filter(Boolean).join(' | '),
   branch: latest('branch'), pr_url: reviewDone?.pull_request?.url ?? '',
   // the commit Gate 2 checked last: the build's, then the review's (which adds the reviewer's fixes). Gate 3 compares it
   // with the commit that was merged.
@@ -1413,6 +1437,18 @@ if (gate === 'questions') {
       { name: 'comment', type: 'textarea', label: 'Note for the agent (optional)', placeholder: 'For example what was fixed before this retry',
         hint: 'With Retry, sent with the retried stage.' }],
     submit: 'Submit the decision', button: 'Retry or stop' };
+} else if (gate === 'gate2') {
+  const pushed = ctx.branch && /^https:\/\/github\.com\//.test(run.code_repo ?? '')
+    ? `<a href="${esc(`${String(run.code_repo).replace(/\.git$/, '')}/tree/${ctx.branch}`)}" style="color:${C.accent}">${esc(ctx.branch)}</a>` : ctx.branch ? `<code>${esc(ctx.branch)}</code>` : 'not on GitHub: this build was not pushed';
+  page = { kicker: 'Gate 2 · automated checks', title: 'The build did not pass the automated checks',
+    intro: 'Nothing goes to review until every check passes. <strong>Try again</strong>: the agent goes on from its own work and gets the failed checks and your note. <strong>Stop</strong>: the run closes, and the approved specification is not built.',
+    content_html: callout(esc(ctx.reason), C.bad, C.bad_soft) + checksTable(ctx.checks)
+      + factsTable([['Tries left', `${ctx.tries_left} of ${ctx.tries + ctx.tries_left}`], ['Branch', pushed], ['Agent cost so far', esc(usdText(ctx.spent, run.mode))]]),
+    fields: [{ name: 'decision', type: 'radio', label: 'Decision', options: ['Try again', 'Stop'], required: true,
+        hint: 'A new try costs about as much as a build. If the specification itself is wrong, choose Stop and start a new run with a corrected one.' },
+      { name: 'comment', type: 'textarea', label: 'Note (optional)', placeholder: 'For example how to solve a failed check, or why you stop',
+        hint: 'With Try again, sent to the agent: a hint makes the next try more likely to pass. With Stop, the reason in the closing email.' }],
+    submit: 'Submit the decision', button: 'Try again or stop' };
 } else if (gate === 'budget') {
   const sample = run.mode !== 'live';
   const suggested = Math.ceil(Math.max(ctx.limit * 1.5, ctx.spent + 10));
@@ -1457,8 +1493,8 @@ const drive = gate === 'gate1' && run.drive_enabled
         problem: "drive_root_folder_id in ca_settings is not set to a Google Drive folder ID (the last part of the folder's address in the browser)." })
   : { wanted: false };
 const subject = `[${run.run_id}] ${page.kicker}: ${page.title} · ${run.project}`;
-// The admins see money and failures: a copy of the Cost limit and Retry emails, without the button.
-const copy = ['budget', 'retry'].includes(gate) && run.admins.length ? { to: run.admins.join(', '), subject: copySubject(subject), html: adminCopy(html, to) } : null;
+// The admins see money and failures: a copy of the Cost limit, Retry and Gate 2 emails, without the button.
+const copy = ['budget', 'retry', 'gate2'].includes(gate) && run.admins.length ? { to: run.admins.join(', '), subject: copySubject(subject), html: adminCopy(html, to) } : null;
 return [{ json: { gate, to, status: `waiting: ${GATE_NAMES[gate]}`, expires_at: expires.toISO(), copy,
   subject, html, gate_page: JSON.stringify(gatePage), drive } }];
 """

@@ -718,6 +718,12 @@ Rules:
         if inp.get("answers"):
             parts.append("## Answers to your questions\n\n" + inp["answers"])
         for fb in inp.get("feedback") or []:
+            if fb.get("gate") == "gate2":
+                parts.append("## Your last build failed these Gate 2 checks\n\n" + str(fb.get("comment", "")) + "\n\nYour work is "
+                             "still in repo/. Find the cause of each one and repair it, then run the full checks. The Odoo log "
+                             "of each build is in report/check-build-<n>.log (the highest number is the last build). Never "
+                             "weaken a test or a check to make it pass.")
+                continue
             parts.append(f"## Change request ({fb.get('gate')}, {fb.get('outcome')}, by {fb.get('decided_by', '')})\n\n"
                          + str(fb.get("comment", "")))
         notes = inp.get("notes") or []
@@ -882,10 +888,17 @@ Rules:
         return git(job, f["repo"], "rev-parse", "HEAD")
 
     def checkout_run_branch(job, f, create):
+        """The run branch as GitHub has it. For a build (create) also a new one; and when the secret scan stopped the last
+        build, that build's files are kept: they are nowhere else, and the agent goes on from them."""
         exists = bool(git(job, f["repo"], "ls-remote", "--heads", "origin", f["branch"], token=f["token"]))
         if exists:
             git(job, f["repo"], "fetch", "-q", "origin", f"{f['branch']}:refs/remotes/origin/{f['branch']}", token=f["token"])
-        # what an earlier try left behind and never pushed (the secret scan stopped it) does not come along
+        head = git(job, f["repo"], "rev-parse", "HEAD")
+        if (create and state(f["ws"]).get("not_pushed") == head
+                and (not exists or git(job, f["repo"], "rev-parse", f"origin/{f['branch']}") == head)):
+            git(job, f["repo"], "reset", "-q")
+            return
+        # anything else an earlier stage left behind does not come along
         git(job, f["repo"], "reset", "-q", "--hard")
         git(job, f["repo"], "clean", "-q", "-fd")
         if exists:
@@ -1039,6 +1052,7 @@ Rules:
         except secret_scan.SecretFound as e:
             checks["secrets"] = {"ok": False, "summary": f"{e}. Nothing was pushed to GitHub."[:1000]}
             passed, where = False, {}           # no branch or commit to look at: this build never left the runner
+            state(f["ws"], not_pushed=git(job, f["repo"], "rev-parse", "HEAD"))         # the next build goes on from its files
         result = {"status": "done" if passed else "failed", "summary": answer["summary"][:4000], **where,
                   "files_changed": files[:500], "checks": checks, "session_id": session,
                   "cost_usd": cost, "report": (answer.get("report") or "")[:100000] or None,

@@ -39,6 +39,7 @@ move to a supported version.
 3. **Gate 1 (human):** the submitter approves the technical spec and acceptance criteria, asks for changes or rejects it, and confirms the category (the requester's choice, or the agent's suggestion when the requester was not sure).
 4. **Build:** failing tests first, then code until they pass.
 5. **Gate 2 (automatic):** lint, dependencies, install, tests, coverage, no core changes, no secret in the change, and a test that ran for every acceptance criterion.
+   Nothing goes to review until all pass. When a check still fails, the submitter decides: try again with a note (at most two more builds), or stop.
 6. **Review:** a second agent reviews the change and opens a pull request.
 7. **Gate 3 (human, in GitHub):** a developer other than the submitter approves the pull request in a GitHub review and merges it; GitHub tells n8n. A merge without an approval, or of another commit than Gate 2 checked, is reported to the admins at once.
 8. **Gate 4 (human):** the submitter records the UAT result and the release (can be switched off).
@@ -46,7 +47,7 @@ move to a supported version.
 10. **Gate 5 (human):** the submitter keeps, edits or rejects each lesson and can add one; these go to the client's memory repo. Lessons are
     filed per client or per project: no client's run ever reads another client's memory.
 
-The admins get copies of the start, end, cost limit, retry and reminder emails, without links (`n8n/README.md`, "Who gets
+The admins get copies of the start, end, cost limit, retry, failed Gate 2 and reminder emails, without links (`n8n/README.md`, "Who gets
 which email").
 
 Every step is recorded in n8n data tables (`ca_runs`, `ca_run_events`, `ca_memory_decisions`). See `n8n/README.md`.

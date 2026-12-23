@@ -140,7 +140,7 @@ ran with (`agent`), and the run report shows them per stage.
 Workspaces are deleted at runner start-up once untouched for 30 days (`JOB_RETENTION_DAYS`).
 
 **Sessions.** Answers to questions and Gate 1 change requests continue the analyse session; the first build continues
-analyse's session (it knows the spec); a retry, a Gate 3 change request or a failed UAT continues the build's own
+analyse's session (it knows the spec); a retry, another try after a failed Gate 2, a Gate 3 change request or a failed UAT continues the build's own
 session. Review and retro start fresh. Sessions live in the `claude_data` volume.
 
 **What the agent may do** (`--permission-mode dontAsk`: anything not listed is refused, nobody is asked):
@@ -183,7 +183,7 @@ before the push. The scanner is Betterleaks, the successor of gitleaks by the sa
 
 | What goes to GitHub | When a secret is found |
 |---|---|
-| The module's code: as the Gate 2 check `secrets`, which the agent sees and can repair, and again on exactly the files of the commit before every push | The push does not happen. The build fails Gate 2 and names file, line and rule; no branch or commit is reported. A reviewer's fix with a secret is dropped like one that breaks Gate 2 |
+| The module's code: as the Gate 2 check `secrets`, which the agent sees and can repair, and again on exactly the files of the commit before every push | The push does not happen. The build fails Gate 2 and names file, line and rule; no branch or commit is reported. The files stay in the run's workspace, and the next build of the run goes on from them (unless the run branch on GitHub has moved since). A reviewer's fix with a secret is dropped like one that breaks Gate 2 |
 | The pull request's title and text (they quote the spec), commit messages, the lessons for the memory repository | The value is replaced by `[removed by the secret scan]`; the rest is sent |
 
 - **Stops a push:** a credential of a known kind anywhere; a password, key or token that looks real outside tests and

@@ -132,10 +132,11 @@ def t_gate4_off_no_limit():
 
 
 def t_expiries():
-    """Every gate nobody answers: Questions, Gate 3, Gate 4 and Gate 5 close the run as expired; an unanswered Retry or
-    Cost limit gate ends it as failed, saying so."""
+    """Every gate nobody answers: Questions, Gate 3, Gate 4 and Gate 5 close the run as expired; an unanswered Retry,
+    Gate 2 or Cost limit gate ends it as failed, saying so."""
     short = {"gate_expiry_hours": 0.03}                           # 108 seconds per gate
-    questions, retry, g3, g4, g5 = start_with(short, ("sim-questions", "Expiry: questions"), ("sim-review-retry", "Expiry: retry"),
+    questions, retry, gate2, g3, g4, g5 = start_with(short, ("sim-questions", "Expiry: questions"), ("sim-review-retry", "Expiry: retry"),
+                                              ("sim-gate2-fail", "Expiry: failed checks"),
                                               *[("sim-pass", f"Expiry: Gate {n}") for n in (3, 4, 5)])
     budget, = start_with({**short, "max_run_cost_usd": 3}, ("sim-pass", "Expiry: cost limit"))
 
@@ -161,6 +162,7 @@ def t_expiries():
 
     together(lambda: ends(questions, "expired: Questions", "was not answered within", "Nobody answered"),
              lambda: approve_then(retry, "failed: review", "Nobody asked for a retry", "stopped at the review stage"),
+             lambda: approve_then(gate2, "failed: Gate 2", "Nobody decided at Gate 2", "failed Gate 2"),
              lambda: approve_then(budget, "failed: cost limit", "Nobody raised the limit", "stopped at its cost limit"),
              lambda: approve_then(g3, "expired: Gate 3", "was not answered within", "Nobody answered Gate 3"), gate4, gate5)
 

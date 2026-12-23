@@ -165,6 +165,9 @@ elif stage == "build":
         write(M + "/models/__init__.py", "from . import api, res_partner\n")
     if mode == "own":                                         # the runner's own secret, in no known form
         write(M + "/models/notes.txt", "see " + "own-runner-secret-" + "value\n")
+    found = [x for x in ("models/api.py", "models/notes.txt") if mode == "repair" and os.path.exists(M + "/" + x)]
+    for x in found:
+        os.remove(M + "/" + x)
     if mode == "bad":
         write("repo/README.md", "changed outside the module\n")
     if mode == "plant":          # Git settings that name a program, written by the agent (or by code it ran)
@@ -174,7 +177,7 @@ elif stage == "build":
             f.write("[core]\n\tfsmonitor = " + os.getcwd() + "/planted.sh\n")
     if mode == "nothing":
         import shutil; shutil.rmtree(M)
-    reply({"status": "done", "summary": "Built the credit limit with two tests.", "report": "- model field and check\n"}, cost=2.25)
+    reply({"status": "done", "summary": "Built the credit limit with two tests." + (" repaired api.py" if any("api.py" in x for x in found) else ""), "report": "- model field and check\n"}, cost=2.25)
 elif stage == "review":
     path = M + "/models/res_partner.py"
     text = open(path).read()
@@ -631,25 +634,53 @@ class Stages(unittest.TestCase):
         self.assertFalse(there or token in text)
 
     def test_2c_the_runner_scans_what_it_pushes(self):
-        """Even when the Gate 2 check said nothing; and the next build starts clean and is pushed."""
-        run = "R-20261220-0023"
-        self.prepared(run)
+        """Even when the Gate 2 check said nothing. The next build goes on from the stopped one's files, which are nowhere
+        else, and is pushed once the secret is gone."""
+        run, own = "R-20261220-0023", "own-runner-secret-" + "value"
+        ws = self.prepared(run)
+
+        def stopped(mode, *rules):
+            scenario(build=mode)
+            r = self.run_stage(request(run, "build"))
+            self.assertEqual(r["status"], "failed")
+            for rule in rules:
+                self.assertIn(rule, r["checks"]["secrets"]["summary"])
+            text = self.on_github(run)[1]
+            self.assertFalse([v for v in (MADE_UP, own) if v in text + json.dumps(r)])
+
+        def repaired():
+            scenario(build="repair")
+            r = self.run_stage(request(run, "build", feedback=[{"gate": "gate2", "outcome": "Try again", "decided_by": "ana@example.com",
+                                                                "comment": "- secrets: models/api.py line 1"}]))
+            self.assertEqual(r["status"], "done", r.get("error"))
+            self.assertIn("repaired api.py", r["summary"], "the stopped build's files were gone")
+            self.assertFalse([f for f in r["files_changed"] if f.endswith(("api.py", "notes.txt"))])
+            there, text = self.on_github(run)
+            self.assertTrue(there)
+            self.assertFalse([v for v in (MADE_UP, own) if v in text], "the secret is in a commit")
+
         with self.without_checks():
-            for mode, value, rule in (("secret", MADE_UP, "github-pat"),
-                                      ("own", "own-runner-secret-" + "value", "a secret of this runner")):
-                with self.subTest(mode):
-                    scenario(build=mode)
-                    r = self.run_stage(request(run, "build"))
-                    self.assertEqual(r["status"], "failed")
-                    self.assertIn(rule, r["checks"]["secrets"]["summary"])
-                    self.assertNotIn(value, json.dumps(r))
-                    there, text = self.on_github(run)
-                    self.assertFalse(there or value in text)
+            stopped("secret", "github-pat")
+            self.assertFalse(self.on_github(run)[0])
+            stopped("own", "github-pat", "a secret of this runner")
+            repaired()
+            prompt = calls()[-1]["argv"][1]
+            self.assertIn("Your last build failed these Gate 2 checks", prompt)
+            self.assertIn("- secrets: models/api.py line 1", prompt)
+            self.assertNotIn("Change request (gate2", prompt)
+            stopped("secret", "github-pat")                     # now the run branch is on GitHub
+            repaired()
+            # GitHub's branch moved on since the stopped build: GitHub counts, and the stopped files are dropped
+            stopped("secret", "github-pat")
+            other = os.path.join(TMP, "someone-else")
+            sh("git", "clone", "-q", "-b", f"run/{run}", os.path.join(REMOTES, "acme-co/acme-addons.git"), other)
+            sh("git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "by hand", cwd=other)
+            sh("git", "push", "-q", cwd=other)
             scenario()
             r = self.run_stage(request(run, "build"))
             self.assertEqual(r["status"], "done", r.get("error"))
-            self.assertFalse([f for f in r["files_changed"] if f.endswith(("api.py", "notes.txt"))], "left from the stopped build")
-            self.assertTrue(self.on_github(run)[0])
+            self.assertFalse(os.path.exists(os.path.join(ws, "repo", MODULE, "models", "api.py")))
+            self.assertIn("by hand", self.remote_log("acme-co/acme-addons", f"run/{run}"))
 
     def test_2d_no_scan_no_push(self):
         run = "R-20261220-0024"

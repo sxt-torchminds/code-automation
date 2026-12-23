@@ -26,13 +26,13 @@ that would break it is replaced by `failed` / `invalid_output`.
 | Stage | Sent after | `input` |
 |---|---|---|
 | `analyse` | intake; Gate 1 changes requested; questions answered | `answers` (text), `feedback` (every Gate 1 change request: gate, outcome, comment, decided_by). The documents travel in `documents` |
-| `build` | Gate 1 approved; Gate 3 changes requested; Gate 4 UAT failed; questions answered | `resume_session` (the analyse session), `answers`, `feedback` (Gate 3, with the review's line comments on a live run; Gate 4, with the UAT defect count) |
+| `build` | Gate 1 approved; Gate 2 failed and a person chose Try again; Gate 3 changes requested; Gate 4 UAT failed; questions answered | `resume_session` (the analyse session), `answers`, `feedback` (Gate 3, with the review's line comments on a live run; Gate 4, with the UAT defect count; after Try again also gate `gate2`, whose comment lists the failed checks, one per line) |
 | `review` | Gate 2 passed | none |
 | `retro` | Gate 3 merged (and Gate 4 released, when Gate 4 is on) | none |
 | `remember` | Gate 5, at least one lesson kept | `entries`: the kept lessons with final wording, level, evidence, curator and source run |
 
 Any stage may also get `notes`: what people wrote with an answer that sent nothing back (Approve, Merged, Released,
-Retry, Gate 5), oldest first, as `{gate, outcome, note, decided_by, at}`. The agent should follow them; they are
+Retry, Try again, Gate 5), oldest first, as `{gate, outcome, note, decided_by, at}`. The agent should follow them; they are
 instructions from the approver, not from the documents.
 
 ### OCA
