@@ -78,7 +78,7 @@ had its full time since it started.
 | any stage asks questions (`needs_input`) | **Questions** gate, then the same stage again with the answers |
 | analyse done | **Gate 1**, on draft v1, v2 …: **Approve** → build (continuing the analyse session); **Request changes** + comment → analyse with the feedback, which writes the next draft; **Reject** + comment → run closed as `rejected: Gate 1`, nothing is built. The submitter also confirms or changes the **category** (see below). With Google Drive on, the draft is also saved in the client's Drive folder and attached as Word (see "Google Drive") |
 | build done or failed with checks | **Gate 2** (automatic): every check ok → review; otherwise the run fails with the failing checks |
-| review done | **Gate 3**: Merged → Gate 4 (or retro when Gate 4 is off); Changes requested + comment → build; Closed → run closed |
+| review done | **Gate 3**: Merged → Gate 4 (or retro when Gate 4 is off), after the merge check (see "GitHub events"); Changes requested + comment → build; Closed → run closed |
 | | Test runs: the submitter records it on the decision page. Live runs: GitHub reports it (Workflow B); the page stays as a manual fallback |
 | | Live runs: a review with comments on lines of code passes those comments to the build with the review's summary |
 | Gate 3 merged | **Gate 4** (`gate4_enabled`): Released → retro; UAT failed + defects + comment → build with the feedback |
@@ -350,6 +350,22 @@ runner for the review's comments on lines of code (`POST /github/review-comments
 `path:line (who): comment` under the summary. If they cannot be read, the run still goes on, with a note to read them
 on the pull request.
 
+**Was the merge approved?** GitHub Free cannot lock a private repository's main branch, so anyone who may write to it can
+merge without a review, or add a commit after the checks. Every merge is therefore checked with GitHub, whichever way it
+is learned (runner `POST /github/pr-status`, `merge_check`): a person approved it in a review, that review and the merge
+are of the commit Gate 2 checked last (`ca_runs.commit`: the build's, then the review's), it went into the run's base
+branch, and nobody's change request was still open.
+
+- Verified: the run's record says "approved by …; the commit Gate 2 checked", and the Gate 4 page names both.
+- Not verified: the run goes on, since a merge cannot be taken back from here, but the record says `NOT VERIFIED` with
+  the reasons, `merge not verified` is logged, the admins get an email at once (no link to decide), and the Gate 4 page
+  shows the reasons above the answer. With Gate 4 off, the record, the log and the email remain.
+- GitHub cannot be asked at that moment: nothing is decided; `github check failed` is logged and the 10-minute check
+  asks again.
+
+The check reports, it does not prevent: only branch protection (a paid GitHub plan) does. It also cannot see whether the
+reviewer is the submitter, because GitHub knows logins and the run knows email addresses; the names are shown instead.
+
 **Missed deliveries.** GitHub does not resend a delivery that failed (n8n or the tunnel down). Every 10 minutes
 CA – GitHub events compares each live run that has waited at Gate 3 for more than 10 minutes with GitHub itself
 (runner `POST /github/pr-status`): merged, closed, or a review that requested changes after the gate opened (and was
@@ -448,7 +464,8 @@ python n8n/tests/run_tests.py happy github           # some of them
 
 Each scenario starts a real run through the Intake API, reads the real emails in Mailpit, opens and submits the real
 decision pages, sends GitHub webhook deliveries signed with the app's webhook secret (as GitHub does) and checks the
-record through the n8n API. `python n8n/tests/run_tests_extra.py` (about 20 minutes) covers the rarer paths: who
+record through the n8n API. `python n8n/tests/run_tests_extra.py` (about 20 minutes) covers the rarer paths: a merge that is not
+verified, by all three ways it is learned (record, log, Gate 4 page, admin email), and one that cannot be checked at that moment; who
 gets which email, every expiry, results the simulation cannot give, size limits, a stage waiting in the runner's queue,
 and n8n waking a run too early (below). Run one suite at a time. The runner has its own tests (runner README, Tests).
 
@@ -477,7 +494,7 @@ node n8n/tests/test_markdown.js [file.md ...]
 | `slow` | No result within the wait limit opens the retry gate; the late result of the first attempt is ignored |
 | `live_preflight` | Live mode reaches the real runner stages: for a client whose repository the GitHub App cannot reach, analyse stops before Claude is called (nothing spent) and the run fails with the plain reason |
 | `security` | API token required; every bad field reported; forged, other-gate and used links refused; the resume URL alone cannot wake a run; bad answers re-shown; a level other than client or project refused |
-| `github_missed` | Missed deliveries: a gate opened moments ago and an open pull request are left alone; a change request found on GitHub (with its line comment) decides Gate 3, recorded as found by the check and logged as caught up; the merge is then found at once with Check GitHub now |
+| `github_missed` | Missed deliveries (the merge check of the extra scenario `merge_not_verified` covers unapproved merges): a gate opened moments ago and an open pull request are left alone; a change request found on GitHub (with its line comment) decides Gate 3, recorded as found by the check and logged as caught up; the merge is then found at once with Check GitHub now |
 | `cost_limit` | The limit reached before review opens the Cost limit gate (review not sent); a limit at or below the amount spent, or none, is refused; Continue goes on with the new limit (logged, the comment reaches the agent); Stop ends as `failed: cost limit` with an email |
 | `github` | The Gate 3 page offers no hand-made outcome, and a Merged posted to it anyway is refused while the pull request is open; GitHub's ping answered; unsigned, wrongly signed and malformed deliveries refused (401); events from other repos, other branches, unknown runs and approvals ignored and logged; changes requested (with the review's line comments, simulated) and merge wake the run; a late event is ignored |
 | `stopped` | A run stopped in n8n is detected by the next answer and marked stopped |

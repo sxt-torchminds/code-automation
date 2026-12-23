@@ -6,7 +6,8 @@ GitHub by local git repositories and a pretend REST API. The Gate 2 checks are r
     docker cp runner/tests/test_stages.py code-automation-runner-1:/tmp/test_stages.py
     docker exec code-automation-runner-1 python3 /tmp/test_stages.py
 
-With ODOO_CHECK_URL set (as in the runner), the checks run in the Gate 2 sandbox, as in a real run.
+With ODOO_CHECK_URL set (as in the runner), the checks run in the Gate 2 sandbox, as in a real run: it gets a copy of
+the files, and the fake libraries are sent along (CHECK_LIBRARY_ROOT), as it cannot see this test's folder.
 It goes through a whole run (questions, answers, draft, build, review with the pull request, retro, remember) and
 the ways a stage can fail: Gate 2 failing, a change outside the module, Claude Code's spending cap, an unreadable
 answer, the app not installed, the wrong Odoo version. Every result is checked against result.schema.json.
@@ -31,6 +32,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import textwrap
 import time
 import unittest
 import urllib.parse
@@ -45,7 +47,7 @@ import app      # noqa: E402
 import refs_sync  # noqa: E402
 import stages   # noqa: E402
 
-# under /work in the runner, where the Gate 2 sandbox (ODOO_CHECK_URL) can see the workspaces
+# under /work in the runner, as real workspaces are
 TMP = tempfile.mkdtemp(prefix="stages-test-", dir="/work" if os.access("/work", os.W_OK) else None)
 BIN = os.path.join(TMP, "bin")
 REMOTES = os.path.join(TMP, "remotes")
@@ -154,6 +156,11 @@ elif stage == "build":
         f"        with self.assertRaises({over}):\n            partner.x_check_credit(150)\n"))
     if mode == "bad":
         write("repo/README.md", "changed outside the module\n")
+    if mode == "plant":          # Git settings that name a program, written by the agent (or by code it ran)
+        write("./planted.sh", "#!/bin/sh\ntouch " + os.getcwd() + "/planted-ran\n")
+        os.chmod("planted.sh", 0o755)
+        with open("repo/.git/config", "a") as f:
+            f.write("[core]\n\tfsmonitor = " + os.getcwd() + "/planted.sh\n")
     if mode == "nothing":
         import shutil; shutil.rmtree(M)
     reply({"status": "done", "summary": "Built the credit limit with two tests.", "report": "- model field and check\n"}, cost=2.25)
@@ -175,6 +182,12 @@ elif stage == "retro":
                {"id": "M 3!", "statement": "Odd id", "level": "nonsense"},
                {"id": "M4", "statement": "  ", "level": "client"}]}, cost=0.33)
 '''
+
+
+def write(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text)
 
 
 def sh(*args, cwd=None):
@@ -228,7 +241,8 @@ class FakeGitHub:
     def github(self, method, path, auth, body=None, timeout=30):
         self.calls.append((method, path, body))
         if method == "GET" and "/pulls?" in path:
-            return 200, [p for p in self.pulls.values() if p["state"] == "open"]
+            branch = urllib.parse.parse_qs(path.split("?")[1])["head"][0].split(":", 1)[1]        # as GitHub filters
+            return 200, [p for p in self.pulls.values() if p["state"] == "open" and p["head"] == branch]
         if method == "POST" and path.endswith("/pulls"):
             n = len(self.pulls) + 1
             self.pulls[n] = {"number": n, "state": "open", "html_url": f"https://github.com/acme-co/acme-addons/pull/{n}", **body}
@@ -251,6 +265,7 @@ def helpers():
              "run_process", "base_env", "stage_timeout_seconds", "db_password")
     h = type("H", (), {n: (staticmethod(getattr(app, n)) if callable(getattr(app, n)) and not isinstance(getattr(app, n), type)
                            else getattr(app, n)) for n in names})
+    h.base_env = staticmethod(lambda: {**app.base_env(), "CHECK_LIBRARY_ROOT": REFS_ROOT})
     h.GITHUB_RETRY_DELAYS = (0, 0, 0)
     h.WORK_DIR = os.path.join(TMP, "work")
     h.log = staticmethod(lambda event, **f: None)
@@ -571,6 +586,18 @@ class Stages(unittest.TestCase):
         scenario()
         r = self.run_stage(request(run, "build"))       # the retry goes on from the first build's session
         self.assertIn("--resume", calls()[-1]["argv"])
+
+    def test_2a_planted_git_settings_never_run(self):
+        """A program named in the clone's Git settings by the agent does not run in the runner, and the setting is gone."""
+        run = "R-20261220-0021"
+        ws = self.prepared(run, criteria=("AC-1 under", "AC-2 over"))
+        scenario(build="plant")
+        r = self.run_stage(request(run, "build"))
+        self.assertEqual(r["status"], "done", json.dumps(r.get("checks"), indent=1) + str(r.get("error")))
+        self.assertTrue(os.path.exists(os.path.join(ws, "planted.sh")), "it was planted")
+        self.assertFalse(os.path.exists(os.path.join(ws, "planted-ran")), "the runner started the agent's program")
+        with open(os.path.join(ws, "repo", ".git", "config")) as fh:
+            self.assertNotIn("fsmonitor", fh.read())
 
     def test_3_review_fix_that_breaks_gate2_is_dropped(self):
         run = "R-20261220-0003"
@@ -996,79 +1023,133 @@ class Stages(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get("ODOO_CHECK_URL"), "no Gate 2 sandbox (ODOO_CHECK_URL)")
 class Sandbox(unittest.TestCase):
-    def post(self, body, timeout=60):
+    """The running sandboxes, with real Odoo: what a check sees, what it leaves, and which tests count."""
+    SANDBOXES = {"20.0": "ODOO_CHECK_URL", "16.0": "ODOO_CHECK_URL_16"}
+
+    def check(self, tests, name="x_probe", series="20.0", criteria="", depends=("base",), init="from . import test_it\n"):
+        """Runs all checks on a small module with this test file, the way the runner does. Returns (checks, log)."""
+        ws = tempfile.mkdtemp(dir=TMP)
+        for rel, text in {"__init__.py": "", "tests/__init__.py": init, "tests/test_it.py": tests,
+                          "__manifest__.py": repr({"name": name, "version": series + ".1.0.0", "license": "LGPL-3",
+                                                   "depends": list(depends)})}.items():
+            write(os.path.join(ws, "repo", name, rel), text)
+        write(os.path.join(ws, "ts.md"), criteria or "- AC-1 it works\n")
+        sh("git", "init", "-q", "-b", "main", os.path.join(ws, "repo"))
+        sh("git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "s",
+           cwd=os.path.join(ws, "repo"))
+        env = {**app.base_env(), "ODOO_CHECK_URL": os.environ[self.SANDBOXES[series]], "ODOO_SERIES": series}
+        p = subprocess.run([sys.executable, stages.CHECK_SCRIPT, "--repo", "repo", "--module", name, "--ts", "ts.md",
+                            "--base", "main", "--report", "gate2.log"], cwd=ws, env=env, capture_output=True, text=True)
+        self.assertTrue(p.stdout.strip(), p.stderr)
+        with open(os.path.join(ws, "gate2.log"), encoding="utf-8") as fh:
+            log = fh.read()
+        left = [d for d, _, _ in os.walk(os.path.join(ws, "repo")) if d.endswith("__pycache__")]
+        self.assertEqual(left, [], "a check leaves nothing in the workspace but its log")
+        return json.loads(p.stdout.strip().splitlines()[-1])["checks"], log
+
+    def get(self, series, path="/health", data=None):
         import urllib.error
         import urllib.request
-        req = urllib.request.Request(os.environ["ODOO_CHECK_URL"] + "/check", data=json.dumps(body).encode(),
-                                     headers={"Content-Type": "application/json"})
+        url = os.environ[self.SANDBOXES[series]] + path
         try:
-            with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=timeout) as resp:
+            with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(url, data=data, timeout=1800 if data else 60) as resp:      # a check waits its turn
                 return resp.status, json.loads(resp.read())
         except urllib.error.HTTPError as e:
             return e.code, json.loads(e.read())
 
-    def test_refuses_what_is_not_a_run_workspace(self):
-        ws = tempfile.mkdtemp(dir=TMP)
-        for body in ({"cwd": "/tmp", "argv": ["--repo", "repo", "--module", MODULE]},
-                     {"cwd": "/work/jobs", "argv": ["--repo", "repo", "--module", MODULE]},
-                     {"cwd": ws, "argv": ["--repo", "../../etc", "--module", MODULE]},
-                     {"cwd": ws, "argv": ["--report", "/run/x.log", "--module", MODULE]},
-                     {"cwd": ws, "argv": ["--repo", "repo", "--module", MODULE, "--evil"]},
-                     {"cwd": ws, "argv": "--repo repo"}):
-            code, data = self.post(body)
-            self.assertEqual(code, 400, (body, data))
+    def test_isolated(self):
+        for series in self.SANDBOXES:
+            self.assertEqual(self.get(series), (200, {"ok": True, "series": series, "isolated": True}))
+            self.assertEqual(self.get(series, "/check", b"not a copy of a run")[0], 400)
+            self.assertEqual(self.get(series, "/check", json.dumps({"cwd": "/work", "argv": []}).encode())[0], 400,
+                             "the earlier way to call it, with a path, is gone")
 
     def test_two_checks_at_once(self):
-        """Two builds checked in one sandbox at the same time do not get in each other's way (each Odoo has its ports)."""
-        def one(name):
-            ws = tempfile.mkdtemp(dir=TMP)
-            files = {"__init__.py": "", "__manifest__.py": repr({"name": name, "version": "20.0.1.0.0", "license": "LGPL-3",
-                                                                 "depends": ["web"]}),
-                     "tests/__init__.py": "from . import test_it\n",
-                     "tests/test_it.py": "import time\nfrom odoo.tests import HttpCase\n\n\nclass TestIt(HttpCase):\n"
-                                         "    def test_ac1_page(self):\n        time.sleep(8)\n"
-                                         "        self.assertEqual(self.url_open('/web/login').status_code, 200)\n"}
-            for rel, text in files.items():
-                path = os.path.join(ws, "repo", name, rel)
-                os.makedirs(os.path.dirname(path), exist_ok=True)
-                with open(path, "w") as f:
-                    f.write(text)
-            sh("git", "init", "-q", os.path.join(ws, "repo"))
-            data = self.post({"cwd": ws, "argv": ["--repo", "repo", "--module", name]}, timeout=600)[1]
-            checks = json.loads(data["stdout"].strip().splitlines()[-1])["checks"]
-            left = [d for d, _, _ in os.walk(os.path.join(ws, "repo")) if d.endswith("__pycache__")]
-            return checks["install"], checks["tests"], left
-
+        """Two builds sent to one sandbox at the same time are checked one after the other, and both get their answer."""
+        page = ("from odoo.tests import HttpCase\n\n\nclass TestIt(HttpCase):\n    def test_ac1_page(self):\n"
+                "        self.assertEqual(self.url_open('/web/login').status_code, 200)\n")
         with concurrent.futures.ThreadPoolExecutor(2) as pool:
-            found = list(pool.map(one, ("x_one", "x_two")))
-        for install, tests, _ in found:
-            self.assertTrue(install["ok"] and tests["ok"], found)
-            self.assertIn("1 of 1 passed", tests["summary"])
-        self.assertEqual([left for _, _, left in found], [[], []], "the checks leave no compiled files")
+            found = list(pool.map(lambda name: self.check(page, name, depends=("web",)), ("x_one", "x_two")))
+        for name, (checks, log) in zip(("x_one", "x_two"), found):
+            self.assertTrue(all(c["ok"] for c in checks.values()), checks)
+            self.assertIn("1 of 1 passed", checks["tests"]["summary"])
+            self.assertIn(name, log)
+            self.assertNotIn({"x_one": "x_two", "x_two": "x_one"}[name], log, "nothing of the other check")
 
-    def test_sandbox_has_no_secrets(self):
-        """Code run by the checks (the module's own code) finds no GitHub key, Claude credential or runner token."""
-        ws = tempfile.mkdtemp(dir=TMP)
-        mod = os.path.join(ws, "repo", "x_probe")
-        os.makedirs(os.path.join(mod, "tests"))
-        files = {"__init__.py": "", "__manifest__.py": repr({"name": "Probe", "version": "20.0.1.0.0", "license": "LGPL-3",
-                                                              "depends": ["base"]}),
-                 "tests/__init__.py": "from . import test_probe\n",
-                 "tests/test_probe.py": (
-                     "import os\nfrom odoo.tests import TransactionCase\n\n\nclass TestProbe(TransactionCase):\n"
-                     "    def test_probe(self):\n"
-                     "        found = [p for p in ('/run/github-app/private-key.pem', '/run/secrets/claude_credential',\n"
-                     "                 '/run/secrets/runner_token') if os.path.exists(p)]\n"
-                     "        found += [k for k in os.environ if 'CLAUDE' in k or 'ANTHROPIC' in k or k.startswith('GH_')]\n"
-                     "        self.assertEqual(found, [])\n")}
-        for rel, text in files.items():
-            with open(os.path.join(mod, rel), "w") as f:
-                f.write(text)
-        sh("git", "init", "-q", os.path.join(ws, "repo"))
-        code, data = self.post({"cwd": ws, "argv": ["--repo", "repo", "--module", "x_probe"]})
-        self.assertEqual(code, 200, data)
-        checks = json.loads(data["stdout"].strip().splitlines()[-1])["checks"]
-        self.assertTrue(checks["tests"]["ok"], checks["tests"])
+    def test_what_the_code_under_test_can_reach(self):
+        """Code run by a check finds no secret, no run, no internet; what it leaves behind is gone at the next check."""
+        first = """
+            import os, socket, subprocess
+            from odoo.tests import TransactionCase
+
+            class TestIt(TransactionCase):
+                def test_ac1_reach(self):
+                    found = [p for p in ('/run/github-app', '/run/secrets/claude_credential', '/run/secrets/runner_token',
+                                         '/work/jobs') if os.path.exists(p)]
+                    found += [p for p in os.listdir('/work')] if os.path.isdir('/work') else []
+                    found += [k for k in os.environ if 'CLAUDE' in k or 'ANTHROPIC' in k or k.startswith('GH_')]
+                    for folder in ('/runner', '/refs', '/usr/local/bin', '/etc', '/opt'):
+                        try:
+                            open(folder + '/planted', 'w').close()
+                            found.append('can write ' + folder)
+                        except OSError:
+                            pass
+                    try:
+                        socket.create_connection(('1.1.1.1', 443), timeout=3).close()
+                        found.append('internet')
+                    except OSError:
+                        pass
+                    self.assertEqual(found, [])
+                    for folder in ('/tmp', '/dev/shm', '/var/lib/odoo', '/mnt/extra-addons'):
+                        open(folder + '/left_behind', 'w').close()
+                    subprocess.Popen(['sleep', '987'], start_new_session=True)
+            """
+        second = """
+            import glob, os
+            from odoo.tests import TransactionCase
+
+            class TestIt(TransactionCase):
+                def test_ac1_clean(self):
+                    found = [f for f in ('/tmp', '/dev/shm', '/var/lib/odoo', '/mnt/extra-addons')
+                             if os.path.exists(f + '/left_behind')]
+                    for path in glob.glob('/proc/[0-9]*/cmdline'):
+                        try:
+                            with open(path, 'rb') as f:
+                                text = f.read()
+                        except OSError:
+                            continue
+                        if text.startswith(b'sleep') and b'987' in text:
+                            found.append(text)
+                    self.assertEqual(found, [])
+            """
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            def both(series):
+                return [self.check(textwrap.dedent(t), series=series) for t in (first, second)]
+            for series, results in zip(self.SANDBOXES, pool.map(both, self.SANDBOXES)):
+                for checks, log in results:
+                    self.assertTrue(checks["tests"]["ok"], (series, checks["tests"], log[-3000:]))
+
+    def test_a_criterion_needs_a_test_that_ran(self):
+        """On both Odoo versions: a skipped test, or a test file nobody imports, does not cover its criterion."""
+        head = "import unittest\nfrom odoo.tests import TransactionCase\n\n\nclass TestIt(TransactionCase):\n"
+        ran = "    def test_ac1_x(self):\n        self.assertTrue(self.env.user)\n\n"
+        skipped = "    @unittest.skip('later')\n    def test_ac2_x(self):\n        self.fail()\n"
+
+        def one(series):
+            two = "- AC-1 a\n- AC-2 b\n"
+            return (self.check(head + ran + skipped, series=series, criteria=two)[0],
+                    self.check(head + ran, series=series, init="")[0],
+                    self.check(head + ran, series=series)[0])
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            for series, (skip, unimported, good) in zip(self.SANDBOXES, pool.map(one, self.SANDBOXES)):
+                with self.subTest(series):
+                    self.assertFalse(skip["ac_tests"]["ok"], skip)
+                    self.assertIn("the tests of AC-2 did not run", skip["ac_tests"]["summary"])
+                    self.assertIn("1 skipped", skip["tests"]["summary"])
+                    self.assertFalse(unimported["ac_tests"]["ok"], unimported)
+                    self.assertFalse(unimported["tests"]["ok"], unimported)
+                    self.assertTrue(good["ac_tests"]["ok"], good)
+                    self.assertIn("a test that ran", good["ac_tests"]["summary"])
 
 
 if __name__ == "__main__":

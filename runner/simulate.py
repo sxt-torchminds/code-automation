@@ -27,9 +27,10 @@ OCA_SAMPLE_MODULE = {"partner-contact": ("partner_firstname", "AGPL-3"), "server
                      "sale-workflow": ("sale_order_type", "AGPL-3"), "web": ("web_responsive", "LGPL-3")}
 
 
-def sim_commit(repo):
+def sim_commit(name):
+    """A sample commit id, always the same for the same OCA repository or stage request."""
     import hashlib
-    return hashlib.sha1(repo.encode()).hexdigest()
+    return hashlib.sha1(name.encode()).hexdigest()
 
 
 def client_oca(request):
@@ -180,7 +181,7 @@ def build(request, outcome):
             "ac_tests": {"ok": True, "summary": "AC-1 to AC-3 each have a test"}})
         return result
     extra = received(request)
-    return {"status": "done", "branch": branch, "commit": "5e1c0de" + request["request_id"][-6:].replace("-", "0"),
+    return {"status": "done", "branch": branch, "commit": sim_commit(request["request_id"]),
             "files_changed": files, "session_id": request.get("input", {}).get("resume_session")
             or f"sim-{request['run_id']}-build",
             "summary": f"Built {module} on branch {branch}; all Gate 2 checks passed (simulated)."
@@ -204,7 +205,7 @@ def review(request, outcome, code_repo):
     if outcome == "needs_input":
         return asked("review")
     repo_page = re.sub(r"\.git$", "", code_repo)
-    return {"status": "done", "branch": f"run/{request['run_id']}",
+    return {"status": "done", "branch": f"run/{request['run_id']}", "commit": sim_commit(request["request_id"]),
             "summary": "Review passed; 2 findings fixed; pull request opened (simulated: the link opens the "
                        "repository's pull request list).",
             "pull_request": {"url": f"{repo_page}/pulls", "number": 1},

@@ -38,9 +38,9 @@ move to a supported version.
 2. **Analyse:** the agent checks the spec and asks questions; the person who submitted the run (the submitter) answers them by email.
 3. **Gate 1 (human):** the submitter approves the technical spec and acceptance criteria, asks for changes or rejects it, and confirms the category (the requester's choice, or the agent's suggestion when the requester was not sure).
 4. **Build:** failing tests first, then code until they pass.
-5. **Gate 2 (automatic):** lint, dependencies, install, tests, coverage, no core changes.
+5. **Gate 2 (automatic):** lint, dependencies, install, tests, coverage, no core changes, and a test that ran for every acceptance criterion.
 6. **Review:** a second agent reviews the change and opens a pull request.
-7. **Gate 3 (human, in GitHub):** a developer other than the submitter reviews and merges the pull request; GitHub tells n8n.
+7. **Gate 3 (human, in GitHub):** a developer other than the submitter approves the pull request in a GitHub review and merges it; GitHub tells n8n. A merge without an approval, or of another commit than Gate 2 checked, is reported to the admins at once.
 8. **Gate 4 (human):** the submitter records the UAT result and the release (can be switched off).
 9. **Retro:** as-built TS and proposed lessons.
 10. **Gate 5 (human):** the submitter keeps, edits or rejects each lesson and can add one; these go to the client's memory repo. Lessons are

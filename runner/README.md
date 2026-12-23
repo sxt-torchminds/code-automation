@@ -6,11 +6,12 @@ n8n calls it over HTTP inside Docker (`http://runner:8000`); no port is publishe
 | File | Purpose |
 |---|---|
 | `Dockerfile` | Builds the image: Odoo 20 base, the Odoo 16 source (read-only, at `/opt/odoo/16.0/odoo`, from the pinned `odoo:16.0` image), Claude Code, git, GitHub CLI, pandoc, pre-commit, coverage, plus the contract files, the stage prompts, `playbooks/` and `adapters/` |
-| `Dockerfile.gate2-16` | The Odoo 16.0 Gate 2 sandbox (service `odoo-check-16`): the pinned official `odoo:16.0` image with git, coverage and the same two check scripts |
+| `Dockerfile.gate2-16` | The Odoo 16.0 Gate 2 sandbox (service `odoo-check-16`): the pinned official `odoo:16.0` image with coverage and the same two check scripts |
 | `app.py` | Small web service, Python standard library only (endpoints below) |
 | `stages.py` | The real stages: analyse, build, review, retro (Claude Code, headless) and remember |
 | `prompts/` | Built-in instructions for each stage, used where `playbooks/<category>/` has none ([prompts/README.md](prompts/README.md)) |
-| `check_server.py` | The Gate 2 sandboxes (services `odoo-check` for 20.0, `odoo-check-16` for 16.0): run `adapters/odoo/check.py` away from every secret |
+| `check_server.py` | The Gate 2 sandboxes (services `odoo-check` for 20.0, `odoo-check-16` for 16.0): run `adapters/odoo/check.py` on a copy of the files, away from every secret and every run's workspace |
+| `git_guard.py` | The image's `git` command: refuses the options that would let the agent's read-only Git commands write a file or read outside the repository, then starts the real Git |
 | `refs_sync.py` | The shared library (service `oca-sync`): clones and updates OCA repositories per Odoo version, and Odoo Enterprise when a token is given, into the `refs` volume |
 | `simulate.py` | Sample results for test runs (request field `simulate`): no AI, no repository, no cost |
 
@@ -19,7 +20,7 @@ n8n calls it over HTTP inside Docker (`http://runner:8000`); no port is publishe
 | Call | Token | What it does |
 |---|---|---|
 | `GET /health` | no | `{"ok": true, "jobs": {"running": n, "queued": n}}`; used by the Docker healthcheck |
-| `POST /selftest` | yes | Checks Claude, the GitHub App (accepted by GitHub, where it is installed), the egress allowlist, each version's Gate 2 sandbox (`gate2_sandbox`) and Odoo source (`odoo_versions`), the test database, the stage settings, and the library per version (`oca_refs`, with Enterprise: held, not configured, or its problem) |
+| `POST /selftest` | yes | Checks Claude, the GitHub App (accepted by GitHub, where it is installed), the egress allowlist, each version's Gate 2 sandbox (`gate2_sandbox`: healthy and isolated) and Odoo source (`odoo_versions`), the test database, the stage settings, and the library per version (`oca_refs`, with Enterprise: held, not configured, or its problem) |
 | `POST /stage` | yes | Starts a stage job (`contract/request.schema.json`). Answers `202` at once |
 | `GET /jobs/<request_id>` | yes | State and result of one job, for troubleshooting |
 | `POST /clients/check` | yes | `{code_repo, memory_repo, default_branch, oca_repos?, version?, edition?}`: can the app reach both repos with the permissions runs need, is the branch there, does each OCA repository exist with a branch for the client's version (default `20.0`)? For an Enterprise client also `enterprise: {present, commit, problem}` (information, never a refusal). `200 {ok, problems, …, oca_repos}`; `503` when the app is not set up. Used by CA – clients |
@@ -27,7 +28,7 @@ n8n calls it over HTTP inside Docker (`http://runner:8000`); no port is publishe
 | `POST /refs/sync` | yes | `{repos, version?, all?, wait?, prune?, enterprise?, simulate?}`: that version's OCA library (default `20.0`) fetches or updates these repositories, and with `enterprise: true` that version's Odoo Enterprise (`all`: and every one it holds; `prune`: the list is complete, forget problems of others). `wait: false` answers `202` at once. `200` the report `{synced: {repo: {commit, changed, modules}}, problems: {repo: reason}, python_packages}`; `503` when the library service cannot be reached. Used by CA – clients, CA – code run (Gate 1) and CA – scheduler (weekly) |
 | `POST /refs/status` | yes | `{repos?, version?}`: what that version's library holds, and its Enterprise copy (commit and module count per repository, what is missing, Python packages not installed) |
 | `POST /github/verify` | yes | `{signature, body_base64}`: was this webhook delivery signed with the app's webhook secret? `200 {valid}`. Used by CA – GitHub events |
-| `POST /github/pr-status` | yes | `{repo, pull_number, branch, since, simulate?}`: the pull request now (open, merged, closed; who) and the latest change request submitted after `since` with its line comments; refused (`409`) when the pull request is not on the run branch. Used by CA – GitHub events' missed-event check |
+| `POST /github/pr-status` | yes | `{repo, pull_number, branch, since, commit?, base?, simulate?}`: the pull request now (open, merged, closed; who) and the latest change request submitted after `since` with its line comments; for a merged one also `merge_check: {ok, problems, approved_by, commit, expected}`: approved in a review by a person, on the commit that was merged, which is `commit` (the last one Gate 2 checked), into `base`, with no change request left open. Refused (`409`) when the pull request is not on the run branch. Used by CA – GitHub events (every merge, and the missed-event check) and CA – decision (Check GitHub now) |
 | `POST /github/review-comments` | yes | `{repo, pull_number, review_id, simulate?}`: the review's comments on lines of code (`pull_requests: read`, at most 50). `200 {simulated, comments:[{path, line, user, body}]}`; `422` app not installed; `503` not set up; `502` GitHub error. Used by CA – GitHub events |
 
 Token = header `X-Runner-Token` with the value of `secrets/runner_token`.
@@ -151,16 +152,28 @@ session. Review and retro start fresh. Sessions live in the `claude_data` volume
 
 Checked against the real Claude Code: reads and searches outside the workspace, writes outside `repo/`, and other
 commands were all refused. **The agent never gets a GitHub token**: the runner clones, commits, pushes and opens the
-pull request with an installation token, which reaches git through the environment, never a URL or a file. Git runs
-with hooks switched off, so a hook written into the repo never runs.
+pull request with an installation token, which reaches git through the environment, never a URL or a file.
+
+**Git and the agent's files.** Git can be told to start programs, by its settings and by hooks, so the runner never trusts
+what it finds in a clone the agent worked in: it writes the clone's settings anew before it uses it (`clean_git_settings`),
+reads no settings of the machine or a home folder, and runs with hooks and file watchers off. The memory repository is
+cloned afresh for every stage. The agent's own `git` goes through `git_guard.py`: `--output`, `--no-index`, files outside
+the repository and similar are refused, since Claude Code allows a command by its beginning only.
 
 **Gate 2** (`adapters/odoo/check.py`, a stand-in for the adapter owner's checks with the same output): manifest,
 lint (Python compiles; XML and CSV parse; manifest data files exist), install in a fresh database, the module's own
 tests, coverage of the module's code of 80% or more, no file changed outside the module, and a test for every AC-n of
-the approved spec. Installing a module runs code the agent wrote, so the checks run in the **Gate 2 sandbox** of the
-client's Odoo version (service `odoo-check`, same image, for 20.0; `odoo-check-16`, the official 16.0 image, for 16.0):
-each has no secrets but the test database's password, and no internet. The agent and the runner call it through the
-same script (`ODOO_CHECK_URL`, or `ODOO_CHECK_URL_16` for a 16.0 client). Gate 2 reports which Odoo it ran on
+the approved spec: a `test_…` function that names it in its name or docstring (AC-10 does not count for AC-1, nor does a
+comment) and that ran (not skipped, and imported in `tests/__init__.py`).
+
+Installing a module runs code the agent wrote, so the checks run in the **Gate 2 sandbox** of the client's Odoo version
+(service `odoo-check`, same image, for 20.0; `odoo-check-16`, the official 16.0 image, for 16.0). Each has no secret but
+the test database's password, no internet, a read-only file system and **no access to any run's workspace**: `check.py`
+sends it a copy of the client's repository (without `.git` and without links that lead out of it), the spec and the OCA
+list, and gets the results and the log back. A sandbox checks one build at a time; afterwards every process that is
+left is ended and every folder it could write to is emptied, so nothing passes from one client's check to the next.
+What changed outside the module is judged with Git in the runner, never by the sandbox. The self-test fails when a
+sandbox is not isolated like this. The agent and the runner call it through the same script (`ODOO_CHECK_URL`, or `ODOO_CHECK_URL_16` for a 16.0 client). Gate 2 reports which Odoo it ran on
 (`details.odoo`); the runner refuses a result from the wrong version.
 
 **Versions and editions** (`stages.py` `ODOO_VERSIONS`). The client's `version` picks the Odoo source the agent reads
@@ -221,14 +234,21 @@ it received (documents with their checksums, answers, gate feedback, the continu
 n8n sent the right input. Every simulated result carries `details.simulated: true`, "(simulated)" in its summary, and
 a sample `cost_usd`.
 
-**Tests.** Both run inside the runner, on any host. The GitHub App code, against a pretend GitHub (seconds):
+**Tests.** All run inside the runner, on any host. Gate 2's rules, the copy a sandbox gets, the agent's Git and the
+clone's settings (under a minute):
+
+    docker cp runner/tests/test_gate2.py code-automation-runner-1:/tmp/test_gate2.py
+    docker exec -e RUNNER_DIR=/runner code-automation-runner-1 python3 /tmp/test_gate2.py
+
+The GitHub App code, against a pretend GitHub (seconds):
 
     docker cp runner/tests/test_github_app.py code-automation-runner-1:/tmp/test_github_app.py
     docker exec -e RUNNER_DIR=/runner code-automation-runner-1 python3 /tmp/test_github_app.py
 
 The stages (a scripted stand-in for Claude, local git remotes, a fake OCA library and a stand-in Odoo Enterprise made of local
 git repositories, never the real ones; the Gate 2 checks are real, in the sandbox of each version: an Odoo 16.0 client
-is installed and tested on real Odoo 16; lost connections are played by a stand-in for git; about 13 minutes):
+is installed and tested on real Odoo 16; the sandboxes are probed from inside, by a module's own tests; lost connections
+are played by a stand-in for git; 20 to 30 minutes, as each sandbox checks one build at a time):
 
     docker cp runner/tests/test_stages.py code-automation-runner-1:/tmp/test_stages.py
     docker exec -e RUNNER_DIR=/runner code-automation-runner-1 python3 /tmp/test_stages.py

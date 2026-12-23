@@ -62,6 +62,8 @@ RUN mkdir -p /home/runner/.claude /work /refs \
  && chown -R odoo:odoo /home/runner /work /refs
 COPY contract/request.schema.json contract/result.schema.json /runner/contract/
 COPY runner/app.py runner/simulate.py runner/stages.py runner/check_server.py runner/refs_sync.py /runner/
+# The image's "git" checks the options of the agent's read-only commands, then starts the real one (/usr/bin/git)
+COPY --chmod=755 runner/git_guard.py /usr/local/bin/git
 COPY runner/prompts/ /runner/prompts/
 COPY adapters/ /runner/adapters/
 COPY playbooks/ /runner/playbooks/

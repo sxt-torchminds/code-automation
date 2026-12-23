@@ -700,14 +700,63 @@ def read_review_comments(repo, number, review, token):
             for c in data[:MAX_REVIEW_COMMENTS]]
 
 
-PR_STATES = ("open", "merged", "closed", "changes_requested")
+PR_STATES = ("open", "merged", "closed", "changes_requested", "merged_unverified")
+COMMIT_ID = re.compile(r"^[0-9a-f]{7,64}$")
+
+
+def merge_check(pr, reviews, expected, base):
+    """Whether a merged pull request is what the framework approved: the commit Gate 2 checked, merged into the run's base
+    branch, with an approving review of that very commit by a person. GitHub Free cannot enforce this on a private
+    repository, so it is checked afterwards. Returns {"ok", "problems": [...], "approved_by", "commit", "expected"}.
+
+    A person's latest approval or change request counts. The pull request is the app's own, so whoever approves it is
+    not its author; that the reviewer is not the requester cannot be seen (GitHub knows logins, the run knows emails)."""
+    head = str((pr.get("head") or {}).get("sha") or "")
+    into = str((pr.get("base") or {}).get("ref") or "")
+    latest = {}
+    for r in reviews:
+        user, state = r.get("user") or {}, str(r.get("state")).upper()
+        if state in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED") and user.get("login") and user.get("type") != "Bot":
+            latest[user["login"]] = (state, str(r.get("commit_id") or ""))        # GitHub lists them oldest first
+    approved = sorted(u for u, (state, commit) in latest.items() if state == "APPROVED" and commit == head)
+    earlier = sorted(u for u, (state, commit) in latest.items() if state == "APPROVED" and commit != head)
+    against = sorted(u for u, (state, _) in latest.items() if state == "CHANGES_REQUESTED")
+    problems = []
+    if not expected:
+        problems.append("the run has no record of the commit that Gate 2 checked, so the merged commit could not be compared")
+    elif not head.startswith(expected):
+        problems.append(f"the merged commit {head[:12] or '(unknown)'} is not the commit Gate 2 checked ({expected[:12]}): "
+                        "the branch was changed after the checks")
+    if base and into != base:
+        problems.append(f"it was merged into {into or '(unknown)'}, not into the run's base branch {base}")
+    if against:
+        problems.append(f"it was merged although {', '.join(against)} had requested changes")
+    if not approved:
+        problems.append(f"{', '.join(earlier)} approved an earlier commit, not the one that was merged" if earlier
+                        else "nobody approved it in a GitHub review")
+    return {"ok": not problems, "problems": problems, "approved_by": approved, "commit": head, "expected": expected}
+
+
+def read_reviews(repo, number, token):
+    """Every review of a pull request, oldest first (GitHub gives them in pages of 100)."""
+    found = []
+    for page in range(1, 11):
+        status, data = github("GET", f"/repos/{repo}/pulls/{number}/reviews?per_page=100&page={page}", auth=token)
+        if status != 200 or not isinstance(data, list):
+            raise GitHubError(f"GitHub answered HTTP {status} for the reviews of pull request {number}")
+        found += data
+        if len(data) < 100:
+            break
+    return found
 
 
 def pr_status(body):
     """POST /github/pr-status: where a run's pull request stands on GitHub now. CA – GitHub events asks this for
     every run waiting at Gate 3, so a webhook delivery that never arrived (n8n or the tunnel down, a GitHub outage)
     does not leave the run waiting until its gate expires. 'since' is when the gate opened: only a review submitted
-    after it counts. The pull request must be on the run's branch. 'simulate' (tests) names the answer."""
+    after it counts. The pull request must be on the run's branch. A merged one also gets "merge_check" (see
+    merge_check): was it approved, and is it the commit Gate 2 checked ('commit') on the run's 'base' branch.
+    'simulate' (tests) names the answer."""
     repo, number, branch, since = body.get("repo"), body.get("pull_number"), body.get("branch"), body.get("since")
     errors = []
     if not (isinstance(repo, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}", repo)):
@@ -722,14 +771,26 @@ def pr_status(body):
             raise ValueError
     except ValueError:
         errors.append("$.since: must be an ISO 8601 time with a time zone")
+    commit, base = body.get("commit") or "", body.get("base") or ""
+    if not (isinstance(commit, str) and (not commit or COMMIT_ID.match(commit))):
+        errors.append("$.commit: must be the commit Gate 2 checked")
+    if not (isinstance(base, str) and (not base or BRANCH_NAME.match(base))):
+        errors.append("$.base: must be the run's base branch")
     simulate = body.get("simulate")
     if simulate not in (None, False) and simulate not in PR_STATES:
         errors.append(f"$.simulate: must be one of {', '.join(PR_STATES)}")
     if errors:
         return 400, {"error": "request breaks the contract", "details": errors}
     if simulate:
-        answer = {"simulated": True, "state": "merged" if simulate == "merged" else "closed" if simulate == "closed" else "open",
-                  "by": "dev-c" if simulate in ("merged", "closed", "changes_requested") else "", "review": None}
+        merged = simulate in ("merged", "merged_unverified")
+        answer = {"simulated": True, "state": "merged" if merged else "closed" if simulate == "closed" else "open",
+                  "by": "dev-c" if merged or simulate in ("closed", "changes_requested") else "", "review": None}
+        if merged:
+            commit, other = commit or "0" * 40, "f" * 40
+            head = commit if simulate == "merged" else other
+            answer["merge_check"] = merge_check(
+                {"head": {"sha": head}, "base": {"ref": base}},
+                [{"state": "APPROVED", "commit_id": head, "user": {"login": "dev-d"}}] if simulate == "merged" else [], commit, base)
         if simulate == "changes_requested":
             answer["review"] = {"id": 9002, "user": "dev-c", "submitted_at": now_iso(),
                                 "body": "Please handle a customer without a credit limit (simulated, found by the check).",
@@ -748,13 +809,13 @@ def pr_status(body):
             return 409, {"error": f"Pull request {number} is on branch {(pr.get('head') or {}).get('ref')}, not {branch}."}
         answer = {"simulated": False, "state": "open", "by": "", "review": None}
         if pr.get("merged"):
-            answer.update(state="merged", by=str((pr.get("merged_by") or {}).get("login") or ""), at=pr.get("merged_at"))
+            answer.update(state="merged", by=str((pr.get("merged_by") or {}).get("login") or ""), at=pr.get("merged_at"),
+                          merge_check=merge_check(pr, read_reviews(repo, number, token), commit, base))
         elif pr.get("state") == "closed":
             answer.update(state="closed", at=pr.get("closed_at"))
         else:
-            status, reviews = github("GET", f"/repos/{repo}/pulls/{number}/reviews?per_page=100", auth=token)
-            if status != 200 or not isinstance(reviews, list):
-                return 502, {"error": f"GitHub answered HTTP {status} for the reviews of pull request {number}"}
+            reviews = read_reviews(repo, number, token)
+
             def submitted(r):
                 try:
                     return datetime.fromisoformat(str(r.get("submitted_at")).replace("Z", "+00:00"))
@@ -772,7 +833,9 @@ def pr_status(body):
     except GitHubError as e:
         return 502, {"error": str(e)}
     log("pr_status_read", repo=repo, pull_number=number, state=answer["state"],
-        changes_requested=bool(answer["review"]))
+        changes_requested=bool(answer["review"]),
+        **({"merge_ok": answer["merge_check"]["ok"], "merge_problems": answer["merge_check"]["problems"]}
+           if answer.get("merge_check") else {}))
     return 200, answer
 
 
@@ -837,7 +900,8 @@ def check_database():
 
 
 def check_sandbox():
-    """Each Odoo version's Gate 2 sandbox answers: builds are installed and tested there, never in the runner."""
+    """Each Odoo version's Gate 2 sandbox answers and is isolated: builds are installed and tested there, never in the
+    runner, on a copy of their files, with no run's workspace in reach and a clean slate after each check."""
     result, problems = {}, []
     for series, odoo in stages.ODOO_VERSIONS.items():
         url = os.environ.get(odoo["check_url_env"])
@@ -848,10 +912,15 @@ def check_sandbox():
         try:
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
             with opener.open(url.rstrip("/") + "/health", timeout=10) as resp:
-                ok = json.loads(resp.read()).get("ok") is True
-            result[series] = url if ok else f"{url} (not healthy)"
+                health = json.loads(resp.read())
+            ok, isolated = health.get("ok") is True, health.get("isolated") is True
+            result[series] = url if ok and isolated else f"{url} ({'not isolated' if ok else 'not healthy'})"
             if not ok:
                 problems.append(f"the Odoo {series} sandbox ({url}) is not healthy")
+            elif not isolated:
+                problems.append(f"the Odoo {series} sandbox ({url}) is not isolated: it must run as docker-compose.yml "
+                                "defines it (CHECK_DEDICATED_CONTAINER set, the work volume not mounted). Update the "
+                                "stack: docker compose up -d --build")
         except Exception as e:
             result[series] = f"{url} (unreachable)"
             problems.append(f"the Odoo {series} sandbox ({url}) cannot be reached: {str(e)[:150]}")

@@ -45,7 +45,7 @@
     "commit": {
       "type": ["string", "null"],
       "maxLength": 64,
-      "description": "Last commit the stage made (build: on the run branch; remember: in the memory repo)."
+      "description": "Last commit the stage made, on the run branch (build; review: with the reviewer's fixes) or in the memory repo (remember). Gate 3 compares the last one Gate 2 checked with the commit that was merged."
     },
     "files_changed": {
       "type": "array",

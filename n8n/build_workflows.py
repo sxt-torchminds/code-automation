@@ -264,6 +264,8 @@ const dataTable = (head, rows) => `<table role="presentation" cellpadding="0" ce
   + `<tr>${head.map((h) => `<th style="text-align:left;padding:8px 10px;background:${C.bg};color:${C.muted};font-weight:600;border-bottom:1px solid ${C.line}">${esc(h)}</th>`).join('')}</tr>`
   + rows.map((r) => `<tr>${r.map((c) => `<td style="padding:8px 10px;border-bottom:1px solid ${C.line};vertical-align:top;color:${C.ink}">${c}</td>`).join('')}</tr>`).join('') + '</table>';
 const callout = (html, fg, bg) => `<div style="padding:12px 14px;border-radius:8px;background:${bg};color:${fg};font-size:14px;margin:0 0 16px">${html}</div>`;
+// What is wrong with a merge, for the Gate 4 page, the confirmation page and the admins' email (merge_check, see githubOutcome).
+const mergeProblems = (m) => callout(`<strong>The merge could not be verified.</strong><ul style="margin:6px 0 0;padding-left:20px">${m.problems.map((p) => `<li>${esc(cap(p))}</li>`).join('')}</ul>`, C.bad, C.bad_soft);
 const button = (href, label) => `<a href="${esc(href)}" style="display:inline-block;background:${C.accent};color:#ffffff;text-decoration:none;font-weight:600;font-size:15px;padding:12px 22px;border-radius:8px">${esc(label)}</a>`;
 const link = (href, label) => `<a href="${esc(href)}" style="color:${C.accent}">${esc(label ?? href)}</a>`;
 const cap = (t) => String(t ?? '').replace(/^./, (c) => c.toUpperCase());
@@ -824,7 +826,7 @@ const gatePage = JSON.parse(row.gate_page);
 return [{ json: { code: 200, html: pageHtml({ kicker: gatePage.kicker, title: gatePage.title, intro: gatePage.intro, run: row,
   contentHtml: gatePage.content_html, formHtml: decisionForm(q, gatePage) }) } }];
 """)
-    code(wf, "Check the answer", (480, 380), onError="continueErrorOutput", lib=True, js=PAGE_JS + r"""
+    code(wf, "Check the answer", (480, 380), onError="continueErrorOutput", lib=True, js=PAGE_JS + GITHUB_OUTCOME_JS + r"""
 const b = $('Decision link').first().json.body ?? {};
 const row = $input.first().json;
 if (!linkValid(row, b)) return [{ json: { ok: false, ...(expiredRun(row, b) ? expiredPage() : invalidPage()) } }];
@@ -839,7 +841,7 @@ if (gatePage.github_check) {
     resume: String(row.resume_url).replace(/^https?:\/\/[^/]+/, 'http://127.0.0.1:5678'),
     ask: { repo: String(row.code_repo ?? '').replace(/^https:\/\/github\.com\//, '').replace(/\.git$/, ''),
       pull_number: Number(String(row.pr_url ?? '').match(/\/pull\/(\d+)/)?.[1]) || (row.mode === 'live' ? 0 : 1),
-      branch: `run/${row.run_id}`, since: since.isValid ? since.toUTC().toISO() : '',
+      branch: `run/${row.run_id}`, since: since.isValid ? since.toUTC().toISO() : '', ...mergeFacts(row),
       ...(row.mode === 'live' ? {} : { simulate: String(b.simulate || 'open') }) } } }];
 }
 const val = (k) => String(b[k] ?? '').trim();
@@ -926,12 +928,12 @@ if (g.error || !g.state) {
   const why = typeof g.error === 'string' ? g.error : (g.error?.message ?? g.message ?? 'no answer');
   return again(callout(`GitHub could not be asked just now (${esc(String(why).slice(0, 300))}). Nothing was recorded. Try again in a few minutes; the run also checks GitHub by itself every 10 minutes.`, C.bad, C.bad_soft));
 }
-const { outcome, actor, comment, lines, label } = githubOutcome(g);
+const { outcome, actor, comment, lines, label, merge_check, note } = githubOutcome(g);
 if (!outcome) return again(callout(`GitHub says ${pr} is still open, with no change request since the gate opened. Nothing was recorded. Merge it, request changes or close it on GitHub, then press Check GitHub now again.`, C.warn, C.warn_soft));
 const by = actor || 'unknown';
 const answer = { gate: 'gate3', outcome, comment, actor: actor ? `${actor} (GitHub)` : 'GitHub', source: 'github (checked from the decision page)',
-  decided_at: $now.toISO(), label, line_comments: g.review ? lines : null,
-  record: `${label} ${$now.toFormat('yyyy-MM-dd HH:mm')} by ${by} on GitHub, confirmed with Check GitHub now by ${gatePage.recipient}`
+  decided_at: $now.toISO(), label, line_comments: g.review ? lines : null, ...(merge_check ? { merge_check } : {}),
+  record: `${label} ${$now.toFormat('yyyy-MM-dd HH:mm')} by ${by} on GitHub, confirmed with Check GitHub now by ${gatePage.recipient}` + note
     + (lines ? ` (+${lines} line comment${lines === 1 ? '' : 's'})` : '') + (comment ? ': ' + comment.split('\n')[0].slice(0, 300) : '') };
 const closes = outcome === 'Closed without merging';
 return [{ json: { ok: true, answer, gate: 'gate3', run_id: s.run_id, token: s.token, resume: s.resume,
@@ -939,7 +941,8 @@ return [{ json: { ok: true, answer, gate: 'gate3', run_id: s.run_id, token: s.to
     intro: `${esc(cap(pr))} was ${esc(label)} on GitHub by ${esc(by)}.<br>`
       + (closes ? 'The run is closed. The person who started it and the admins get an email. You can close this page.'
         : outcome === 'Changes requested' ? 'The agent now works on the requested changes. The next email arrives when it needs you again. You can close this page.'
-        : 'The run continues on its own. The next email arrives when it needs you again. You can close this page.'), run: row }) } } }];
+        : 'The run continues on its own. The next email arrives when it needs you again. You can close this page.'), run: row,
+    contentHtml: merge_check && !merge_check.ok ? mergeProblems(merge_check) : '' }) } } }];
 """)
     if_true(wf, "Answer valid?", (720, 380), "={{ $json.ok }}")
     wf.add("Resume the run", "n8n-nodes-base.httpRequest", 4.2, {
@@ -1219,7 +1222,16 @@ if (inp.kind === 'start') {
       else throw new Error(`Unknown Gate 1 decision ${a.decision}`);
     }
     else if (g === 'gate3') {
-      if (a.outcome === 'Merged') next = run.gate4_enabled ? toGate('gate4', { stage: 'review', pr_url: inp.ctx.pr_url, summary: 'Merged; waiting for UAT and release sign-off.' }) : toStage('retro', 'Gate 3 merged');
+      if (a.outcome === 'Merged') {
+        // What GitHub shows about the merge (githubOutcome). A merge cannot be taken back here, so the run goes on, but
+        // a merge nobody approved, or of another commit than Gate 2 checked, is recorded and reported, never silent.
+        if (a.merge_check?.ok === false) ev('merge not verified', { gate: g, stage: 'review', outcome: 'needs attention', actor: a.actor ?? '',
+          detail: a.merge_check.problems.join('; ') });
+        else if (a.merge_check) ev('merge verified', { gate: g, stage: 'review', outcome: 'ok', actor: a.actor ?? '',
+          detail: `Approved by ${a.merge_check.approved_by.join(', ')}; merged commit ${String(a.merge_check.commit).slice(0, 12)} is the one Gate 2 checked.` });
+        next = run.gate4_enabled ? toGate('gate4', { stage: 'review', pr_url: inp.ctx.pr_url, merge_check: a.merge_check ?? null,
+          summary: 'Merged; waiting for UAT and release sign-off.' }) : toStage('retro', 'Gate 3 merged');
+      }
       else if (a.outcome === 'Changes requested') next = toStage('build', 'Gate 3 changes requested');
       else next = toFinish('closed', { gate: 'gate3', reason: a.comment || 'The pull request was closed without merging.' });
     } else if (g === 'gate4') next = a.outcome === 'Released' ? toStage('retro', 'Gate 4 released') : toStage('build', 'Gate 4 UAT failed');
@@ -1263,7 +1275,10 @@ const row = {
   rounds_analyse: rounds('analyse'), rounds_build: rounds('build'),
   gate1: gateHist('gate1'), gate3: gateHist('gate3'), gate4: gateHist('gate4'), gate5: gateHist('gate5'),
   gate2: lastBuild ? `${lastBuild.status === 'done' && Object.values(lastBuild.checks).every((c) => c.ok) ? 'passed' : 'failed'} ${DateTime.fromISO(builds.at(-1).at).toFormat('yyyy-MM-dd HH:mm')}: ${checksText(lastBuild.checks)}` : '',
-  branch: latest('branch'), pr_url: reviewDone?.pull_request?.url ?? '', commit: doneOf('build')?.commit ?? '',
+  branch: latest('branch'), pr_url: reviewDone?.pull_request?.url ?? '',
+  // the commit Gate 2 checked last: the build's, then the review's (which adds the reviewer's fixes). Gate 3 compares it
+  // with the commit that was merged.
+  commit: results.filter((r) => ['build', 'review'].includes(r.stage) && r.body?.status === 'done' && r.body.commit).at(-1)?.body.commit ?? '',
   session_id: latest('session_id'),
   summary: String(next.reason ?? next.gate_ctx?.summary ?? results.at(-1)?.body?.summary ?? '').slice(0, 4000),
   cost_usd: spent(), cost_limit_usd: limitNow(),
@@ -1350,7 +1365,7 @@ if (gate === 'questions') {
   const viaGitHub = ctx.source === 'github';
   page = { kicker: 'Gate 3 · pull request', title: viaGitHub ? 'The pull request is ready for peer review' : 'Review and merge the pull request',
     intro: viaGitHub
-      ? 'A developer other than the requester reviews the pull request and merges it in GitHub (or requests changes, or closes it there). The run continues by itself when GitHub reports it, at the latest within about 10 minutes. To continue at once, press <strong>Check GitHub now</strong>: it reads the pull request on GitHub, and only what GitHub confirms is recorded.'
+      ? 'A developer other than the requester reviews the pull request in GitHub: <strong>Approve</strong> in a review, then merge (or request changes, or close it there). A merge without an approving review, or with commits added after the checks, is reported to the admins. The run continues by itself when GitHub reports it, at the latest within about 10 minutes. To continue at once, press <strong>Check GitHub now</strong>: it reads the pull request on GitHub, and only what GitHub confirms is recorded.'
       : 'Review the change, then record what happened: merged, changes requested, or closed.',
     content_html: callout(md(ctx.summary), C.accent, C.accent_soft)
       + factsTable([['Pull request', prLink], ['Branch', `<code>${esc(ctx.branch)}</code>`]])
@@ -1368,7 +1383,10 @@ if (gate === 'questions') {
 } else if (gate === 'gate4') {
   page = { kicker: 'Gate 4 · release', title: 'Record the UAT result and the release',
     intro: 'The pull request is merged. Once the client has tested it (UAT), record the result: released to production, or UAT failed with what must change.',
-    content_html: factsTable([['Pull request', prLink]]),
+    content_html: (ctx.merge_check && !ctx.merge_check.ok ? mergeProblems(ctx.merge_check) : '')
+      + factsTable([['Pull request', prLink],
+        ...(ctx.merge_check?.approved_by?.length ? [['Approved by', esc(ctx.merge_check.approved_by.join(', '))]] : []),
+        ...(ctx.merge_check?.commit ? [['Merged commit', `<code>${esc(ctx.merge_check.commit.slice(0, 12))}</code>`]] : [])]),
     fields: [{ name: 'outcome', type: 'radio', label: 'Outcome', options: ['Released', 'UAT failed'], required: true },
       { name: 'defects', type: 'number', label: 'Defects found in UAT', required: true, value: '0', hint: 'Counts toward the framework metric "Defects found in UAT".' },
       { name: 'comment', type: 'textarea', label: 'Comment', placeholder: 'What failed in UAT? (required when UAT failed)', required_if: { field: 'outcome', values: ['UAT failed'] },
@@ -1454,7 +1472,9 @@ const { decisions, results } = history();
 // Every decision in time order, the automatic Gate 2 included.
 const entries = [
   ...decisions.map((d) => ({ gate: d.gate, at: d.answer?.decided_at ?? d.at, label: d.answer?.label ?? 'expired', by: d.answer?.actor ?? '',
-    comment: [d.answer?.comment || d.answer?.answers || '', d.answer?.defects ? `UAT defects: ${d.answer.defects}` : ''].filter(Boolean).join(' · ') })),
+    comment: [d.answer?.comment || d.answer?.answers || '',
+      d.answer?.merge_check ? (d.answer.merge_check.ok ? `Approved by ${d.answer.merge_check.approved_by.join(', ')}` : `Not verified: ${d.answer.merge_check.problems.join('; ')}`) : '',
+      d.answer?.defects ? `UAT defects: ${d.answer.defects}` : ''].filter(Boolean).join(' · ') })),
   ...results.filter((r) => r.stage === 'build' && r.body?.checks).map((r) => {
     const failing = Object.entries(r.body.checks).filter(([, c]) => !c.ok).map(([n]) => n.replace(/_/g, ' '));
     return { gate: 'gate2', at: r.at, label: r.body.status === 'done' && !failing.length ? 'passed' : 'failed', by: 'automatic checks',
@@ -1534,7 +1554,7 @@ if (notice === 'started') {
   n = { kicker: 'Run started', title: 'Your run has started',
     intro: 'The agent is analysing the specification. You get an email whenever the run needs your decision, and one when it ends.',
     body: factsTable([['Repository', `<code>${esc(String(run.code_repo).replace(/^https:\/\/github\.com\/|\.git$/g, ''))}</code>`], ['Base branch', `<code>${esc(run.base_branch)}</code>`], ['Decisions by', esc(run.approver)]]) + '<div style="height:12px"></div>' + docsTable
-      + `<div style="font-weight:600;margin:16px 0 8px">What happens next</div><ol style="margin:0;padding-left:22px"><li>Analyse: questions if needed, then a technical spec draft</li><li>Gate 1: you approve the spec, ask for changes or reject it</li><li>Build: tests first, then code; Gate 2 checks it automatically</li><li>Review, then Gate 3: a developer other than you reviews and merges the pull request</li>${run.gate4_enabled ? '<li>Gate 4: you record the UAT result and the release</li>' : ''}<li>Retro, then Gate 5: you keep, edit or reject the lessons</li></ol>` };
+      + `<div style="font-weight:600;margin:16px 0 8px">What happens next</div><ol style="margin:0;padding-left:22px"><li>Analyse: questions if needed, then a technical spec draft</li><li>Gate 1: you approve the spec, ask for changes or reject it</li><li>Build: tests first, then code; Gate 2 checks it automatically</li><li>Review, then Gate 3: a developer other than you approves the pull request in a GitHub review and merges it</li>${run.gate4_enabled ? '<li>Gate 4: you record the UAT result and the release</li>' : ''}<li>Retro, then Gate 5: you keep, edit or reject the lessons</li></ol>` };
 } else if (notice === 'rejected') {
   n = { kicker: 'Run not started', title: 'The run could not start',
     intro: 'The request was incomplete, so nothing was sent to the agent. Fix the points below and submit the form again.',
@@ -2244,6 +2264,14 @@ return [{{ json: {{ client: {RUN}.client, oca_repos: [...new Set([...have, ...ad
     email(wf, "Email the admins about OCA", (6460, YG + 200), "={{ $json.to }}", "={{ $json.subject }}",
           "={{ $json.html }}", f"={{{{ {RUN}.sender }}}}", onError="continueRegularOutput",
           notes="If the email cannot be sent, the run goes on: the change is in ca_clients and the run's history.")
+    if_true(wf, "Merge verified?", (5260, YG + 440), "={{ $json.gate !== 'gate3' || $json.answer?.merge_check?.ok !== false }}",
+            notes="Gate 3 on GitHub: was the merged commit approved in a review, and is it the one Gate 2 checked? If not, "
+                  "the admins get an email at once, the Gate 4 page says so, and the run's record keeps it.")
+    code(wf, "Merge warning email", (5500, YG + 440), MERGE_WARNING_JS, lib=True)
+    email(wf, "Email the merge warning", (5740, YG + 440), "={{ $json.to }}", "={{ $json.subject }}", "={{ $json.html }}",
+          f"={{{{ {RUN}.sender }}}}", onError="continueRegularOutput",
+          notes="If the email cannot be sent, the run goes on: the warning is on the Gate 4 page and in the run's history.")
+    code(wf, "Back to the run after the warning", (5980, YG + 440), "return [{ json: $('Decision received').last().json }];")
     wf.link("Route", "Compose the gate", 1)
     wf.chain("Compose the gate", "Draft to Drive?")
     wf.link("Draft to Drive?", "Draft document", 0)
@@ -2265,7 +2293,10 @@ return [{{ json: {{ client: {RUN}.client, oca_repos: [...new Set([...have, ...ad
     wf.link("Memory decided?", "Memory decisions", 0)
     wf.link("Memory decided?", "OCA added at Gate 1?", 1)
     wf.link("OCA added at Gate 1?", "Read the client OCA list", 0)
-    wf.link("OCA added at Gate 1?", "Next step", 1)
+    wf.link("OCA added at Gate 1?", "Merge verified?", 1)
+    wf.link("Merge verified?", "Next step", 0)
+    wf.link("Merge verified?", "Merge warning email", 1)
+    wf.chain("Merge warning email", "Email the merge warning", "Back to the run after the warning", "Next step")
     wf.chain("Read the client OCA list", "Add the approved OCA repositories", "Save the client OCA list",
              "Read the admins", "OCA change email", "Email the admins about OCA",
              "Fetch the added OCA repositories", "Back to the run after OCA", "Next step")
@@ -2287,9 +2318,10 @@ def build_github(target):
         "wrongly signed deliveries are refused with 401 before anything is read.\n"
         "2. The repo must be a client's code repo in ca_clients and the branch a run branch (run/R-…).\n"
         "3. Merged, changes requested or closed decides Gate 3 of a run waiting there; anything else is ignored "
-        "(and logged when it names a run).\n\n"
+        "(and logged when it names a run). A merge is first checked with GitHub: approved in a review, and the commit "
+        "Gate 2 checked. If not, the run goes on but the admins are told.\n\n"
         "Laptop: GitHub reaches this address only through a tunnel; the automated tests send signed deliveries."),
-        width=640, height=300)
+        width=640, height=330)
     webhook(wf, "GitHub", (0, 120), GITHUB_PATH, "POST", "responseNode", options={"rawBody": True},
             notes="The GitHub App's webhook URL: <n8n address>/webhook/" + GITHUB_PATH + ". No n8n credential: "
                   "GitHub proves each delivery with its signature, which the next nodes check.")
@@ -2330,7 +2362,7 @@ const pr = p.pull_request ?? {};
 const branch = pr.head?.ref ?? '';
 const m = branch.match(/^run\/(R-[0-9]{8}-[0-9]+)$/);
 const out = { event, action: p.action ?? '', delivery: d.delivery, repo: fullName, client: client ?? '', branch, run_id: m?.[1] ?? '',
-  pr_url: pr.html_url ?? '', pull_number: Number(pr.number) || 0, review_id: Number(p.review?.id) || 0,
+  pr_url: pr.html_url ?? '', head_sha: String(pr.head?.sha ?? ''), pull_number: Number(pr.number) || 0, review_id: Number(p.review?.id) || 0,
   relevant: false, reason: '', outcome: '', comment: '', actor: '' };
 if (event === 'ping') out.reason = 'ping: GitHub checked the webhook address';
 else if (!client) out.reason = `repository ${fullName || '(none)'} is not the code repo of a client in ca_clients`;
@@ -2349,7 +2381,7 @@ return [{ json: out }];
 """)
     if_true(wf, "Decides Gate 3?", (1440, 40), "={{ $json.relevant }}")
     runs_get(wf, "Find the run", (1680, -40), "run_id", "={{ $json.run_id }}")
-    code(wf, "Check the run", (1920, -40), r"""
+    code(wf, "Check the run", (1920, -40), GITHUB_OUTCOME_JS + r"""
 const e = $('Read the event').first().json;
 const row = $input.first().json;
 const PAST = { Merged: 'merged', 'Changes requested': 'changes requested', 'Closed without merging': 'closed without merging' };
@@ -2358,7 +2390,14 @@ if (!row?.run_id) reason = `run ${e.run_id} not found`;
 else if (row.client !== e.client) reason = `run ${e.run_id} belongs to client ${row.client}, not to ${e.client}`;
 else if (row.pending_gate !== 'gate3') reason = `run ${e.run_id} is not waiting at Gate 3 (status: ${row.status})`;
 const label = PAST[e.outcome];
-return [{ json: { ok: !reason, reason, run_id: e.run_id,
+// A merge is checked with the runner before it decides anything: approved in a review, and the commit Gate 2 checked.
+// Test runs: the event's commit says which answer is simulated.
+const since = DateTime.fromISO(String(row?.pending_since));
+const facts = mergeFacts(row ?? {});
+return [{ json: { ok: !reason, reason, run_id: e.run_id, merged: e.outcome === 'Merged',
+  merge_request: { repo: e.repo, pull_number: e.pull_number || Number(e.pr_url.match(/\/pull\/(\d+)/)?.[1]) || 0, branch: e.branch,
+    since: since.isValid ? since.toUTC().toISO() : '', ...facts,
+    ...(row?.mode === 'live' ? {} : { simulate: e.head_sha && e.head_sha !== facts.commit ? 'merged_unverified' : 'merged' }) },
   line_comments: e.outcome === 'Changes requested' && e.pull_number > 0 && e.review_id > 0,
   comments_request: { repo: e.repo, pull_number: e.pull_number, review_id: e.review_id, simulate: row?.mode !== 'live' },
   resume: String(row?.resume_url ?? '').replace(/^https?:\/\/[^/]+/, 'http://127.0.0.1:5678'),
@@ -2391,25 +2430,46 @@ if (list && list.length) {
 }
 return [{ json: { ...c, answer: { ...c.answer, comment: comment.slice(0, 12000), record, line_comments: list ? list.length : null } } }];
 """)
+    if_true(wf, "Merged?", (2640, -120), "={{ $json.merged }}")
+    wf.add("Check the merge", "n8n-nodes-base.httpRequest", 4.2, {
+        "method": "POST", "url": f"{RUNNER}/github/pr-status", "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth", "sendBody": True, "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.merge_request) }}", "options": {"timeout": 30000}}, (2880, -100),
+        credentials=CODE_RUNNER, retryOnFail=True, maxTries=2, waitBetweenTries=2000, onError="continueErrorOutput",
+        notes="The event says merged; the runner reads from GitHub who approved it and whether the merged commit is the one "
+              "Gate 2 checked. When GitHub cannot be asked, nothing is decided: the 10-minute check asks again.")
+    code(wf, "Add the merge check", (3120, -160), GITHUB_OUTCOME_JS + r"""
+const c = $('Check the run').first().json, g = $input.first().json;
+const { outcome, merge_check, note } = githubOutcome(g);
+if (outcome !== 'Merged') throw new Error(`GitHub now says the pull request is ${g.state ?? 'unknown'}, not merged`);
+return [{ json: { ...c, answer: { ...c.answer, merge_check, record: c.answer.record + note } } }];
+""", onError="continueErrorOutput")
     wf.add("Resume the run", "n8n-nodes-base.httpRequest", 4.2, {
         "method": "POST", "url": "={{ $json.resume }}", "authentication": "genericCredentialType",
         "genericAuthType": "httpHeaderAuth", "sendBody": True, "specifyBody": "json",
-        "jsonBody": "={{ JSON.stringify($json.answer) }}", "options": {"timeout": 20000}}, (3120, -120),
+        "jsonBody": "={{ JSON.stringify($json.answer) }}", "options": {"timeout": 20000}}, (3600, -120),
         credentials=GATE_DECISION, onError="continueErrorOutput")
-    code(wf, "Resumed", (3360, -180), "return [{ json: { result: 'resumed', run_id: $('Check the run').first().json.run_id, outcome: $('Check the run').first().json.answer.outcome } }];")
-    code(wf, "Not resumed", (3360, -40), "return [{ json: { result: 'ignored', run_id: $('Check the run').first().json.run_id, reason: 'the run did not accept the event (no longer waiting)' } }];")
+    code(wf, "Resumed", (3840, -180), "return [{ json: { result: 'resumed', run_id: $('Check the run').first().json.run_id, outcome: $('Check the run').first().json.answer.outcome } }];")
+    code(wf, "Not resumed", (3840, -40), "return [{ json: { result: 'ignored', run_id: $('Check the run').first().json.run_id, reason: 'the run did not accept the event (no longer waiting)' } }];")
     code(wf, "Ignored", (2400, 80), """
 const e = $('Read the event').first().json;
 const c = $('Check the run').isExecuted ? $('Check the run').first().json : null;
+// A merge that could not be checked with GitHub just now: the run keeps waiting, and the 10-minute check decides it.
+if (c?.ok) {
+  const j = $input.first().json, err = typeof j.error === 'string' ? j.error : (j.error?.message ?? j.message ?? 'no answer');
+  return [{ json: { result: 'waiting', run_id: e.run_id,
+    reason: `The pull request is merged, but GitHub could not be asked who approved it (${String(err).slice(0, 300)}). The 10-minute check decides Gate 3.` } }];
+}
 return [{ json: { result: 'ignored', run_id: e.run_id, reason: c?.reason || e.reason } }];
 """)
     if_true(wf, "Names a run?", (2640, 80), "={{ !!$json.run_id }}")
     insert(wf, "Log the ignored event", (2880, 160), "ca_run_events", {
-        "run_id": "={{ $json.run_id }}", "at": "={{ $now.toISO() }}", "kind": "github event ignored", "gate": "gate3",
+        "run_id": "={{ $json.run_id }}", "at": "={{ $now.toISO() }}",
+        "kind": "={{ $json.result === 'waiting' ? 'github check failed' : 'github event ignored' }}", "gate": "gate3",
         "outcome": "={{ $('Read the event').first().json.event + ' ' + $('Read the event').first().json.action }}",
         "actor": "GitHub", "detail": "={{ $json.reason }}"})
     code(wf, "Reply", (3120, 160), "return [{ json: $('Ignored').first().json }];")
-    respond(wf, "Answer GitHub", (3600, -40), "={{ JSON.stringify($json) }}", "={{ 200 }}", content_type="application/json")
+    respond(wf, "Answer GitHub", (4080, -40), "={{ JSON.stringify($json) }}", "={{ 200 }}", content_type="application/json")
     wf.chain("GitHub", "Read the delivery", "Check the signature", "Signed by GitHub?")
     wf.link("Check the signature", "Cannot check now", 1)
     wf.link("Signed by GitHub?", "Read clients", 0)
@@ -2421,7 +2481,13 @@ return [{ json: { result: 'ignored', run_id: e.run_id, reason: c?.reason || e.re
     wf.link("Waiting at Gate 3?", "Line comments?", 0)
     wf.link("Waiting at Gate 3?", "Ignored", 1)
     wf.link("Line comments?", "Read the line comments", 0)
-    wf.link("Line comments?", "Resume the run", 1)
+    wf.link("Line comments?", "Merged?", 1)
+    wf.link("Merged?", "Check the merge", 0)
+    wf.link("Merged?", "Resume the run", 1)
+    wf.link("Check the merge", "Add the merge check", 0)
+    wf.link("Check the merge", "Ignored", 1)
+    wf.link("Add the merge check", "Resume the run", 0)
+    wf.link("Add the merge check", "Ignored", 1)
     wf.link("Read the line comments", "Add the line comments", 0)
     wf.link("Read the line comments", "Add the line comments", 1)
     wf.link("Add the line comments", "Resume the run")
@@ -2448,13 +2514,13 @@ return [{ json: { result: 'ignored', run_id: e.run_id, reason: c?.reason || e.re
         "rule": {"interval": [{"field": "minutes", "minutesInterval": 10}]}}, (0, YC))
     webhook(wf, "Check now", (0, YC + 220), GITHUB_CHECK_PATH, "POST", "onReceived", auth=CA_API,
             notes="The same check at once. Body (tests): {\"grace_minutes\": 0, \"simulate\": {\"<run id>\": "
-                  "\"merged\"|\"closed\"|\"changes_requested\"|\"open\"}}; simulate applies to test runs only.")
+                  "\"merged\"|\"merged_unverified\"|\"closed\"|\"changes_requested\"|\"open\"}}; simulate applies to test runs only.")
     wf.add("Runs at Gate 3", "n8n-nodes-base.dataTable", 1.1, {
         "resource": "row", "operation": "get", "dataTableId": table("ca_runs"), "matchType": "allConditions",
         "filters": {"conditions": [{"keyName": "pending_gate", "condition": "eq", "keyValue": "gate3"},
                                    {"keyName": "finished_at", "condition": "isEmpty"}]}, "returnAll": True},
         (240, YC + 100), alwaysOutputData=True)
-    code(wf, "Pull requests to check", (480, YC + 100), rf"""
+    code(wf, "Pull requests to check", (480, YC + 100), GITHUB_OUTCOME_JS + rf"""
 // Runs whose Gate 3 GitHub decides (live runs, and the GitHub test mode) and that have waited long enough for the
 // webhook to have arrived. Test runs are checked only when the check names their simulated answer.
 const body = $('Check now').isExecuted ? ($('Check now').first().json.body ?? {{}}) : {{}};
@@ -2474,7 +2540,7 @@ for (const item of $input.all()) {{
   if (!repo || !number) continue;
   out.push({{ json: {{ run_id: r.run_id, client: r.client, mode: r.mode, pr_url: r.pr_url,
     resume: String(r.resume_url).replace(/^https?:\/\/[^/]+/, 'http://127.0.0.1:5678'),
-    ask: {{ repo, pull_number: number, branch: `run/${{r.run_id}}`, since: since.toUTC().toISO(),
+    ask: {{ repo, pull_number: number, branch: `run/${{r.run_id}}`, since: since.toUTC().toISO(), ...mergeFacts(r),
       ...(r.mode === 'live' ? {{}} : {{ simulate: sim[r.run_id] }}) }} }} }});
 }}
 return out;
@@ -2504,12 +2570,12 @@ $input.all().forEach((item, i) => {
     return;
   }
   delete memo.failed_at[a.run_id];
-  const { outcome, actor, comment, lines, label } = githubOutcome(g);
+  const { outcome, actor, comment, lines, label, merge_check, note } = githubOutcome(g);
   if (!outcome) return;
   out.push({ json: { kind: 'resume', run_id: a.run_id, resume: a.resume, outcome,
     answer: { gate: 'gate3', outcome, comment, actor: actor ? `${actor} (GitHub)` : 'GitHub',
-      source: 'github (caught up)', decided_at: $now.toISO(), label, line_comments: g.review ? lines : null,
-      record: `${label} ${$now.toFormat('yyyy-MM-dd HH:mm')} by ${actor || 'unknown'} on GitHub, found by the 10-minute check (the webhook delivery did not arrive)`
+      source: 'github (caught up)', decided_at: $now.toISO(), label, line_comments: g.review ? lines : null, ...(merge_check ? { merge_check } : {}),
+      record: `${label} ${$now.toFormat('yyyy-MM-dd HH:mm')} by ${actor || 'unknown'} on GitHub, found by the 10-minute check (the webhook delivery did not arrive)` + note
         + (lines ? ` (+${lines} line comment${lines === 1 ? '' : 's'})` : '') + (comment ? ': ' + comment.split('\n')[0].slice(0, 300) : '') } } });
 });
 return out;
@@ -2546,9 +2612,18 @@ GITHUB_OUTCOME_JS = r"""
 // GitHub's answer about a run's pull request (runner POST /github/pr-status) as the Gate 3 outcome it means:
 // merged, closed without merging, or a change request submitted after the gate opened; '' while it is just open.
 const GITHUB_PAST = { Merged: 'merged', 'Changes requested': 'changes requested', 'Closed without merging': 'closed without merging' };
+// A merge also carries merge_check (runner): approved by whom, and whether the merged commit is the one Gate 2 checked.
+// note: that in a few words, for the run's record.
 function githubOutcome(g) {
-  let outcome = '', actor = g.by || '', comment = '', lines = 0;
-  if (g.state === 'merged') outcome = 'Merged';
+  let outcome = '', actor = g.by || '', comment = '', lines = 0, merge_check = null, note = '';
+  if (g.state === 'merged') {
+    outcome = 'Merged';
+    const m = g.merge_check ?? { ok: false, problems: ['the runner did not report who approved it'] };
+    merge_check = { ok: m.ok === true, problems: (m.problems ?? []).map(String), approved_by: (m.approved_by ?? []).map(String),
+      commit: String(m.commit ?? ''), expected: String(m.expected ?? '') };
+    note = merge_check.ok ? ` (approved by ${merge_check.approved_by.join(', ')}; the commit Gate 2 checked)`
+      : ` (NOT VERIFIED: ${merge_check.problems.join('; ')})`;
+  }
   else if (g.state === 'closed') outcome = 'Closed without merging';
   else if (g.review) {
     outcome = 'Changes requested';
@@ -2558,8 +2633,10 @@ function githubOutcome(g) {
     comment = (String(g.review.body ?? '').trim() || 'Changes requested in GitHub (no comment).')
       + (list.length ? '\n\nLine comments:\n' + list.map((x) => `- ${x.path}${x.line ? ':' + x.line : ''} (${x.user}): ${x.body}`).join('\n') : '');
   }
-  return { outcome, actor, comment: comment.slice(0, 12000), lines, label: GITHUB_PAST[outcome] ?? '' };
+  return { outcome, actor, comment: comment.slice(0, 12000), lines, label: GITHUB_PAST[outcome] ?? '', merge_check, note };
 }
+// What the runner needs to check a merge: the commit Gate 2 checked last and the base branch, from the run's row.
+const mergeFacts = (row) => ({ commit: /^[0-9a-f]{7,64}$/.test(row.commit ?? '') ? row.commit : '', base: row.base_branch ?? '' });
 """
 
 
@@ -2651,6 +2728,27 @@ if (action === 'add') {
 const admins = adminsOf(s);
 return [{ json: { ...out, ok: !errors.length, status: errors.length ? status : 0, errors, admins, sender: s.sender_email,
   n8n_url: String(s.n8n_url ?? '').replace(/\/$/, '') } }];
+"""
+
+MERGE_WARNING_JS = r"""
+// The pull request was merged, but not as the framework requires (runner, merge_check): the admins are told at once.
+const run = $('New run').first().json;
+const a = $('Decision received').last().json.answer, m = a.merge_check;
+const pr = $('Decision received').last().json.ctx?.pr_url ?? '';
+const code = (c) => c ? `<code>${esc(String(c).slice(0, 12))}</code>` : 'unknown';
+const title = 'The merged change needs your attention';
+const html = emailHtml({
+  preheader: `${title}: ${run.project}`, kicker: 'Gate 3 · pull request', title,
+  intro: 'The pull request of this run was merged, but not the way the framework requires. The run goes on, because a merge cannot be taken back from here.',
+  facts: runFacts({ ...run, category: $('Next step').last().json.row.category }),
+  body: mergeProblems(m) + factsTable([['Pull request', pr ? link(pr) : 'none'], ['Merged by', esc(a.actor ?? '')],
+      ['Approved by', esc(m.approved_by.join(', ') || 'nobody')], ['Merged commit', code(m.commit)], ['Checked at Gate 2', code(m.expected)]])
+    + `<div style="font-weight:600;margin:16px 0 8px">What to do</div><ol style="margin:0;padding-left:22px">`
+    + `<li>Have a developer other than the requester review the merged change on GitHub.</li>`
+    + `<li>If something is wrong, ask ${esc(run.approver)} to answer Gate 4 with UAT failed and say what must change, or revert the merge on GitHub.</li>`
+    + `<li>Do not release the change to production before that.</li></ol>`,
+  cta: '', ctaNote: '', footer: runFooter(run, run.execution_url) });
+return [{ json: { to: run.admins.join(', ') || run.approver, subject: `[${run.run_id}] ${title} · ${run.project}`, html } }];
 """
 
 GATE1_OCA_EMAIL_JS = r"""

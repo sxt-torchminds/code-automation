@@ -23,10 +23,14 @@ Who does what:
   - The agent (Claude Code) reads, writes code inside the repo and runs the Gate 2 checks. It holds no GitHub token
     and may run only the tools listed in TOOLS: no other shell commands, no network but the Claude API (egress
     proxy).
+  - The agent's Git commands go through runner/git_guard.py (it is the "git" of this image): no option that writes a file
+    or reads one outside the repository. The runner also never trusts the clone's own Git settings: it writes them anew
+    before it uses the clone (clean_git_settings), because a setting can name a program to run.
   - The runner clones, commits, pushes and opens the pull request with a GitHub App installation token that is
     limited to the client's repositories and expires within an hour. The token reaches git through the environment
     (credential helper), never a URL or a file.
-  - Gate 2 is judged by the runner's own run of the checks after the agent has finished (adapters/odoo/check.py).
+  - Gate 2 is judged by the runner's own run of the checks after the agent has finished (adapters/odoo/check.py), in a
+    sandbox that gets a copy of the module and the spec and has no access to this workspace (runner/check_server.py).
 
 Instructions: playbooks/<category>/system.md and stages/<stage>.md when the playbook has them, otherwise the
 built-in prompts in runner/prompts/. Model and effort per stage: STAGE_DEFAULTS (Opus, high effort, for analyse,
@@ -262,6 +266,34 @@ def connection_lost(git_error):
     return bool(CONNECTION_LOST.search(git_error)) and not REFUSED.search(git_error)
 
 
+# The only Git settings the runner accepts in a clone the agent has worked in.
+GIT_SETTINGS = """[core]
+\trepositoryformatversion = 0
+\tfilemode = true
+\tbare = false
+\tlogallrefupdates = true
+[remote "origin"]
+\turl = {url}
+\tfetch = +refs/heads/*:refs/remotes/origin/*
+"""
+
+
+def clean_git_settings(path, url):
+    """Writes the clone's Git settings anew, and removes the files that could point Git to other ones. A setting can name
+    a program that Git starts by itself (core.fsmonitor, filters, diff drivers), with the runner's rights."""
+    folder = os.path.join(path, ".git")
+    if os.path.islink(folder) or not os.path.isdir(folder):
+        raise ValueError(f"{path} is not a clone made by the runner")
+    for name in ("commondir", "config.worktree", "config.lock", "config"):
+        full = os.path.join(folder, name)
+        if os.path.isdir(full) and not os.path.islink(full):
+            shutil.rmtree(full)
+        elif os.path.lexists(full):
+            os.unlink(full)
+    with open(os.path.join(folder, "config"), "x", encoding="utf-8") as fh:
+        fh.write(GIT_SETTINGS.format(url=url))
+
+
 class AgentFailed(Exception):
     """Claude Code ended without a usable answer. Keeps what the stage cost."""
 
@@ -330,10 +362,12 @@ def make(h):
             raise h.StageError(f"The GitHub App is not set up on this runner: {e}")
 
     def git(job, cwd, *args, token=None, ok_codes=(0,)):
-        env = h.base_env()
-        # hooks off: a hook in the repo's .git would otherwise run with the runner's rights (and the token on push)
+        # only the settings given here and the clone's own (clean_git_settings): none of the machine or a home folder
+        env = {**h.base_env(), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
+        # hooks off: a hook in the repo's .git would otherwise run with the runner's rights (and the token on push);
+        # no program watching the files, and no look into a repository inside the repository (it has settings of its own)
         cfg = ["-c", f"user.name={BOT_NAME}", "-c", f"user.email={BOT_EMAIL}", "-c", "advice.detachedHead=false",
-               "-c", "core.hooksPath=/dev/null"]
+               "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "diff.ignoreSubmodules=all"]
         if token:                       # git talks to GitHub: a lost connection is tried again, then a Retry gate
             env["GH_TOKEN"] = token
             cfg += ["-c", "credential.helper=", "-c", f"credential.helper={h.GIT_CREDENTIAL_HELPER}",
@@ -353,17 +387,20 @@ def make(h):
     def remote(repo):
         return f"{GIT_BASE_URL}/{repo}.git"
 
-    def sync_repo(job, ws, url, token, folder, depth=None):
-        """Clones the repository into the workspace, or fetches it when it is there already."""
+    def sync_repo(job, ws, url, token, folder, depth=None, fresh=False):
+        """Clones the repository into the workspace, or fetches it when it is there already (fresh: always a new clone)."""
         repo = h.repo_name(url)
         path = os.path.join(ws, folder)
-        if os.path.isdir(os.path.join(path, ".git")):
-            git(job, path, "remote", "set-url", "origin", remote(repo))
+        if os.path.isdir(os.path.join(path, ".git")) and not fresh:
+            clean_git_settings(path, remote(repo))
             git(job, path, "fetch", "--prune", "origin", token=token)
         else:
-            if os.path.exists(path):
+            if os.path.islink(path):
+                os.unlink(path)
+            elif os.path.exists(path):
                 shutil.rmtree(path)
             git(job, ws, "clone", "--no-tags", *(["--depth", str(depth)] if depth else []), remote(repo), folder, token=token)
+            clean_git_settings(path, remote(repo))
         ignore_compiled_files(path)
         return path
 
@@ -415,9 +452,7 @@ def make(h):
         mem_path = os.path.join(ws, "memory")
         if memory and p.get("memory_repo"):
             _, mem_token = token_for(p["memory_repo"], {"contents": "read"})
-            sync_repo(job, ws, p["memory_repo"], mem_token, "memory", depth=1)
-            if has_commits(job, mem_path):
-                git(job, mem_path, "reset", "--hard", "-q", "@{u}", ok_codes=(0, 128))
+            sync_repo(job, ws, p["memory_repo"], mem_token, "memory", depth=1, fresh=True)      # read only, and small
         os.makedirs(mem_path, exist_ok=True)
         spec_markdown(job, ws)
         oca = client_oca(p)
@@ -711,6 +746,7 @@ Rules:
         h.log("agent_started", request_id=r["request_id"], stage=stage, resume=bool(resume),
               budget_usd=STAGE_BUDGET_USD[stage], model=STAGE_MODEL[stage], effort=STAGE_EFFORT[stage])
         code, out, err = h.run_process(job, argv, env, timeout, cwd=workspace(r))
+        clean_git_settings(f["repo"], remote(f["code_repo"]))       # before the runner's next Git command
         try:
             reply = json.loads(out[out.index("{"):])
         except ValueError:
@@ -857,8 +893,9 @@ Rules:
                 f"{summary}\n\n## Gate 2: automated checks\n\n{checks_table(checks)}\n\n{oca_markdown(f)}"
                 f"## AI review\n\n{review_report or 'No findings.'}\n\n"
                 f"<details><summary>Technical specification (approved at Gate 1)</summary>\n\n{ts[:40000]}\n\n</details>\n\n"
-                "---\nOpened by the code-automation runner. Review here: **Merge** or **Request changes** decides "
-                "Gate 3 of the run, and the run follows this pull request.")[:65000]
+                "---\nOpened by the code-automation runner. Review here, as a developer other than the requester: "
+                "**Approve** in a review, then **Merge**; or **Request changes**. That decides Gate 3 of the run. A commit "
+                "added to this branch after the checks, or a merge without an approval, is reported to the admins.")[:65000]
         title = f"[{r['run_id']}] {r['project']}"[:250]
 
         def update_open_one():

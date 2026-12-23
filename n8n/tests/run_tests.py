@@ -318,11 +318,13 @@ def github(event, payload, key=None, signature=None):
     return http("POST", f"{N8N}/webhook/{P}/github", headers=headers, raw=raw)
 
 
-def pr_payload(run_id, action, merged=False, repo=REPO, branch=None):
+def pr_payload(run_id, action, merged=False, repo=REPO, branch=None, sha=None):
+    """sha: the commit the pull request ends on. For a merge of a test run, another commit than the run's makes the
+    runner simulate a merge that cannot be verified (no approval, a commit added after the checks)."""
     return {"action": action, "repository": {"full_name": repo}, "sender": {"login": "dev-b"},
             "pull_request": {"html_url": f"https://github.com/{repo}/pull/1", "merged": merged,
                              "merged_by": {"login": "dev-b"} if merged else None,
-                             "head": {"ref": branch or f"run/{run_id}"}}}
+                             "head": {"ref": branch or f"run/{run_id}", **({"sha": sha} if sha else {})}}}
 
 
 def review_payload(run_id, state, body):
@@ -754,9 +756,16 @@ def t_github():
     check("(+2 line comments)" in run_row(run)["gate3"], f"line comments not counted: {run_row(run)['gate3']}")
     fb = runner_request(f"{run}-build-2")["input"]["feedback"][-1]["comment"]
     check("Please add a docstring." in fb and "Line comments:" in fb and "x_module/models/sale_order.py:42" in fb, f"the build did not get the review's line comments: {fb[:400]}")
-    code, text = github("pull_request", pr_payload(run, "closed", True))
+    commit = run_row(run)["commit"]
+    check(re.fullmatch(r"[0-9a-f]{40}", commit or ""), f"the run's commit: {commit}")
+    code, text = github("pull_request", pr_payload(run, "closed", True, sha=commit))
     check("resumed" in text, f"merge: {text[:200]}")
     wait_for(run, "waiting: Gate 4")
+    check("(approved by dev-d; the commit Gate 2 checked)" in run_row(run)["gate3"], f"the merge check is not in the record: {run_row(run)['gate3']}")
+    check(any(k[0] == "merge verified" for k in kinds(run)), "the verified merge is not in the log")
+    page = strip(http("GET", decision_link(run, "gate4")[1])[1])
+    check("Approved by dev-d" in page and commit[:12] in page and "could not be verified" not in page, f"Gate 4 page: {page[:400]}")
+    check(not mails(run, "needs your attention"), "a verified merge raised an alert")
     code, text = github("pull_request", pr_payload(run, "closed", True))
     check("ignored" in text and "not waiting at Gate 3" in text, f"late event: {text[:200]}")
     check(any(k[0] == "github event ignored" for k in kinds(run)), "ignored event not logged")
@@ -788,7 +797,7 @@ def t_github_missed():
     check("GitHub confirms: merged" in strip(page) and "by dev-c" in strip(page), f"confirmation page: {strip(page)[:300]}")
     wait_for(run, "waiting: Gate 4")
     g3 = run_row(run)["gate3"].split(" | ")[-1]
-    check(g3.startswith("merged") and "confirmed with Check GitHub now" in g3, run_row(run)["gate3"])
+    check(g3.startswith("merged") and "confirmed with Check GitHub now" in g3 and "approved by dev-d" in g3, run_row(run)["gate3"])
     decide(run, "gate4", {"outcome": "Released", "defects": "0", "comment": ""})
     to_gate5_and_done(run)
 

@@ -18,15 +18,19 @@ Checks (framework, "Gate 2 checks for Odoo"):
   tests           the module's own tests run and pass (at least one test)
   coverage        80% or more of the module's Python code runs during the tests (tests and manifest excluded)
   outside_module  no file outside the module folder changed
-  ac_tests        every acceptance criterion ID (AC-n) in the technical spec appears in at least one test
+  ac_tests        every acceptance criterion ID (AC-n) in the technical spec is named by at least one test function (in its
+                  name or docstring) that really ran; a comment, or AC-10 for AC-1, does not count
 
 This is the stand-in shipped with the runner until the Odoo adapter (pre-commit with pylint-odoo, etc.) replaces
 it; the output shape stays the same. The database server is the odoo-test-db service; its password comes from
 the environment (PGPASSWORD), never from the command line.
 
 Where it runs: installing the module executes code the agent wrote, so with ODOO_CHECK_URL set (the runner), this
-script only forwards its arguments to the Gate 2 sandbox (runner/check_server.py, a container with no secrets and no
-internet) and prints its answer. Without it the checks run here, with a minimal environment for Odoo.
+script sends a copy of what the checks need (the repository's files without .git, the spec, oca.json) to the Gate 2
+sandbox (runner/check_server.py: no secrets, no internet, no access to any run's workspace), which runs the checks on
+that copy. The answer and the Odoo log come back over HTTP; this script writes the log and prints the answer. Nothing the
+sandbox does can reach the workspace. outside_module needs Git, so it is always judged here, never in the sandbox.
+Without ODOO_CHECK_URL (development only) the checks run here, with a minimal environment for Odoo.
 
 OCA: the client's OCA repositories come from oca.json in the run's workspace (the working directory), which the runner
 writes before every stage and the agent cannot change: {"library": "/refs/oca-20.0", "repos": ["partner-contact"]}.
@@ -45,13 +49,19 @@ import argparse
 import ast
 import csv
 import fcntl
+import io
 import json
 import os
 import re
+import signal
 import socket
+import stat
 import subprocess
 import sys
+import tarfile
+import tempfile
 import time
+import urllib.error
 import urllib.request
 import uuid
 import xml.etree.ElementTree as ET
@@ -64,8 +74,20 @@ COVERAGE_NEEDED = int(os.environ.get("COVERAGE_NEEDED", "80"))
 INSTALL_TIMEOUT = int(os.environ.get("CHECK_INSTALL_TIMEOUT", "1500"))
 LICENSES = {"LGPL-3", "AGPL-3", "GPL-2", "GPL-2 or later", "GPL-3", "GPL-3 or later", "OEEL-1", "OPL-1",
             "Other OSI approved licence", "Other proprietary"}
-# Where an OCA library may be: the shared one (/refs), or a test library inside a run folder (/work).
-OCA_ROOTS = ("/refs/", "/work/")
+# Where an OCA or Enterprise library may be: the shared one (/refs, mounted read-only here and in the sandboxes). Only
+# the automated tests set CHECK_LIBRARY_ROOT: a folder with their small, fake libraries, which the sandbox does not have
+# and which is therefore sent along.
+LIBRARY_ROOT = os.path.realpath(os.environ["CHECK_LIBRARY_ROOT"]) if os.environ.get("CHECK_LIBRARY_ROOT") else ""
+OCA_ROOTS = ("/refs/", *([LIBRARY_ROOT + "/"] if LIBRARY_ROOT else []))
+SENT_LIBRARIES = "libraries"             # the folder of the bundle that holds them
+MODULE_NAME = re.compile(r"[a-z][a-z0-9_]{1,62}")
+BASE_REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,199}")
+MAX_BUNDLE_BYTES = int(os.environ.get("CHECK_MAX_BUNDLE_BYTES", "400000000"))     # unpacked; the sandbox refuses more too
+MAX_BUNDLE_FILES = 50_000
+MAX_LOG_BYTES = 20_000_000
+# The order the checks are reported in. The sandbox reports all but outside_module.
+CHECKS = ("manifest", "lint", "dependencies", "install", "tests", "coverage", "outside_module", "ac_tests")
+INSTALL_CHECKS = ("install", "tests", "coverage")
 REPO_NAME = re.compile(r"^[a-z0-9][a-z0-9._-]{0,99}$")
 LOCK_WAIT = int(os.environ.get("CHECK_LOCK_WAIT", "600"))
 
@@ -74,9 +96,18 @@ def check(ok, summary):
     return {"ok": bool(ok), "summary": str(summary)[:1000]}
 
 
+def inside(path, root):
+    real, root = os.path.realpath(path), os.path.realpath(root)
+    return real == root or real.startswith(root + os.sep)
+
+
 def git(repo, *args):
-    p = subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True)
-    return p.stdout if p.returncode == 0 else ""
+    """Read-only git, or None when it fails. No setting of the machine or the user applies, and none that names a program
+    to run on every status."""
+    env = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_OPTIONAL_LOCKS": "0"}
+    p = subprocess.run(["git", "-C", repo, "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", *args],
+                       capture_output=True, text=True, env=env)
+    return p.stdout if p.returncode == 0 else None
 
 
 def manifest_check(path):
@@ -161,6 +192,15 @@ def modules_in(folder):
     return out
 
 
+def library_path(cwd, value):
+    return os.path.realpath(os.path.join(cwd, str(value))) if value else ""
+
+
+def library_allowed(cwd, path):
+    """A library is read only from the shared folder, or from the libraries sent with this very check."""
+    return any((path + "/").startswith(root) for root in (*OCA_ROOTS, os.path.realpath(cwd) + f"/{SENT_LIBRARIES}/"))
+
+
 def oca_setup(cwd):
     """The client's OCA repositories for this run (oca.json, written by the runner), as
     {"library", "repos": {name: path}, "commits": {name: commit}, "others": {module: repo}, "problems": [...]}."""
@@ -173,15 +213,15 @@ def oca_setup(cwd):
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
         names = [str(n) for n in data.get("repos") or []]
-        lib = os.path.realpath(str(data["library"])) if data.get("library") else ""
+        lib = library_path(cwd, data.get("library"))
         setup["edition"] = "enterprise" if str(data.get("edition", "")).lower() == "enterprise" else "community"
-        ent = os.path.realpath(str(data["enterprise"])) if data.get("enterprise") else ""
+        ent = library_path(cwd, data.get("enterprise"))
     except (OSError, ValueError, AttributeError):
         setup["problems"].append("oca.json in the run's workspace cannot be read")
         return setup
     # this series' Odoo Enterprise copy: on the addons path for an Enterprise client; for a Community client only
     # to say plainly that a dependency is an Enterprise module
-    if ent and any((ent + "/").startswith(root) for root in OCA_ROOTS) and os.path.isdir(ent):
+    if ent and library_allowed(cwd, ent) and os.path.isdir(ent):
         setup["enterprise"] = ent
         setup["enterprise_modules"] = modules_in(ent)
         try:
@@ -189,7 +229,7 @@ def oca_setup(cwd):
                 setup["enterprise_commit"] = str(((json.load(f).get("repos") or {}).get("enterprise") or {}).get("commit") or "")
         except (OSError, ValueError, AttributeError):
             pass
-    if not (os.path.isabs(lib) and any((lib + "/").startswith(root) for root in OCA_ROOTS) and os.path.isdir(lib)):
+    if not (lib and library_allowed(cwd, lib) and os.path.isdir(lib)):
         if names:
             setup["problems"].append(f"the OCA library {lib or '(none)'} is not available to the checks")
         return setup                     # no OCA client and no library: checks exactly as before
@@ -379,8 +419,27 @@ def free_ports(n):
             s.close()
 
 
+def run_logged(cmd, timeout, env):
+    """Runs a program and returns (its output, its exit code; -1 when it was stopped at the time limit). The output goes
+    to a file, not a pipe: a process that the module's code left running would keep a pipe open, and the check waiting."""
+    with tempfile.TemporaryFile() as out:
+        p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, env=env, start_new_session=True)
+        try:
+            code = p.wait(timeout)
+        except subprocess.TimeoutExpired:
+            code = -1
+        try:
+            os.killpg(p.pid, signal.SIGKILL)          # Odoo at the time limit, and whatever else it started
+        except (ProcessLookupError, PermissionError):
+            pass
+        p.wait()
+        out.seek(0)
+        return out.read().decode(errors="replace"), code
+
+
 def install_and_test(repo, module, workdir, log_path, oca_paths=(), library="", enterprise=""):
-    """Installs the module with its tests in a fresh database under coverage. Returns three checks. oca_paths: the
+    """Installs the module with its tests in a fresh database under coverage. Returns three checks and the tests that ran
+    (None when the module did not install), as a set of (class, function). oca_paths: the
     client's OCA repositories the module's dependencies come from (on the addons path; never measured). enterprise:
     Odoo Enterprise's addons folder for an Enterprise client (ahead of Community, as in production; never measured)."""
     db = f"ca_{re.sub(r'[^a-z0-9]', '_', module.lower())[:30]}_{uuid.uuid4().hex[:8]}"
@@ -399,13 +458,12 @@ def install_and_test(repo, module, workdir, log_path, oca_paths=(), library="", 
     started = time.monotonic()
     env = {k: os.environ[k] for k in ("PATH", "HOME", "LANG", "LC_ALL", "TZ", "PGPASSWORD") if k in os.environ}
     env["PYTHONDONTWRITEBYTECODE"] = "1"         # no __pycache__ left in the client's repository
+    env["PYTHONNOUSERSITE"] = "1"                # no Python package from a home folder
     try:
         with LibraryLock(library, bool(oca_paths)), LibraryLock(os.path.dirname(enterprise), bool(enterprise)):
-            p = subprocess.run(cmd, capture_output=True, text=True, timeout=INSTALL_TIMEOUT, env=env)
-        log, code = p.stdout + p.stderr, p.returncode
-    except subprocess.TimeoutExpired as e:
-        out = lambda v: v.decode(errors="replace") if isinstance(v, bytes) else (v or "")
-        log, code = out(e.stdout) + out(e.stderr) + f"\nstopped after {INSTALL_TIMEOUT} seconds", -1
+            log, code = run_logged(cmd, INSTALL_TIMEOUT, env)
+        if code == -1:
+            log += f"\nstopped after {INSTALL_TIMEOUT} seconds"
     finally:
         drop_database(db)
     seconds = round(time.monotonic() - started)
@@ -416,11 +474,13 @@ def install_and_test(repo, module, workdir, log_path, oca_paths=(), library="", 
     lines = log.splitlines()
     # Odoo log line: date time pid LEVEL db logger: message. The module's tests log as odoo.addons.<module>.tests...
     own = re.compile(rf"\s(INFO|WARNING|ERROR|CRITICAL) \S+ odoo\.addons\.{re.escape(module)}\.tests\b[\w.]*: (.*)$")
-    started, failed = set(), set()
+    started, failed, skipped = set(), set(), set()
     for l in lines:
         m = own.search(l)
         if m and m.group(2).startswith("Starting "):
             started.add(m.group(2).split()[1])
+        elif m and m.group(2).startswith("skipped "):
+            skipped.add(m.group(2).split()[1])
         elif m and m.group(1) in ("ERROR", "CRITICAL") and re.match(r"(FAIL|ERROR): ", m.group(2)):
             failed.add(m.group(2).split(": ", 1)[1].strip())
     # test results of any module (other suites can run alongside) are not install problems; Odoo 16 also sums them up
@@ -442,10 +502,13 @@ def install_and_test(repo, module, workdir, log_path, oca_paths=(), library="", 
         tests = check(False, "not run: the module did not install")
     elif ran == 0:
         tests = check(False, "no test of the module ran (tests must be in tests/ and imported in tests/__init__.py)")
+    elif not failed and started <= skipped:
+        tests = check(False, f"every test was skipped ({len(started)}), so nothing was tested")
     elif failed:
         tests = check(False, f"{len(failed)} of {ran} failed: " + "; ".join(sorted(failed)[:6]))
     else:
-        tests = check(True, f"{ran} of {ran} passed")
+        left_out = len(skipped & started)
+        tests = check(True, f"{ran - left_out} of {ran - left_out} passed" + (f", {left_out} skipped" if left_out else ""))
     percent = None
     if os.path.exists(cov_file):
         p = subprocess.run(["coverage", "report", f"--data-file={cov_file}", "--format=total"], capture_output=True, text=True)
@@ -458,57 +521,220 @@ def install_and_test(repo, module, workdir, log_path, oca_paths=(), library="", 
         coverage = check(percent >= COVERAGE_NEEDED, f"{percent}% of the module's code ran in the tests "
                                                       f"({COVERAGE_NEEDED}% needed)")
     subprocess.run(["rm", "-rf", data_dir])
-    return install, tests, coverage
+    return install, tests, coverage, ({tuple(t.rsplit(".", 1)) for t in started - skipped if "." in t}
+                                      if install["ok"] else None)
 
 
 def outside_check(repo, module, base):
-    # from where the run branch left the base branch, so later merges into the base do not count as changes
-    fork = git(repo, "merge-base", base, "HEAD").strip() if base else ""
-    changed = set(git(repo, "diff", "--name-only", fork or base).split()) if base else set()
-    changed |= set(git(repo, "ls-files", "--others", "--exclude-standard").split())
+    """No file outside the module folder changed. Needs Git, so it runs beside the repository, never in the sandbox. A
+    base branch Git does not know fails the check: a change that cannot be compared is not a change that was checked."""
+    names = lambda out: {f for f in (out or "").split("\0") if f}      # noqa: E731
+    changed = names(git(repo, "ls-files", "-z", "--others", "--exclude-standard"))
+    if base:
+        # from where the run branch left the base branch, so later merges into the base do not count as changes
+        fork = (git(repo, "merge-base", base, "HEAD") or "").strip()
+        # --no-renames: a file moved into the module is also a file removed outside it
+        diff = git(repo, "diff", "-z", "--no-renames", "--name-only", fork) if fork else None
+        if diff is None:
+            return check(False, f"the change cannot be compared with {base}: Git does not know it here"), sorted(changed)
+        changed |= names(diff)
     outside = sorted(f for f in changed if not f.startswith(module + "/"))
     if outside:
         return check(False, f"{len(outside)} file(s) outside {module}/: " + ", ".join(outside[:8])), sorted(changed)
     return check(True, f"{len(changed)} file(s) changed, all inside {module}/"), sorted(changed)
 
 
-def ac_check(path, ts_path):
+# An acceptance criterion in a test function's name (test_ac1_..., test_ac_1_...) or its docstring (AC-1, AC 1, AC1).
+# The whole number counts: AC-10 says nothing about AC-1.
+AC_IN_SPEC = re.compile(r"\bAC-(\d+)\b")
+AC_IN_TEST = re.compile(r"(?<![A-Za-z0-9])AC[-_ ]?(\d+)", re.I)
+
+
+def test_functions(path):
+    """The test functions of the module's tests/ folder: [(class, function, {criterion numbers it names})]. Only test_...
+    functions of a class count, as only those are run; comments and other text do not."""
+    found = []
+    for root, _, names in sorted(os.walk(os.path.join(path, "tests"))):
+        for name in sorted(n for n in names if n.endswith(".py")):
+            try:
+                with open(os.path.join(root, name), "rb") as f:
+                    tree = ast.parse(f.read())
+            except (SyntaxError, ValueError, OSError):
+                continue                                             # the lint check reports it
+            for cls in (n for n in ast.walk(tree) if isinstance(n, ast.ClassDef)):
+                for fn in cls.body:
+                    if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) and fn.name.startswith("test"):
+                        text = f"{fn.name}\n{ast.get_docstring(fn) or ''}"
+                        found.append((cls.name, fn.name, {int(n) for n in AC_IN_TEST.findall(text)}))
+    return found
+
+
+def ac_check(path, ts_path, ran=None):
+    """Every acceptance criterion of the technical spec has a test. ran: the tests that ran, as (class, function), or None
+    when none could run (the quick checks, a failed install): then only the test files are read."""
     try:
-        ts = open(ts_path, encoding="utf-8").read() if ts_path else ""
+        with open(ts_path, encoding="utf-8") as f:
+            ids = sorted({int(n) for n in AC_IN_SPEC.findall(f.read())})
     except OSError:
-        ts = ""
-    ids = sorted(set(re.findall(r"\bAC-\d+\b", ts)), key=lambda x: int(x[3:]))
+        ids = []
     if not ids:
         return check(False, "the technical spec lists no acceptance criteria (AC-1, AC-2 ...)")
-    tests = ""
-    for root, _, names in os.walk(os.path.join(path, "tests")):
-        for name in names:
-            if name.endswith(".py"):
-                tests += open(os.path.join(root, name), encoding="utf-8", errors="replace").read()
-    norm = tests.replace("_", "-").upper()
-    missing = [i for i in ids if i not in tests and i.replace("-", "").upper() not in norm.replace("-", "") and i not in norm]
-    if missing:
-        return check(False, f"no test names or docstrings mention {', '.join(missing)} (of {len(ids)})")
-    return check(True, f"{ids[0]} to {ids[-1]} each have a test" if len(ids) > 1 else f"{ids[0]} has a test")
+    functions = test_functions(path)
+    named = {n for _, _, numbers in functions for n in numbers}
+    covered = named
+    if ran is not None:
+        # a test may also run through a class that inherits it: then the log names the inheriting class
+        own = {(cls, fn) for cls, fn, _ in functions}
+        inherited = {fn for cls, fn in ran if (cls, fn) not in own}
+        covered = {n for cls, fn, numbers in functions if (cls, fn) in ran or fn in inherited for n in numbers}
+    listed = lambda numbers: ", ".join(f"AC-{n}" for n in numbers)       # noqa: E731
+    missing, idle = [n for n in ids if n not in named], [n for n in ids if n in named and n not in covered]
+    problems = ([f"no test function names {listed(missing)} in its name or docstring"] if missing else []) + (
+        [f"the tests of {listed(idle)} did not run (skipped, or not imported in tests/__init__.py)"] if idle else [])
+    if problems:
+        return check(False, "; ".join(problems) + f" (of {len(ids)})")
+    what = "a test" if ran is None else "a test that ran"
+    return check(True, f"{listed(ids[:1])} to {listed(ids[-1:])} each have {what}" if len(ids) > 1 else f"{listed(ids)} has {what}")
 
 
-def forward(url):
-    """Runs the checks in the Gate 2 sandbox and prints its answer as if they had run here."""
-    body = json.dumps({"cwd": os.getcwd(), "argv": sys.argv[1:]}).encode()
-    req = urllib.request.Request(url.rstrip("/") + "/check", data=body, headers={"Content-Type": "application/json"})
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))      # an internal address: no proxy
+class BundleProblem(Exception):
+    """What the checks need cannot be sent to the sandbox."""
+
+
+class Bundle:
+    """The copy of one run's files that the sandbox gets: a compressed tar with plain files, folders and links that stay
+    inside their own folder. Never .git (its settings can name programs to run), never a file a link points to outside."""
+
+    def __init__(self, fileobj):
+        self.tar = tarfile.open(fileobj=fileobj, mode="w:gz", compresslevel=1)
+        self.bytes = self.files = 0
+
+    def _add(self, info, data=None):
+        self.files += 1
+        self.bytes += info.size
+        if self.files > MAX_BUNDLE_FILES or self.bytes > MAX_BUNDLE_BYTES:
+            raise BundleProblem(f"the repository is too large to check (more than {MAX_BUNDLE_BYTES // 1_000_000} MB or "
+                                f"{MAX_BUNDLE_FILES} files)")
+        self.tar.addfile(info, data)
+
+    def text(self, name, text):
+        data = text.encode()
+        info = tarfile.TarInfo(name)
+        info.size, info.mode = len(data), 0o644
+        self._add(info, io.BytesIO(data))
+
+    def tree(self, src, dest):
+        src = os.path.realpath(src)
+        for root, dirs, names in os.walk(src):                       # links to folders are listed, never followed
+            links = [d for d in dirs if os.path.islink(os.path.join(root, d))]
+            dirs[:] = sorted(d for d in dirs if d not in (".git", "__pycache__") and d not in links)
+            for name in sorted(names + links):
+                full = os.path.join(root, name)
+                if name == ".git" or name.endswith((".pyc", ".pyo")):
+                    continue
+                info = tarfile.TarInfo(os.path.join(dest, os.path.relpath(full, src)))
+                if os.path.islink(full):
+                    target = os.readlink(full)
+                    if not os.path.isabs(target) and inside(full, src):
+                        info.type, info.linkname = tarfile.SYMTYPE, target
+                        self._add(info)
+                    continue
+                try:
+                    fd = os.open(full, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                except OSError:
+                    continue
+                with os.fdopen(fd, "rb") as f:
+                    st = os.fstat(f.fileno())
+                    if stat.S_ISREG(st.st_mode):
+                        info.size, info.mode = st.st_size, 0o755 if st.st_mode & 0o100 else 0o644
+                        self._add(info, f)
+
+    def close(self):
+        self.tar.close()
+
+
+def add_libraries(bundle, cwd):
+    """oca.json as the sandbox reads it. A library in CHECK_LIBRARY_ROOT (automated tests only) is sent along."""
     try:
-        with opener.open(req, timeout=INSTALL_TIMEOUT + 300) as resp:
-            out = json.loads(resp.read())
-    except urllib.error.HTTPError as e:
-        print(f"the Gate 2 sandbox refused the check: {e.read()[:300].decode(errors='replace')}", file=sys.stderr)
+        with open(os.path.join(cwd, "oca.json"), encoding="utf-8") as f:
+            data = json.load(f)
+        assert isinstance(data, dict)
+    except (OSError, ValueError, AssertionError):
+        if os.path.exists(os.path.join(cwd, "oca.json")):
+            bundle.text("oca.json", "unreadable")                   # the dependencies check says so
+        return
+    for key, name, folder in (("library", "oca", lambda p: p), ("enterprise", "enterprise", os.path.dirname)):
+        path = library_path(cwd, data.get(key))
+        if LIBRARY_ROOT and path and inside(path, LIBRARY_ROOT) and os.path.isdir(path):
+            bundle.tree(folder(path), f"{SENT_LIBRARIES}/{name}")
+            data[key] = os.path.normpath(f"{SENT_LIBRARIES}/{name}/{os.path.relpath(path, folder(path))}")
+    bundle.text("oca.json", json.dumps(data))
+
+
+def forward(url, o):
+    """Runs the checks in the Gate 2 sandbox, on a copy of the files they need, and prints the result as if they had run
+    here. The sandbox runs code the agent wrote, so its answer is read as data: only the known checks, as plain text."""
+    cwd = os.getcwd()
+    with tempfile.TemporaryFile() as body:
+        try:
+            bundle = Bundle(body)
+            bundle.text("request.json", json.dumps({"module": o.module, "skip_install": o.skip_install}))
+            if o.ts and os.path.isfile(o.ts):
+                with open(o.ts, encoding="utf-8", errors="replace") as f:
+                    bundle.text("ts.md", f.read())
+            add_libraries(bundle, cwd)
+            bundle.tree(o.repo, "repo")
+            bundle.close()
+        except BundleProblem as e:
+            print(f"the Gate 2 checks cannot start: {e}", file=sys.stderr)
+            return 2
+        size = body.tell()
+        body.seek(0)
+        req = urllib.request.Request(url.rstrip("/") + "/check", data=body, method="POST",
+                                     headers={"Content-Type": "application/gzip", "Content-Length": str(size)})
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # an internal address: no proxy
+        try:
+            with opener.open(req, timeout=INSTALL_TIMEOUT + 300) as resp:
+                answer = json.loads(resp.read())
+        except urllib.error.HTTPError as e:
+            print(f"the Gate 2 sandbox refused the check: {e.read()[:300].decode(errors='replace')}", file=sys.stderr)
+            return 2
+        except Exception as e:
+            print(f"the Gate 2 sandbox ({url}) could not be reached: {e}", file=sys.stderr)
+            return 2
+    if o.report and answer.get("log") is not None:
+        os.makedirs(os.path.dirname(os.path.abspath(o.report)), exist_ok=True)
+        with open(o.report, "w", encoding="utf-8", errors="replace") as f:
+            f.write(str(answer["log"])[:MAX_LOG_BYTES])
+    try:
+        data = json.loads(str(answer.get("stdout", "")).strip().splitlines()[-1])
+        reported = data["checks"]
+        assert isinstance(reported, dict)
+    except (ValueError, IndexError, KeyError, TypeError, AssertionError):
+        print(f"the Gate 2 sandbox gave no result: {str(answer.get('stderr', ''))[-400:]}", file=sys.stderr)
         return 2
-    except Exception as e:
-        print(f"the Gate 2 sandbox ({url}) could not be reached: {e}", file=sys.stderr)
-        return 2
-    sys.stdout.write(out.get("stdout", ""))
-    sys.stderr.write(out.get("stderr", ""))
-    return out.get("code", 2)
+    checks = {}
+    for name in CHECKS:
+        if name == "outside_module" or (o.skip_install and name in INSTALL_CHECKS):
+            continue
+        c = reported.get(name)
+        checks[name] = check(c.get("ok") is True, c.get("summary", "")) if isinstance(c, dict) else check(
+            False, "the sandbox did not report this check")
+    return finish(o, checks, {k: data[k] for k in ("oca", "odoo", "enterprise") if k in data})
+
+
+def finish(o, checks, facts):
+    """Adds the check that needs Git and prints the result."""
+    checks["outside_module"], changed = outside_check(o.repo, o.module, o.base)
+    checks = {name: checks[name] for name in CHECKS if name in checks}
+    return report({"module": o.module, "checks": checks, "files_changed": changed, **facts})
+
+
+def report(out):
+    ok = all(c["ok"] for c in out["checks"].values())
+    text = json.dumps({"module": out["module"], "ok": ok, **out}, ensure_ascii=False)
+    print(text.encode("utf-8", "replace").decode())
+    return 0 if ok else 1
 
 
 def odoo_release():
@@ -523,9 +749,7 @@ def odoo_release():
         return ""
 
 
-def main():
-    if os.environ.get("ODOO_CHECK_URL"):
-        return forward(os.environ["ODOO_CHECK_URL"])
+def arguments():
     a = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     a.add_argument("--repo", required=True)
     a.add_argument("--module", required=True)
@@ -533,13 +757,25 @@ def main():
     a.add_argument("--base", default="")
     a.add_argument("--report", default="")
     a.add_argument("--skip-install", action="store_true", help="static checks only (quick feedback while building)")
+    a.add_argument("--in-sandbox", action="store_true", help="used by runner/check_server.py: on a copy without Git")
     o = a.parse_args()
-    if not re.fullmatch(r"[a-z][a-z0-9_]{1,62}", o.module):
-        print(json.dumps({"module": o.module, "ok": False, "checks": {
-            "manifest": check(False, f"{o.module!r} is not a valid Odoo module name (lower case, digits, _)")}}))
-        return 1
+    # The agent runs this script too, and it writes a file and reads others: only inside the run's workspace.
+    cwd = os.getcwd()
+    for name in ("repo", "ts", "report"):
+        value = getattr(o, name)
+        if value and not inside(value, cwd):
+            a.error(f"--{name} must stay inside the run's workspace")
+    if o.report and (not o.report.endswith(".log") or inside(o.report, o.repo) or os.path.islink(o.report)):
+        a.error("--report must be a .log file outside the repository")
+    if o.base and not BASE_REF.fullmatch(o.base):
+        a.error("--base must be a branch, for example origin/main")
+    return o
+
+
+def run_here(o):
+    """The checks themselves, except the one that needs Git. Returns (checks, facts)."""
     path = os.path.join(o.repo, o.module)
-    checks = {}
+    checks, ran = {}, None
     checks["manifest"], manifest = manifest_check(path)
     checks["lint"] = lint_check(path, manifest) if os.path.isdir(path) else check(False, "no module folder")
     oca = oca_setup(os.getcwd())
@@ -552,24 +788,33 @@ def main():
     if o.skip_install:
         pass
     elif checks["manifest"]["ok"] and checks["lint"]["ok"] and checks["dependencies"]["ok"]:
-        checks["install"], checks["tests"], checks["coverage"] = install_and_test(
+        checks["install"], checks["tests"], checks["coverage"], ran = install_and_test(
             o.repo, o.module, os.path.dirname(os.path.abspath(o.report)) if o.report else os.getcwd(), o.report,
             oca_paths, oca["library"], enterprise)
     else:
         first = "the dependencies" if checks["manifest"]["ok"] and checks["lint"]["ok"] else "the manifest and lint problems"
-        for name in ("install", "tests", "coverage"):
+        for name in INSTALL_CHECKS:
             checks[name] = check(False, f"not run: fix {first} first")
-    checks["outside_module"], changed = outside_check(o.repo, o.module, o.base)
-    checks["ac_tests"] = ac_check(path, o.ts)
-    ok = all(c["ok"] for c in checks.values())
-    out = {"module": o.module, "ok": ok, "checks": checks, "files_changed": changed, "oca": oca_facts,
-           "odoo": odoo_release()}
+    checks["ac_tests"] = ac_check(path, o.ts, ran)
+    facts = {"oca": oca_facts, "odoo": odoo_release()}
     if enterprise:
-        out["enterprise"] = {"commit": oca["enterprise_commit"],
-                             "dependencies": sorted(oca.get("enterprise_used", {}).values(),
-                                                    key=lambda d: (not d["direct"], d["module"]))}
-    print(json.dumps(out, ensure_ascii=False))
-    return 0 if ok else 1
+        facts["enterprise"] = {"commit": oca["enterprise_commit"],
+                               "dependencies": sorted(oca.get("enterprise_used", {}).values(),
+                                                      key=lambda d: (not d["direct"], d["module"]))}
+    return checks, facts
+
+
+def main():
+    o = arguments()
+    if not MODULE_NAME.fullmatch(o.module):
+        return report({"module": o.module, "checks": {
+            "manifest": check(False, f"{o.module!r} is not a valid Odoo module name (lower case, digits, _)")}})
+    if o.in_sandbox:
+        checks, facts = run_here(o)
+        return report({"module": o.module, "checks": checks, **facts})
+    if os.environ.get("ODOO_CHECK_URL"):
+        return forward(os.environ["ODOO_CHECK_URL"], o)
+    return finish(o, *run_here(o))
 
 
 if __name__ == "__main__":
