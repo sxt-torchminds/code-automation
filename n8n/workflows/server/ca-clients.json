@@ -587,7 +587,7 @@
       ],
       "credentials": {
         "httpHeaderAuth": {
-          "id": "abZknKDWb14Aa1J5",
+          "id": "caCodeRunnerM001",
           "name": "Code runner"
         }
       },
@@ -980,7 +980,7 @@
       ],
       "credentials": {
         "httpHeaderAuth": {
-          "id": "abZknKDWb14Aa1J5",
+          "id": "caCodeRunnerM001",
           "name": "Code runner"
         }
       },
@@ -1176,7 +1176,7 @@
       ],
       "credentials": {
         "httpHeaderAuth": {
-          "id": "abZknKDWb14Aa1J5",
+          "id": "caCodeRunnerM001",
           "name": "Code runner"
         }
       },
@@ -1346,7 +1346,7 @@
       ],
       "credentials": {
         "smtp": {
-          "id": "caGateMail000001",
+          "id": "caGateMailM00001",
           "name": "Gate mail"
         }
       },

@@ -372,6 +372,7 @@ The laptop build mirrors the server build; they differ only where they must:
 | GitHub App webhook `ca/github` | the same; GitHub reaches it only through a tunnel (A real run, step 5), so the tests send signed deliveries | the public HTTPS address |
 | Intake form run mode | a field, defaulting to a test mode | no field: every form run is live |
 | Email | Mailpit, http://localhost:8025 | the real SMTP server (`Gate mail` credential) |
+| IDs of the `Code runner`, `Gate decision` and `Gate mail` credentials | the ones at the top of `build_workflows.py` | `SERVER_CREDENTIAL_IDS` in `build_workflows.py`: the ones on the server's n8n |
 
 ## A real run
 
@@ -425,7 +426,8 @@ python n8n/deploy.py --target server --url https://<n8n address> --container <n8
 container. It is safe to run again: it only adds what is missing (tables, columns, settings values, credentials),
 never drops or overwrites, and it refuses to replace CA – code run while a run waits in it (`--force` overrides).
 Credentials keep fixed IDs; their values come from `secrets/` and are never printed. The three original credentials
-(`Code runner`, `Gate mail`, `Gate decision`) are created by hand once per instance, as before. `deploy.py` creates
+(`Code runner`, `Gate mail`, `Gate decision`) are created by hand once per instance, so the server has its own IDs for
+them (`SERVER_CREDENTIAL_IDS` in `build_workflows.py`; change it there if one is ever created again). `deploy.py` creates
 the others: `CA API` and `CA admin API` (random values in `secrets/ca_api_token` and `secrets/ca_admin_token`) and
 `n8n API` (the key in `secrets/n8n_api_key`; CA – clients uses it to update the intake form's client list. On the
 server, create a separate n8n API key for it).

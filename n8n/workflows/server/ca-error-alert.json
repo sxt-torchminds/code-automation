@@ -103,7 +103,7 @@
       ],
       "credentials": {
         "smtp": {
-          "id": "caGateMail000001",
+          "id": "caGateMailM00001",
           "name": "Gate mail"
         }
       },
@@ -431,7 +431,7 @@
       ],
       "credentials": {
         "smtp": {
-          "id": "caGateMail000001",
+          "id": "caGateMailM00001",
           "name": "Gate mail"
         }
       },

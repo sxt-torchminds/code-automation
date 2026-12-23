@@ -204,11 +204,12 @@ def credentials(api, container, target, check):
     # (credential, secrets/ file with its value, create that file with a random value if missing)
     wanted = [(B.CODE_RUNNER, None, False), (B.GATE_MAIL, None, False), (B.GATE_DECISION, None, False),
               (B.CA_API, "ca_api_token", True), (B.CA_ADMIN, "ca_admin_token", True), (B.N8N_API, "n8n_api_key", False)]
+    wanted = [(B.for_target(cred, target), file, create) for cred, file, create in wanted]
     todo = []
     # OAuth credentials cannot be filled from a file: a person enters the client ID and secret and signs in, in n8n.
     # They are created empty (with their fixed IDs) so the workflows that use them can be published.
     oauth = []
-    for cred in (B.GOOGLE_DRIVE,):
+    for cred in (B.for_target(B.GOOGLE_DRIVE, target),):
         (ctype, c), = cred.items()
         if c["id"] in have:
             print(f"  {c['name']}: present")

@@ -11,6 +11,7 @@ here: the next deploy overwrites it.
 The two targets differ only in what cannot be the same:
   laptop: the intake form has a run mode field that defaults to a test mode.
   server: the intake form has no run mode field: every run started from the form is live.
+  Three credentials have other IDs on the server's n8n (SERVER_CREDENTIAL_IDS).
 Both receive GitHub's events at the same signed address (the GitHub App's webhook); on the laptop GitHub
 reaches it only through a tunnel, so the automated tests send signed deliveries themselves.
 
@@ -40,6 +41,19 @@ CA_ADMIN = {"httpHeaderAuth": {"id": "caAdminToken0001", "name": "CA admin API"}
 N8N_API = {"httpHeaderAuth": {"id": "caN8nApiKey00001", "name": "n8n API"}}
 # Google Drive (OAuth2). deploy.py creates it empty; a person enters the Google client and signs in once in n8n.
 GOOGLE_DRIVE = {"googleDriveOAuth2Api": {"id": "caGoogleDrive001", "name": "Google Drive"}}
+# The IDs above are the laptop's. These credentials were made by hand on the server's n8n, so they have other IDs there
+# (same names and types). A credential's ID cannot be changed in n8n, so the server build uses the server's.
+SERVER_CREDENTIAL_IDS = {"Code runner": "caCodeRunnerM001", "Gate decision": "caGateDecisionM1",
+                         "Gate mail": "caGateMailM00001"}
+
+
+def for_target(cred, target):
+    """A credential as the target's n8n knows it: the same name and type, with that n8n's ID."""
+    if target != "server":
+        return cred
+    return {t: {**c, "id": SERVER_CREDENTIAL_IDS.get(c["name"], c["id"])} for t, c in cred.items()}
+
+
 DRIVE_API = "https://www.googleapis.com"
 DOCX = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 ATTACH_ALL = "={{ Object.keys($binary ?? {}).join(',') }}"   # the email node attaches every file on its input item
@@ -444,6 +458,8 @@ class WF:
         self.nodes, self.conn = [], {}
 
     def add(self, name, ntype, version, params, pos, **extra):
+        if "credentials" in extra:
+            extra["credentials"] = for_target(extra["credentials"], self.target)
         self.nodes.append({"parameters": params, "id": nid(self.key, name), "name": name, "type": ntype,
                            "typeVersion": version, "position": list(pos), **extra})
         return name

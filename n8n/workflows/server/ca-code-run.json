@@ -1551,7 +1551,7 @@
       ],
       "credentials": {
         "smtp": {
-          "id": "caGateMail000001",
+          "id": "caGateMailM00001",
           "name": "Gate mail"
         }
       },
@@ -1632,7 +1632,7 @@
       ],
       "credentials": {
         "smtp": {
-          "id": "caGateMail000001",
+          "id": "caGateMailM00001",
           "name": "Gate mail"
         }
       },
@@ -2654,7 +2654,7 @@
       ],
       "credentials": {
         "httpHeaderAuth": {
-          "id": "abZknKDWb14Aa1J5",
+          "id": "caCodeRunnerM001",
           "name": "Code runner"
         }
       },
@@ -2699,7 +2699,7 @@
       "webhookId": "4791db94-944e-5f38-a4ec-c5ffd30b2ddc",
       "credentials": {
         "httpHeaderAuth": {
-          "id": "abZknKDWb14Aa1J5",
+          "id": "caCodeRunnerM001",
           "name": "Code runner"
         }
       },
@@ -2808,7 +2808,7 @@
       ],
       "credentials": {
         "httpHeaderAuth": {
-          "id": "abZknKDWb14Aa1J5",
+          "id": "caCodeRunnerM001",
           "name": "Code runner"
         }
       },
@@ -3509,7 +3509,7 @@
       ],
       "credentials": {
         "smtp": {
-          "id": "caGateMail000001",
+          "id": "caGateMailM00001",
           "name": "Gate mail"
         }
       },
@@ -3576,7 +3576,7 @@
       ],
       "credentials": {
         "smtp": {
-          "id": "caGateMail000001",
+          "id": "caGateMailM00001",
           "name": "Gate mail"
         }
       },
@@ -3867,7 +3867,7 @@
       "webhookId": "bfb9b317-e874-5eff-ad3f-4daca7110170",
       "credentials": {
         "httpHeaderAuth": {
-          "id": "caGateDecision01",
+          "id": "caGateDecisionM1",
           "name": "Gate decision"
         }
       },
@@ -4354,7 +4354,7 @@
       ],
       "credentials": {
         "httpHeaderAuth": {
-          "id": "abZknKDWb14Aa1J5",
+          "id": "caCodeRunnerM001",
           "name": "Code runner"
         }
       },
@@ -4432,7 +4432,7 @@
       ],
       "credentials": {
         "smtp": {
-          "id": "caGateMail000001",
+          "id": "caGateMailM00001",
           "name": "Gate mail"
         }
       },
