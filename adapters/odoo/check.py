@@ -48,6 +48,7 @@ import fcntl
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import time
@@ -365,6 +366,19 @@ def drop_database(name):
         print(f"note: could not drop database {name}: {e}", file=sys.stderr)
 
 
+def free_ports(n):
+    """Ports nobody uses now. Odoo opens its web server while it runs tests, --no-http or not, so two checks at once in
+    one sandbox need ports of their own."""
+    socks = [socket.socket() for _ in range(n)]
+    try:
+        for s in socks:
+            s.bind(("127.0.0.1", 0))
+        return [s.getsockname()[1] for s in socks]
+    finally:
+        for s in socks:
+            s.close()
+
+
 def install_and_test(repo, module, workdir, log_path, oca_paths=(), library="", enterprise=""):
     """Installs the module with its tests in a fresh database under coverage. Returns three checks. oca_paths: the
     client's OCA repositories the module's dependencies come from (on the addons path; never measured). enterprise:
@@ -373,15 +387,18 @@ def install_and_test(repo, module, workdir, log_path, oca_paths=(), library="", 
     data_dir = os.path.join(workdir, f".odoo-data-{db}")
     cov_file = os.path.join(workdir, f".coverage-{db}")
     module_path = os.path.join(os.path.abspath(repo), module)
+    http_port, gevent_port = free_ports(2)
     cmd = ["coverage", "run", f"--data-file={cov_file}", f"--source={module_path}",
            f"--omit={module_path}/tests/*,{module_path}/__manifest__.py",
            "/usr/bin/odoo", "server", "-c", "/dev/null", "-d", db, f"--db_host={DB_HOST}", f"--db_user={DB_USER}",
            f"--addons-path={','.join([os.path.abspath(repo), *oca_paths, *([enterprise] if enterprise else []), ODOO_ADDONS])}",
            f"--data-dir={data_dir}",
            "-i", module, "--test-enable", f"--test-tags=/{module}", "--stop-after-init", "--no-http",
+           f"--http-port={http_port}", f"--gevent-port={gevent_port}",
            "--log-level=info", "--max-cron-threads=0"]
     started = time.monotonic()
     env = {k: os.environ[k] for k in ("PATH", "HOME", "LANG", "LC_ALL", "TZ", "PGPASSWORD") if k in os.environ}
+    env["PYTHONDONTWRITEBYTECODE"] = "1"         # no __pycache__ left in the client's repository
     try:
         with LibraryLock(library, bool(oca_paths)), LibraryLock(os.path.dirname(enterprise), bool(enterprise)):
             p = subprocess.run(cmd, capture_output=True, text=True, timeout=INSTALL_TIMEOUT, env=env)

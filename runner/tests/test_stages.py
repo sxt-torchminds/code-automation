@@ -20,14 +20,18 @@ and tested on real Odoo 16 in the 16.0 sandbox (ODOO_CHECK_URL_16). Odoo Enterpr
 (never the real one): an Enterprise client may depend on its modules and Gate 2 installs them; a Community client is
 told plainly that it may not; without Enterprise configured, Enterprise clients are checked with Community only.
 """
+import concurrent.futures
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from datetime import datetime
 
 RUNNER = os.environ.get("RUNNER_DIR") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 os.environ.setdefault("CONTRACT_DIR", os.path.join(RUNNER, "contract"))
@@ -113,6 +117,7 @@ if stage == "analyse":
                "category": {"value": "enhancement", "reason": "Changes how sales orders behave."}})
 elif stage == "build":
     write(M + "/__init__.py", "from . import models\n")
+    write(M + "/__pycache__/left.cpython-312.pyc", "compiled\n")       # left by a check or by the agent
     write(M + "/models/__init__.py", "from . import res_partner\n")
     depends = {"oca": ["base", "partner_ext"], "unlisted": ["base", "sale_extra_thing"],
                "pypkg": ["base", "partner_needs_pkg"], "unknown": ["base", "no_such_module_anywhere"],
@@ -172,6 +177,22 @@ def sh(*args, cwd=None):
     return subprocess.run(args, cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
 
 
+FAKE_GIT = r'''#!/usr/bin/env python3
+"""Stands in front of git: loses the connection of the next calls that git.json names, else it is the real git.
+"before": nothing reached GitHub. "after": the work was done, only the answer was lost."""
+import json, os, subprocess, sys
+here = os.path.dirname(os.path.abspath(__file__))
+path = os.path.join(here, "git.json")
+lost = json.load(open(path)) if os.path.exists(path) else []
+if lost and lost[0][0] in sys.argv[1:]:
+    json.dump(lost[1:], open(path, "w"))
+    if lost[0][1] == "after":
+        subprocess.run([REAL_GIT, *sys.argv[1:]], check=True)
+    sys.exit("fatal: unable to access 'https://github.com/x/y.git/': Recv failure: Connection reset by peer")
+os.execv(REAL_GIT, [REAL_GIT, *sys.argv[1:]])
+'''
+
+
 def make_remote(name, files):
     bare = os.path.join(REMOTES, name + ".git")
     seed = os.path.join(TMP, "seed-" + name.replace("/", "-"))
@@ -191,6 +212,7 @@ class FakeGitHub:
     def __init__(self):
         self.installed = {"acme-co/acme-addons", "our-co/memory-acme"}
         self.tokens, self.pulls, self.calls = [], {}, []
+        self.answer_lost = False        # the next new pull request is opened, but its answer is lost and asked for again
 
     def installation_for(self, repo):
         return 7 if repo in self.installed else None
@@ -206,6 +228,9 @@ class FakeGitHub:
         if method == "POST" and path.endswith("/pulls"):
             n = len(self.pulls) + 1
             self.pulls[n] = {"number": n, "state": "open", "html_url": f"https://github.com/acme-co/acme-addons/pull/{n}", **body}
+            if self.answer_lost:
+                self.answer_lost = False
+                return 422, {"message": "Validation Failed", "errors": [{"message": "A pull request already exists"}]}
             return 201, self.pulls[n]
         if method == "PATCH":
             n = int(path.rsplit("/", 1)[1])
@@ -222,6 +247,7 @@ def helpers():
              "run_process", "base_env", "stage_timeout_seconds", "db_password")
     h = type("H", (), {n: (staticmethod(getattr(app, n)) if callable(getattr(app, n)) and not isinstance(getattr(app, n), type)
                            else getattr(app, n)) for n in names})
+    h.GITHUB_RETRY_DELAYS = (0, 0, 0)
     h.WORK_DIR = os.path.join(TMP, "work")
     h.log = staticmethod(lambda event, **f: None)
     h.github = staticmethod(GH.github)
@@ -236,6 +262,12 @@ def helpers():
 def scenario(**modes):
     with open(SCENARIO, "w") as f:
         json.dump(modes, f)
+
+
+def lose_connection(*calls):
+    """The next git calls that lose their connection: (git command, "before" or "after" its work was done)."""
+    with open(os.path.join(BIN, "git.json"), "w") as f:
+        json.dump(calls, f)
 
 
 def calls():
@@ -294,6 +326,9 @@ def setUpModule():
     with open(os.path.join(BIN, "claude"), "w") as f:
         f.write(FAKE_CLAUDE)
     os.chmod(os.path.join(BIN, "claude"), stat.S_IRWXU)
+    with open(os.path.join(BIN, "git"), "w") as f:
+        f.write(FAKE_GIT.replace("REAL_GIT", repr(shutil.which("git"))))
+    os.chmod(os.path.join(BIN, "git"), stat.S_IRWXU)
     os.environ["PATH"] = BIN + os.pathsep + os.environ["PATH"]
     make_remote("acme-co/acme-addons", {"README.md": "ACME addons\n"})
     make_remote("our-co/memory-acme", {"client/conventions.md": "# Conventions\n\n- Module names start with x_.\n"})
@@ -366,6 +401,11 @@ class Stages(unittest.TestCase):
         self.assertEqual((a[a.index("--model") + 1], a[a.index("--effort") + 1]), ("claude-opus-5-5", "high"))
         self.assertEqual(r["agent"], {"model": "claude-opus-5-5", "effort": "high"}, "the result names the model")
         tools = first["argv"][first["argv"].index("--allowedTools") + 1:]
+        for repo in ("repo", first["cwd"] + "/repo"):
+            for command in ("status", "diff", "log", "show"):
+                self.assertIn(f"Bash(git -C {repo} {command}:*)", tools, "read-only git, by the short and the full path")
+        self.assertFalse([x for x in tools if x.startswith("Bash(git") and x.split()[3].split(":")[0] not in
+                          ("status", "diff", "log", "show")], "no git command that changes anything")
         self.assertNotIn("Edit", tools, "analyse only reads")
         self.assertFalse([k for k in first["env"] if k.startswith("GH_") or "GITHUB" in k], "the agent never gets a GitHub token")
         if os.environ.get("ODOO_CHECK_URL"):
@@ -414,6 +454,11 @@ class Stages(unittest.TestCase):
         self.assertNotIn("oca_dependencies", r["details"])
         self.assertIn("2 of 2 passed", r["checks"]["tests"]["summary"])
         self.assertTrue(all(f.startswith(MODULE + "/") for f in r["files_changed"]), r["files_changed"])
+        pushed = sh("git", "--git-dir", os.path.join(REMOTES, "acme-co/acme-addons.git"), "ls-tree", "-r", "--name-only",
+                    f"run/{run}").split()
+        self.assertIn(MODULE + "/__manifest__.py", pushed)
+        self.assertFalse([f for f in pushed + r["files_changed"] if "__pycache__" in f or f.endswith(".pyc")],
+                         "compiled files never reach the client's repository")
         self.assertEqual(r["branch"], f"run/{run}")
         self.assertIn("Gate 2 passed", self.remote_log("acme-co/acme-addons", f"run/{run}"))
         self.assertEqual(r["cost_usd"], 2.25)
@@ -525,8 +570,11 @@ class Stages(unittest.TestCase):
         scenario()
         self.assertEqual(self.run_stage(request(run, "build"))["status"], "done")
         scenario(review="breaks")
+        before, GH.answer_lost = len(GH.pulls), True
         r = self.run_stage(request(run, "review"))
         self.assertEqual(r["status"], "done")
+        self.assertEqual((len(GH.pulls), r["pull_request"]["number"]), (before + 1, before + 1),
+                         "a pull request whose answer was lost is found again, not opened twice")
         self.assertIn("were not kept", r["report"])
         self.assertIn("broke Gate 2, so the runner did not keep them. Pull request #", r["summary"])
         self.assertNotIn("review fixes", self.remote_log("acme-co/acme-addons", f"run/{run}"))
@@ -553,17 +601,62 @@ class Stages(unittest.TestCase):
         """A resumed Claude Code session reports its running total: 0.50, 1.00, 41.02, 41.52. Each result carries only
         what its own call cost, a failed call included, so the run's total (n8n adds the results up) is right."""
         run = "R-20261220-0040"
-        costs = []
+        costs, numbers = [], []
         for mode, inp in (("questions", {}), ("done", {"answers": "1. EUR"}), ("budget", {"feedback": [{"comment": "Shorter."}]}),
                           ("done", {"feedback": [{"comment": "Shorter."}]})):
             scenario(analyse=mode)
             costs.append(self.run_stage(request(run, "analyse", **inp))["cost_usd"])
             self.assertEqual("--resume" in calls()[-1]["argv"], bool(inp))
+            numbers += re.findall(r"is draft v(\d+)\.", " ".join(calls()[-1]["argv"]))
+        self.assertEqual(numbers, ["1", "1", "2", "2"], "the agent is told the draft number Gate 1 shows")
         self.assertEqual(costs, [0.5, 0.5, 40.02, 0.5])
         with open(os.path.join(TMP, "work", run, "run.json")) as f:
             self.assertEqual(list(json.load(f)["session_costs"].values()), [41.52], "one session, its total kept")
         for total, before, cost in ((2.5, None, 2.5), (2.5, 2.0, 0.5), (2.0, 2.0, 0), (0.4, 2.0, 0.4), (None, 1.0, None)):
             self.assertEqual(stages.call_cost(total, before), cost, (total, before))
+
+    def test_4c_lost_connection(self):
+        """git tries again when its connection is lost. When it stays lost, the stage can be retried and keeps its cost."""
+        run = "R-20261220-0041"
+        self.addCleanup(lose_connection)                            # none left for the other tests
+        self.prepared(run, criteria=("AC-1 under", "AC-2 over"))
+        scenario()
+        lose_connection(("clone", "before"), ("clone", "before"), *[("push", "before")] * 4)
+        r = self.run_stage(request(run, "build"))
+        self.assertEqual((r["status"], r["error"]["retryable"]), ("failed", True), r)
+        self.assertIn("GitHub could not be used: git push failed", r["summary"])
+        self.assertIn("(tried 4 times)", r["summary"])
+        self.assertEqual(r["cost_usd"], 2.25, "the agent did its work, so its cost counts")
+        lose_connection(("fetch", "before"), ("push", "before"), ("push", "after"))     # last: only the answer is lost
+        r = self.run_stage(request(run, "build"))
+        self.assertEqual(r["status"], "done", r.get("error"))
+        self.assertEqual(self.remote_log("acme-co/acme-addons", f"run/{run}").count(run), 1, "pushed once")
+        lose_connection(("clone", "before"), ("push", "after"))
+        r = self.run_stage(request(run, "remember", entries=[{"id": "M9", "statement": "Filed once.", "level": "client"}]))
+        self.assertEqual((r["status"], r["cost_usd"]), ("done", None))
+        shown = sh("git", "--git-dir", os.path.join(REMOTES, "our-co/memory-acme.git"), "show", "main:client/lessons.md")
+        self.assertEqual(shown.count("Filed once."), 1)
+        with open(os.path.join(BIN, "git.json")) as f:
+            self.assertEqual(json.load(f), [], "every lost connection was met")
+
+    def test_4d_lessons_carry_the_local_date(self):
+        """The date of the runner's time zone (TZ), as in the emails. At any moment, one of these two is not at UTC's date."""
+        old = os.environ.get("TZ")
+        try:
+            for i, zone in enumerate(("Pacific/Kiritimati", "Etc/GMT+12")):     # UTC+14 and UTC-12
+                os.environ["TZ"] = zone
+                time.tzset()
+                today = datetime.now().strftime("%Y-%m-%d")
+                self.run_stage(request(f"R-20261220-005{i}", "remember", entries=[{"id": "M1", "statement": zone, "level": "client"}]))
+                shown = sh("git", "--git-dir", os.path.join(REMOTES, "our-co/memory-acme.git"), "show", "main:client/lessons.md")
+                self.assertIn(f"_R-20261220-005{i} · M1 · {today} · kept by", shown)
+        finally:
+            os.environ.pop("TZ") if old is None else os.environ.update(TZ=old)
+            time.tzset()
+
+    def test_4b_every_promised_document_fits(self):
+        """4 documents of 10 MB, in base64, with the rest of the request."""
+        self.assertGreater(app.MAX_BODY_BYTES, 4 * (app.MAX_DOCUMENT_BYTES * 4 // 3 + 4) + 1_000_000)
 
     def test_5_refusals(self):
         req = request("R-20261220-0005", "analyse")
@@ -867,13 +960,13 @@ class Stages(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get("ODOO_CHECK_URL"), "no Gate 2 sandbox (ODOO_CHECK_URL)")
 class Sandbox(unittest.TestCase):
-    def post(self, body):
+    def post(self, body, timeout=60):
         import urllib.error
         import urllib.request
         req = urllib.request.Request(os.environ["ODOO_CHECK_URL"] + "/check", data=json.dumps(body).encode(),
                                      headers={"Content-Type": "application/json"})
         try:
-            with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=60) as resp:
+            with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=timeout) as resp:
                 return resp.status, json.loads(resp.read())
         except urllib.error.HTTPError as e:
             return e.code, json.loads(e.read())
@@ -888,6 +981,34 @@ class Sandbox(unittest.TestCase):
                      {"cwd": ws, "argv": "--repo repo"}):
             code, data = self.post(body)
             self.assertEqual(code, 400, (body, data))
+
+    def test_two_checks_at_once(self):
+        """Two builds checked in one sandbox at the same time do not get in each other's way (each Odoo has its ports)."""
+        def one(name):
+            ws = tempfile.mkdtemp(dir=TMP)
+            files = {"__init__.py": "", "__manifest__.py": repr({"name": name, "version": "20.0.1.0.0", "license": "LGPL-3",
+                                                                 "depends": ["web"]}),
+                     "tests/__init__.py": "from . import test_it\n",
+                     "tests/test_it.py": "import time\nfrom odoo.tests import HttpCase\n\n\nclass TestIt(HttpCase):\n"
+                                         "    def test_ac1_page(self):\n        time.sleep(8)\n"
+                                         "        self.assertEqual(self.url_open('/web/login').status_code, 200)\n"}
+            for rel, text in files.items():
+                path = os.path.join(ws, "repo", name, rel)
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "w") as f:
+                    f.write(text)
+            sh("git", "init", "-q", os.path.join(ws, "repo"))
+            data = self.post({"cwd": ws, "argv": ["--repo", "repo", "--module", name]}, timeout=600)[1]
+            checks = json.loads(data["stdout"].strip().splitlines()[-1])["checks"]
+            left = [d for d, _, _ in os.walk(os.path.join(ws, "repo")) if d.endswith("__pycache__")]
+            return checks["install"], checks["tests"], left
+
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            found = list(pool.map(one, ("x_one", "x_two")))
+        for install, tests, _ in found:
+            self.assertTrue(install["ok"] and tests["ok"], found)
+            self.assertIn("1 of 1 passed", tests["summary"])
+        self.assertEqual([left for _, _, left in found], [[], []], "the checks leave no compiled files")
 
     def test_sandbox_has_no_secrets(self):
         """Code run by the checks (the module's own code) finds no GitHub key, Claude credential or runner token."""

@@ -23,6 +23,7 @@ access to the n8n container (for the n8n CLI). Standard library only.
 import argparse
 import json
 import os
+import re
 import secrets
 import subprocess
 import sys
@@ -42,7 +43,7 @@ ORDER = [("ca-error-alert", B.WF_ERROR), ("ca-code-run", B.WF_CODE_RUN), ("ca-de
 RETIRED = ["caSetup000000001"]  # replaced by this script
 SINGLE = [("ca-all-in-one", B.WF_ALL_IN_ONE)]  # --layout single: one workflow, its own Error Trigger inside
 SETTING_DEFAULTS = {"max_rounds": 3, "gate_expiry_hours": 336, "reminder_hours": 48, "gate4_enabled": True,
-                    "drive_enabled": False, "max_run_cost_usd": 250}
+                    "drive_enabled": False, "max_run_cost_usd": 350}
 
 
 class Api:
@@ -137,17 +138,18 @@ def settings(api, ids, check, n8n_url):
         return
     rows = api.call("GET", f"/data-tables/{tid}/rows", query={"limit": 10}).get("data", [])
     if not rows:
-        row = {"approver_email": "approver@code-automation.test", "sender_email": "code-automation@code-automation.test",
-               "n8n_url": n8n_url, "curator_email": "", "admin_emails": "approver@code-automation.test", **SETTING_DEFAULTS}
-        print(f"  add the settings row (approver {row['approver_email']}; edit it for real use)")
+        row = {"sender_email": "code-automation@code-automation.test", "n8n_url": n8n_url,
+               "admin_emails": "admin@code-automation.test", "email_domains": "code-automation.test", **SETTING_DEFAULTS}
+        print(f"  add the settings row (admin {row['admin_emails']}, company domain {row['email_domains']}; edit both for real use)")
         if not check:
             api.call("POST", f"/data-tables/{tid}/rows", {"data": [row], "returnType": "count"})
         return
     if len(rows) > 1:
         print(f"  WARNING {len(rows)} settings rows; the workflows use the first one")
     row = rows[0]
-    fill = {k: v for k, v in {**SETTING_DEFAULTS, "curator_email": row.get("approver_email"),
-                              "admin_emails": row.get("approver_email")}.items()
+    admins = row.get("admin_emails") or row.get("approver_email") or ""
+    domains = sorted({a.split("@")[1].lower() for a in re.split(r"[;,\s]+", admins) if "@" in a})
+    fill = {k: v for k, v in {**SETTING_DEFAULTS, "admin_emails": admins, "email_domains": ", ".join(domains)}.items()
             if row.get(k) in (None, "") and v not in (None, "")}
     print("  " + (f"fill {', '.join(f'{k}={v}' for k, v in fill.items())}" if fill else "complete"))
     if fill and not check:
@@ -202,11 +204,12 @@ def credentials(api, container, target, check):
     # (credential, secrets/ file with its value, create that file with a random value if missing)
     wanted = [(B.CODE_RUNNER, None, False), (B.GATE_MAIL, None, False), (B.GATE_DECISION, None, False),
               (B.CA_API, "ca_api_token", True), (B.CA_ADMIN, "ca_admin_token", True), (B.N8N_API, "n8n_api_key", False)]
+    wanted = [(B.for_target(cred, target), file, create) for cred, file, create in wanted]
     todo = []
     # OAuth credentials cannot be filled from a file: a person enters the client ID and secret and signs in, in n8n.
     # They are created empty (with their fixed IDs) so the workflows that use them can be published.
     oauth = []
-    for cred in (B.GOOGLE_DRIVE,):
+    for cred in (B.for_target(B.GOOGLE_DRIVE, target),):
         (ctype, c), = cred.items()
         if c["id"] in have:
             print(f"  {c['name']}: present")

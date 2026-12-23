@@ -56,10 +56,10 @@ services:
       STAGE_EFFORT_BUILD: ${STAGE_EFFORT_BUILD:-}
       STAGE_EFFORT_REVIEW: ${STAGE_EFFORT_REVIEW:-}
       STAGE_EFFORT_RETRO: ${STAGE_EFFORT_RETRO:-}
-      STAGE_BUDGET_ANALYSE: ${STAGE_BUDGET_ANALYSE:-10}
-      STAGE_BUDGET_BUILD: ${STAGE_BUDGET_BUILD:-40}
-      STAGE_BUDGET_REVIEW: ${STAGE_BUDGET_REVIEW:-15}
-      STAGE_BUDGET_RETRO: ${STAGE_BUDGET_RETRO:-5}
+      STAGE_BUDGET_ANALYSE: ${STAGE_BUDGET_ANALYSE:-40}
+      STAGE_BUDGET_BUILD: ${STAGE_BUDGET_BUILD:-70}
+      STAGE_BUDGET_REVIEW: ${STAGE_BUDGET_REVIEW:-45}
+      STAGE_BUDGET_RETRO: ${STAGE_BUDGET_RETRO:-35}
     secrets: [claude_credential, runner_token, odoo_test_db_password]
     volumes:
       - work_data:/work                        # jobs/ (job state, kept 30 days) + one workspace per run

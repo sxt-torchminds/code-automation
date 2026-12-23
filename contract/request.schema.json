@@ -107,7 +107,7 @@
     },
     "simulate": {
       "enum": ["done", "needs_input", "failed", "slow"],
-      "description": "Test runs only. The runner answers with a realistic sample result of this kind within seconds, without calling Claude or touching any repository (no cost). slow answers 'done' after 90 seconds, to test n8n's wait limit."
+      "description": "Test runs only. The runner answers with a realistic sample result of this kind within seconds, without calling Claude or touching any repository (no cost). slow answers 'done' after 135 seconds, to test n8n's wait limit."
     }
   }
 }

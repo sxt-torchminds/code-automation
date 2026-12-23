@@ -54,6 +54,7 @@ the repositories someone installed it on. Without the app files the runner still
 GitHub checks then answer "not set up".
 """
 import base64
+import functools
 import hashlib
 import hmac
 import json
@@ -92,15 +93,18 @@ JOB_RETENTION_DAYS = int(os.environ.get("JOB_RETENTION_DAYS", "30"))   # job fil
 RUN_FOLDER = re.compile(r"^R-\d{8}-\d{1,6}$")
 
 CONTRACT_VERSION = "1"
-MAX_BODY_BYTES = 40_000_000                    # spec documents travel base64-encoded in analyse requests
+MAX_BODY_BYTES = 60_000_000                    # 4 spec documents of 10 MB, base64-encoded (a third more), with room to spare
 MAX_DOCUMENT_BYTES = 10_000_000                 # one document, decoded
 MAX_WEBHOOK_BYTES = 40_000_000                  # GitHub caps a webhook payload at 25 MB (base64 adds a third)
 WORK_DIR = os.environ.get("WORK_DIR", "/work")
-STAGE_TIMEOUT_MINUTES = {"ping": 5, "analyse": 30, "build": 120, "review": 45, "retro": 20, "remember": 10}
+# n8n waits 10 minutes longer than these (STAGE_WAIT_MINUTES in n8n/build_workflows.py): change both together
+STAGE_TIMEOUT_MINUTES = {"ping": 5, "analyse": 60, "build": 240, "review": 90, "retro": 30, "remember": 10}
 CALLBACK_RETRY_DELAYS = (0, 5, 15, 60, 300)     # seconds before each try: about 6 minutes in total
+GITHUB_RETRY_DELAYS = (2, 10, 30)               # a stage's GitHub calls and git: seconds before each further try
 KILL_GRACE_SECONDS = 10                         # SIGTERM first; SIGKILL if still alive after this
 SIMULATED_SECONDS = 2                           # a simulated stage answers after this pause
-SIMULATED_SLOW_SECONDS = 90                     # simulate "slow": tests n8n's wait limit
+# simulate "slow" tests n8n's wait limit: longer than that limit (1 minute) plus the minute n8n may take to notice it
+SIMULATED_SLOW_SECONDS = 135
 
 # Only these variables reach child processes; secrets are added per call, and only the ones it needs.
 PASS_THROUGH = ("PATH", "LANG", "TZ", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy",
@@ -134,7 +138,7 @@ def read_secret(name):
 def claude_auth():
     """The one secret file may hold either kind of Claude credential; switching needs no code change."""
     value = read_secret("claude_credential")
-    if value.startswith("sk-ant-api"):
+    if value.startswith(("sk-ant-api", "sk-ant-svc", "sk-ant-usr")):
         return {"ANTHROPIC_API_KEY": value}, "api_key"
     if value.startswith("sk-ant-oat"):
         return {"CLAUDE_CODE_OAUTH_TOKEN": value}, "subscription_token"
@@ -271,8 +275,27 @@ def app_jwt():
     return f"{head}.{body}.{b64url(signature)}"
 
 
-def github(method, path, auth, body=None, timeout=30):
-    """One GitHub REST call. Returns (status, parsed JSON). Network trouble raises GitHubError."""
+def github(method, path, auth, body=None, timeout=30, delays=()):
+    """One GitHub REST call. Returns (status, parsed JSON). Network trouble raises GitHubError.
+
+    delays: seconds to wait before each further try after a lost connection or a GitHub server error (HTTP 5xx); when
+    the last try fails too, GitHubError. GitHub's refusals (4xx) are answers, never tried again. The stages pass
+    GITHUB_RETRY_DELAYS; the endpoints n8n waits for ask once, to answer within its time limit (30 seconds)."""
+    for tried, delay in enumerate((*delays, None), start=1):
+        try:
+            status, data = github_once(method, path, auth, body, timeout)
+            if status < 500 or not delays:
+                return status, data
+            problem = f"GitHub answered HTTP {status}: {str(data.get('message', ''))[:200]}"
+        except GitHubError as e:
+            problem = str(e)
+        if delay is None:
+            raise GitHubError(problem + (f" (tried {tried} times)" if tried > 1 else ""))
+        log("github_retry", call=f"{method} {path.split('?')[0]}", tried=tried, wait_seconds=delay, error=problem)
+        time.sleep(delay)
+
+
+def github_once(method, path, auth, body, timeout):
     req = urllib.request.Request(GITHUB_API_URL + path, method=method,
                                  data=json.dumps(body).encode() if body is not None else None, headers={
         "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28",
@@ -301,9 +324,9 @@ def repo_name(url):
     return f"{m.group(1)}/{m.group(2)}"
 
 
-def installation_for(repo):
+def installation_for(repo, delays=()):
     """The id of the app installation that covers this repo, or None when the app is not installed on it."""
-    status, data = github("GET", f"/repos/{repo}/installation", auth=app_jwt())
+    status, data = github("GET", f"/repos/{repo}/installation", auth=app_jwt(), delays=delays)
     if status == 404:
         return None
     if status != 200:
@@ -311,7 +334,7 @@ def installation_for(repo):
     return data["id"]
 
 
-def installation_token(installation_id, repos, permissions):
+def installation_token(installation_id, repos, permissions, delays=()):
     """A token limited to these repos (names without owner) and permissions. Raises GitHubError with GitHub's
     reason when the installation cannot grant them (a permission the app lacks, a repo it is not installed on)."""
     key = (installation_id, tuple(sorted(repos)), tuple(sorted(permissions.items())))
@@ -320,7 +343,7 @@ def installation_token(installation_id, repos, permissions):
         if cached and cached[1] - datetime.now(timezone.utc) > timedelta(minutes=5):
             return cached[0]
     status, data = github("POST", f"/app/installations/{installation_id}/access_tokens", auth=app_jwt(),
-                          body={"repositories": sorted(repos), "permissions": permissions})
+                          body={"repositories": sorted(repos), "permissions": permissions}, delays=delays)
     if status != 201:
         raise GitHubError(f"GitHub did not grant a token (HTTP {status}): {data.get('message', '')}")
     expires = datetime.fromisoformat(data["expires_at"].replace("Z", "+00:00"))
@@ -1082,6 +1105,8 @@ SIMULATED_STAGES = ("analyse", "build", "review", "retro", "remember")
 # ---------------------------------------------------------------- job life cycle
 
 def make_result(job, fields):
+    """The contract result of a job. A stage that fails after its agent has finished (a lost connection at the push, for
+    example) keeps what the agent cost: job["cost_usd"], set by the agent call."""
     request = job["request"]
     started = job.get("started_at")
     finished = now_iso()
@@ -1090,7 +1115,7 @@ def make_result(job, fields):
         duration = round((datetime.fromisoformat(finished) - datetime.fromisoformat(started)).total_seconds(), 1)
     result = {"contract_version": CONTRACT_VERSION, "request_id": request["request_id"],
               "run_id": request["run_id"], "stage": request["stage"], "started_at": started,
-              "finished_at": finished, "duration_seconds": duration, "cost_usd": None,
+              "finished_at": finished, "duration_seconds": duration, "cost_usd": job.get("cost_usd"),
               "runner_version": VERSION, **({"agent": job["agent"]} if job.get("agent") else {}), **fields}
     errors = schema_errors(result, RESULT_SCHEMA)
     if errors:
@@ -1440,10 +1465,14 @@ def startup_check():
         sys.exit(1)
 
 
+# the stages work in the background, so they can wait for GitHub to come back
 STAGES.update(stages.make(type("RunnerHelpers", (), {k: staticmethod(v) if callable(v) and not isinstance(v, type) else v
     for k, v in {"WORK_DIR": WORK_DIR, "GIT_CREDENTIAL_HELPER": GIT_CREDENTIAL_HELPER, "StageError": StageError,
                  "GitHubError": GitHubError, "GitHubNotSetUp": GitHubNotSetUp, "log": log, "failure": failure,
-                 "github": github, "installation_for": installation_for, "installation_token": installation_token,
+                 "GITHUB_RETRY_DELAYS": GITHUB_RETRY_DELAYS,
+                 "github": functools.partial(github, delays=GITHUB_RETRY_DELAYS),
+                 "installation_for": functools.partial(installation_for, delays=GITHUB_RETRY_DELAYS),
+                 "installation_token": functools.partial(installation_token, delays=GITHUB_RETRY_DELAYS),
                  "repo_name": repo_name, "run_process": run_process, "base_env": base_env, "claude_auth": claude_auth,
                  "stage_timeout_seconds": stage_timeout_seconds, "db_password": db_password,
                  "oca_sync": oca_sync}.items()})))

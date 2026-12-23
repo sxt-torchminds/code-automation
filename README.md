@@ -34,16 +34,19 @@ move to a supported version.
 
 ## How a run works
 
-1. **Intake:** a form in n8n (or the Intake API) with the client, project name, category, priority and the FS (TS, BRS optional). The run starts from the client's default branch.
-2. **Analyse:** the agent checks the spec and asks questions; the approver answers them by email.
-3. **Gate 1 (human):** approve the technical spec and acceptance criteria, or reject it with what must change, and confirm the category (the requester's choice, or the agent's suggestion when the requester was not sure).
+1. **Intake:** a form in n8n (or the Intake API) with your company email, the client, project name, category, priority and the FS (TS, BRS optional). The run starts from the client's default branch.
+2. **Analyse:** the agent checks the spec and asks questions; the person who submitted the run (the submitter) answers them by email.
+3. **Gate 1 (human):** the submitter approves the technical spec and acceptance criteria, asks for changes or rejects it, and confirms the category (the requester's choice, or the agent's suggestion when the requester was not sure).
 4. **Build:** failing tests first, then code until they pass.
 5. **Gate 2 (automatic):** lint, dependencies, install, tests, coverage, no core changes.
 6. **Review:** a second agent reviews the change and opens a pull request.
-7. **Gate 3 (human, in GitHub):** a developer reviews and merges the pull request; GitHub tells n8n.
-8. **Gate 4 (human):** UAT result and release sign-off (can be switched off).
+7. **Gate 3 (human, in GitHub):** a developer other than the submitter reviews and merges the pull request; GitHub tells n8n.
+8. **Gate 4 (human):** the submitter records the UAT result and the release (can be switched off).
 9. **Retro:** as-built TS and proposed lessons.
-10. **Gate 5 (human):** the curator keeps, edits or rejects each lesson; the kept ones go to the client's memory repo.
+10. **Gate 5 (human):** the submitter keeps, edits or rejects each lesson; the kept ones go to the client's memory repo.
+
+The admins get copies of the start, end, cost limit, retry and reminder emails, without links (`n8n/README.md`, "Who gets
+which email").
 
 Every step is recorded in n8n data tables (`ca_runs`, `ca_run_events`, `ca_memory_decisions`). See `n8n/README.md`.
 
@@ -62,7 +65,7 @@ Every step is recorded in n8n data tables (`ca_runs`, `ca_run_events`, `ca_memor
 **Adding OCA repositories for a client:** on the *Add a client* form, or later with the *Change a client's OCA
 repositories* form (admins; the API action `set_oca`). Each repository is checked on GitHub (it exists under OCA and
 has a branch for the client's Odoo version) before it is saved, and the library fetches it at once. During a run the agent may also propose a
-repository the client does not run; the approver decides at Gate 1 (*Add to the client* or *Do not add*). A client
+repository the client does not run; the submitter decides at Gate 1 (*Add to the client* or *Do not add*). A client
 without OCA repositories works exactly as before. Details: `runner/README.md` ("OCA") and `n8n/README.md` ("OCA").
 
 ## Repository layout

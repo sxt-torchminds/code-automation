@@ -73,7 +73,7 @@
       ],
       "credentials": {
         "httpHeaderAuth": {
-          "id": "abZknKDWb14Aa1J5",
+          "id": "caCodeRunnerM001",
           "name": "Code runner"
         }
       },
@@ -399,7 +399,7 @@
       ],
       "credentials": {
         "httpHeaderAuth": {
-          "id": "abZknKDWb14Aa1J5",
+          "id": "caCodeRunnerM001",
           "name": "Code runner"
         }
       },
@@ -445,7 +445,7 @@
       ],
       "credentials": {
         "httpHeaderAuth": {
-          "id": "caGateDecision01",
+          "id": "caGateDecisionM1",
           "name": "Gate decision"
         }
       },
@@ -820,7 +820,7 @@
       ],
       "credentials": {
         "httpHeaderAuth": {
-          "id": "abZknKDWb14Aa1J5",
+          "id": "caCodeRunnerM001",
           "name": "Code runner"
         }
       },
@@ -898,7 +898,7 @@
       ],
       "credentials": {
         "httpHeaderAuth": {
-          "id": "caGateDecision01",
+          "id": "caGateDecisionM1",
           "name": "Gate decision"
         }
       },

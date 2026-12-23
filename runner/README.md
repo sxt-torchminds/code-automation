@@ -62,8 +62,8 @@ Web Token with the key (RS256, 9 minutes), finds the app installation that cover
 installation token limited to that repository and to the permissions needed (code repo: contents and pull requests
 write; memory repo: contents write). Tokens last an hour, are kept in memory only and reused until 5 minutes before
 they expire. The app reaches only repositories it is installed on. Without the app files the runner still serves
-simulations; the GitHub checks answer "not set up". Unit tests against a pretend GitHub:
-`python runner/tests/test_github_app.py`.
+simulations; the GitHub checks answer "not set up". Its unit tests use a
+pretend GitHub (Tests, below).
 
 ## Safety nets
 
@@ -75,12 +75,15 @@ simulations; the GitHub checks answer "not set up". Unit tests against a pretend
 | Jobs still waiting in the queue during a restart | Started again after the restart | the normal result |
 | n8n unreachable when the result is ready | Retried after 5 s, 15 s, 1 min and 5 min; at the next start-up if the runner restarted meanwhile | the result, late |
 | n8n refuses the result (execution stopped, or its wait limit passed) | Not retried; logged as `callback_gave_up`; the result stays readable at `GET /jobs/<id>` | nothing |
+| The connection to GitHub is lost during a stage, or GitHub answers with a server error (5xx) | The call, or the git command, is tried again after 2, 10 and 30 seconds (`GITHUB_RETRY_DELAYS`; git also gives up on a connection that is silent for 2 minutes). A refusal (no permission, no such branch) is never tried again, and a pull request is never opened twice | nothing, when a further try works; else `failed`, `retryable: true`, with the agent's cost if it had finished |
 | The same request is sent twice (n8n retry) | Only one job runs | one result |
 
 `retryable: true` in the error means sending the stage again (with a new `request_id`) may succeed.
 
-Default time limits (minutes): ping 5, analyse 30, build 120, review 45, retro 20, remember 10. The n8n Wait node's
-limit must be longer than the stage limit plus about 6 minutes of call-back retries.
+Default time limits (minutes): ping 5, analyse 60, build 240, review 90, retro 30, remember 10 (`STAGE_TIMEOUT_MINUTES` in
+`app.py`). The agent stops 10 minutes earlier, so the runner can finish its own work. n8n waits 10 minutes longer than
+the limit (`STAGE_WAIT_MINUTES` in `n8n/build_workflows.py`), for the call-back retries: change both together. Time in
+the queue does not count.
 
 Job files are kept 30 days after delivery (`JOB_RETENTION_DAYS`), then deleted at the next start.
 
@@ -89,14 +92,14 @@ Job files are kept 30 days after delivery (`JOB_RETENTION_DAYS`), then deleted a
 | Stage | Does | Claude | Spending cap |
 |---|---|---|---|
 | `ping` | Connection test: a child process sleeps `input.delay_seconds` (0 to 3600), then answers `pong` | no | - |
-| `analyse` | Reads the spec documents and the client's memory; asks questions, or writes the technical spec draft (`details.ts_draft`, module name, acceptance criteria, category) | reads only | USD 10 |
-| `build` | Tests first, then the module, on branch `run/<run-id>`; runs the Gate 2 checks itself until they pass (at most five full runs); then the runner runs them once more, commits and pushes | edits `repo/` only | USD 40 |
-| `review` | A second agent (new session) reviews the change against the spec and fixes small things; the runner keeps the fixes only if Gate 2 still passes, then opens (or updates) the pull request with the checks, the review and the spec | edits `repo/` only | USD 15 |
-| `retro` | After the merge: as-built spec, release notes, at most five lessons for the memory (a sensitive lesson is never global) | reads only | USD 5 |
+| `analyse` | Reads the spec documents and the client's memory; asks questions, or writes the technical spec draft (`details.ts_draft`, module name, acceptance criteria, category) | reads only | USD 40 |
+| `build` | Tests first, then the module, on branch `run/<run-id>`; runs the Gate 2 checks itself until they pass (at most five full runs); then the runner runs them once more, commits and pushes | edits `repo/` only | USD 70 |
+| `review` | A second agent (new session) reviews the change against the spec and fixes small things; the runner keeps the fixes only if Gate 2 still passes, then opens (or updates) the pull request with the checks, the review and the spec | edits `repo/` only | USD 45 |
+| `retro` | After the merge: as-built spec, release notes, at most five lessons for the memory (a sensitive lesson is never global) | reads only | USD 35 |
 | `remember` | Appends the lessons kept at Gate 5 to the memory repo (`global/`, `client/` or `projects/<project>/lessons.md`) and commits | no | - |
 
 The caps are Claude Code's `--max-budget-usd` per stage (`STAGE_BUDGET_ANALYSE`, `_BUILD`, `_REVIEW`, `_RETRO`); n8n's
-cost limit (`max_run_cost_usd`, USD 250) covers the whole run. A stage that hits its cap fails with the cost kept, and
+cost limit (`max_run_cost_usd`, USD 350) covers the whole run. A stage that hits its cap fails with the cost kept, and
 n8n counts it.
 
 **Cost of a stage.** A stage that continues an earlier Claude Code session gets the session's running total back
@@ -145,7 +148,7 @@ session. Review and retro start fresh. Sessions live in the `claude_data` volume
 |---|---|
 | Read, Glob and Grep inside the workspace and the Odoo source | Every other path: `/run/secrets`, the GitHub App key, the job store, other runs' workspaces, `/tmp`, `/etc`, home |
 | Edit and Write inside `repo/` (not `repo/.git`) | Writing anywhere else |
-| `git -C repo status / diff / log / show`, and the Gate 2 checks | Every other command (no commit, push, curl, python), web fetch and search, sub-agents |
+| `git -C repo status / diff / log / show` (also with the repository's full path), and the Gate 2 checks; one command per call | Every other command (no commit, push, curl, python), web fetch and search, sub-agents |
 
 Checked against the real Claude Code: reads and searches outside the workspace, writes outside `repo/`, and other
 commands were all refused. **The agent never gets a GitHub token**: the runner clones, commits, pushes and opens the
@@ -213,16 +216,20 @@ module" still judge only the client's module. The self-test's `oca_refs` lists t
 commits and anything missing.
 
 **Simulation.** A request with `"simulate": "done" | "needs_input" | "failed" | "slow"` gets a realistic sample result
-of that kind after 2 seconds (`slow`: a `done` result after 90 seconds, to test n8n's wait limit), through the same
+of that kind after 2 seconds (`slow`: a `done` result after 135 seconds, to test n8n's wait limit), through the same
 queue, job file and call-back as a real stage. It calls no AI, touches no repository and costs nothing. It echoes what
 it received (documents with their checksums, answers, gate feedback, the continued session), so tests can prove that
 n8n sent the right input. Every simulated result carries `details.simulated: true`, "(simulated)" in its summary, and
 a sample `cost_usd`.
 
-**Tests.** `python runner/tests/test_github_app.py` (GitHub App code, pretend GitHub). The stages, inside the runner
-(a scripted stand-in for Claude, local git remotes, a fake OCA library and a stand-in Odoo Enterprise made of local
+**Tests.** Both run inside the runner, on any host. The GitHub App code, against a pretend GitHub (seconds):
+
+    docker cp runner/tests/test_github_app.py code-automation-runner-1:/tmp/test_github_app.py
+    docker exec -e RUNNER_DIR=/runner code-automation-runner-1 python3 /tmp/test_github_app.py
+
+The stages (a scripted stand-in for Claude, local git remotes, a fake OCA library and a stand-in Odoo Enterprise made of local
 git repositories, never the real ones; the Gate 2 checks are real, in the sandbox of each version: an Odoo 16.0 client
-is installed and tested on real Odoo 16; about 12 minutes):
+is installed and tested on real Odoo 16; lost connections are played by a stand-in for git; about 13 minutes):
 
     docker cp runner/tests/test_stages.py code-automation-runner-1:/tmp/test_stages.py
     docker exec -e RUNNER_DIR=/runner code-automation-runner-1 python3 /tmp/test_stages.py
@@ -231,6 +238,7 @@ is installed and tested on real Odoo 16; about 12 minutes):
 
 One JSON line per event: `docker compose logs runner`. Events: `started`, `job_accepted`, `job_started`,
 `job_finished`, `callback_sent`, `callback_retry`, `callback_gave_up`, `job_interrupted`, `job_requeued`,
-`stopping`, `stopped`, `selftest`, `client_checked`, `agent_started`, `agent_finished` (cost, turns),
+`stopping`, `stopped`, `selftest`, `client_checked`, `github_retry` (a lost connection, tried again), `agent_started`,
+`agent_finished` (cost, turns),
 `workspace_deleted`. Secret values are never logged. The sandbox logs `check_started`, `check_finished` and
 `check_refused`: `docker compose logs odoo-check`.

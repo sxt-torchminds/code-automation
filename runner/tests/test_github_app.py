@@ -1,7 +1,10 @@
 """
 Unit tests for the runner's GitHub App code, against a pretend GitHub served on 127.0.0.1.
 
-    python runner/tests/test_github_app.py
+    docker cp runner/tests/test_github_app.py code-automation-runner-1:/tmp/test_github_app.py
+    docker exec -e RUNNER_DIR=/runner code-automation-runner-1 python3 /tmp/test_github_app.py
+
+It runs inside the runner: the runner's code needs Linux.
 
 The pretend GitHub checks what the real one checks: the app's JSON Web Token must be RS256-signed with the
 app's key and carry the app id, an installation token must be asked for with the repositories and permissions it
@@ -13,6 +16,9 @@ import hashlib
 import hmac
 import json
 import os
+import shutil
+import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -20,14 +26,17 @@ import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest import mock
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-RUNNER = os.path.dirname(HERE)
-ROOT = os.path.dirname(RUNNER)
+RUNNER = os.environ.get("RUNNER_DIR") or os.path.dirname(HERE)
+# the image keeps the contract inside the runner's folder, the repository next to it
+CONTRACT = next(p for p in (os.path.join(RUNNER, "contract"), os.path.join(os.path.dirname(RUNNER), "contract"))
+                if os.path.isdir(p))
 APP_ID = 424242
 KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
 
@@ -53,6 +62,8 @@ class FakeGitHub:
         self.tokens = {}                  # token -> (installation id, repo names)
         self.token_requests = []
         self.jwt_seen = []
+        self.trouble = []                 # what goes wrong with the next calls: "drop" (no answer) or an HTTP status
+        self.calls = []                   # every call that arrived: (method, path)
 
     def check_jwt(self, auth):
         head, body, sig = auth.split(".")
@@ -125,7 +136,13 @@ class Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length") or 0)
         body = json.loads(self.rfile.read(length)) if length else None
         assert self.headers.get("X-GitHub-Api-Version") == "2022-11-28"
-        status, data = FAKE.handle(method, self.path, auth, body)
+        FAKE.calls.append((method, self.path))
+        trouble = FAKE.trouble.pop(0) if FAKE.trouble else None
+        if trouble == "drop":
+            self.close_connection = True
+            self.connection.shutdown(socket.SHUT_RDWR)
+            return
+        status, data = (trouble, {"message": "Server trouble"}) if trouble else FAKE.handle(method, self.path, auth, body)
         raw = json.dumps(data).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
@@ -149,9 +166,10 @@ APP_DIR = tempfile.mkdtemp(prefix="ca-github-app-")
 for k in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"):
     os.environ.pop(k, None)
 os.environ.update(GITHUB_APP_DIR=APP_DIR, GITHUB_API_URL=f"http://127.0.0.1:{SERVER.server_address[1]}",
-                  CONTRACT_DIR=os.path.join(ROOT, "contract"), SECRETS_DIR=APP_DIR)
+                  CONTRACT_DIR=CONTRACT, SECRETS_DIR=APP_DIR, WORK_DIR=os.path.join(APP_DIR, "work"))
 sys.path.insert(0, RUNNER)
 import app  # noqa: E402
+import stages  # noqa: E402
 
 CODE, MEMORY = "https://github.com/acme-co/acme-addons.git", "https://github.com/our-co/memory-acme.git"
 
@@ -347,6 +365,107 @@ class WithApp(unittest.TestCase):
         self.assertEqual((status, body["valid"]), (200, False))
         self.assertEqual(app.verify_webhook({"signature": "", "body_base64": b64})[1]["reason"], "no signature")
         self.assertEqual(app.verify_webhook({"signature": good, "body_base64": "%%%"})[0], 400)
+
+
+class LostConnections(unittest.TestCase):
+    """A stage tries GitHub again after a lost connection or a server error; a refusal is an answer. What n8n waits for
+    is asked once, as n8n has its own time limit and retries."""
+
+    def setUp(self):
+        set_up_app()
+        app.TOKENS.clear()
+        FAKE.trouble, FAKE.calls = [], []
+        self.waits = []
+        patch = mock.patch.object(app.time, "sleep", self.waits.append)      # the same module object in stages.py
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.addCleanup(FAKE.trouble.clear)
+
+    def patient(self, repo="acme-co/acme-addons"):
+        return app.installation_for(repo, delays=app.GITHUB_RETRY_DELAYS)
+
+    def test_tried_again_until_github_answers(self):
+        FAKE.trouble = ["drop", 503, "drop"]
+        self.assertEqual(self.patient(), 11)
+        self.assertEqual(self.waits, [2, 10, 30])
+        self.assertEqual(len(FAKE.calls), 4)
+
+    def test_gives_up_with_a_plain_message(self):
+        for trouble, words in (("drop", "could not be reached"), (502, "GitHub answered HTTP 502: Server trouble")):
+            with self.subTest(trouble):
+                FAKE.trouble, FAKE.calls = [trouble] * 9, []
+                with self.assertRaises(app.GitHubError) as e:
+                    self.patient()
+                self.assertIn(words, str(e.exception))
+                self.assertIn("(tried 4 times)", str(e.exception))
+                self.assertEqual(len(FAKE.calls), 4)
+
+    def test_a_refusal_is_not_tried_again(self):
+        self.assertIsNone(self.patient("our-co/other"))                         # 404: not installed
+        FAKE.trouble = [403]
+        with self.assertRaises(app.GitHubError):
+            self.patient()
+        self.assertEqual((len(FAKE.calls), self.waits), (2, []))
+
+    def test_n8n_gets_its_answer_at_once(self):
+        FAKE.trouble = ["drop"]
+        status, body = app.pr_status({"repo": "acme-co/acme-addons", "pull_number": 6, "branch": "run/R-20261220-8",
+                                      "since": "2026-12-20T09:00:00Z"})
+        self.assertEqual((status, len(FAKE.calls), self.waits), (502, 1, []))
+        self.assertNotIn("tried", body["error"])
+
+    def test_the_stages_are_the_patient_ones(self):
+        """The real stage table: remember gets its token and files the lesson although GitHub drops calls on the way."""
+        bare = os.path.join(APP_DIR, "remotes", "our-co", "memory-acme.git")
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", bare], check=True)
+        self.addCleanup(shutil.rmtree, os.path.join(APP_DIR, "remotes"))
+        FAKE.trouble = ["drop", None, "drop"]                                   # the installation, then its token
+        job = {"request": {"run_id": "R-20261220-0001", "request_id": "R-20261220-0001-remember-1", "stage": "remember",
+                           "client": "acme", "project": "Limits", "client_profile": {"memory_repo": MEMORY},
+                           "input": {"entries": [{"id": "M1", "statement": "Keep it short.", "level": "client"}]}}}
+        with mock.patch.object(stages, "GIT_BASE_URL", "file://" + os.path.join(APP_DIR, "remotes")):
+            result = app.STAGES["remember"][1](job)
+        self.assertEqual(result["status"], "done", result)
+        self.assertEqual(self.waits, [2, 2])
+
+    def test_git_messages(self):
+        """What the installed git really says: a lost connection and a server error are worth another try, a refusal is not."""
+        answers = {"empty": b"", "503": b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n",
+                   "cut": b"HTTP/1.1 200 OK\r\nContent-Type: application/x-git-upload-pack-advertisement\r\n"
+                          b"Content-Length: 5000\r\n\r\n001e# service=git-upload-pack\n",
+                   "silent": None, "403": b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n",
+                   "404": b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"}
+        for name, answer in answers.items():
+            with self.subTest(name), socket.create_server(("127.0.0.1", 0)) as server:
+                kept = []
+
+                def serve():
+                    while True:
+                        try:
+                            conn, _ = server.accept()
+                        except OSError:
+                            return
+                        conn.recv(65536)
+                        if answer is None:
+                            kept.append(conn)                                    # never answers
+                            continue
+                        conn.sendall(answer)
+                        conn.close()
+                threading.Thread(target=serve, daemon=True).start()
+                r = subprocess.run(["git", "-c", "http.lowSpeedLimit=1", "-c", "http.lowSpeedTime=2", "ls-remote",
+                                    f"http://127.0.0.1:{server.getsockname()[1]}/x.git"], capture_output=True, text=True,
+                                   env={**os.environ, "GIT_TERMINAL_PROMPT": "0"}, timeout=30)
+                self.assertNotEqual(r.returncode, 0)
+                self.assertEqual(stages.connection_lost(r.stderr), name not in ("403", "404"), r.stderr)
+        for text in ("fatal: unable to access 'https://github.com/a/b.git/': CONNECT tunnel failed, response 503",
+                     "fatal: unable to access 'https://github.com/a/b.git/': Could not resolve proxy: egress",
+                     "error: RPC failed; curl 56 Recv failure: Connection reset by peer\nfatal: early EOF"):
+            self.assertTrue(stages.connection_lost(text), text)
+        for text in ("fatal: unable to access 'https://example.com/': CONNECT tunnel failed, response 403",
+                     "error: RPC failed; HTTP 403 curl 22 The requested URL returned error: 403\n"
+                     "fatal: the remote end hung up unexpectedly",
+                     " ! [rejected] main -> main (fetch first)", "fatal: Authentication failed for 'https://github.com/a/b.git/'"):
+            self.assertFalse(stages.connection_lost(text), text)
 
 
 if __name__ == "__main__":

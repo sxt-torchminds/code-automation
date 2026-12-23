@@ -41,7 +41,8 @@ import os
 import re
 import shutil
 import subprocess
-from datetime import datetime, timezone
+import time
+from datetime import datetime
 
 import refs_sync
 
@@ -58,7 +59,7 @@ STAGE_MODEL = {s: os.environ.get(f"STAGE_MODEL_{s.upper()}", "").strip() or CLAU
 STAGE_EFFORT = {s: os.environ.get(f"STAGE_EFFORT_{s.upper()}", "").strip().lower() or e
                 for s, (_, e) in STAGE_DEFAULTS.items()}
 STAGE_BUDGET_USD = {s: float(os.environ.get(f"STAGE_BUDGET_{s.upper()}", d))
-                    for s, d in (("analyse", 10), ("build", 40), ("review", 15), ("retro", 5))}
+                    for s, d in (("analyse", 40), ("build", 70), ("review", 45), ("retro", 35))}
 RUNNER_DIR = os.environ.get("RUNNER_DIR", "/runner")
 PROMPTS_DIR = os.path.join(RUNNER_DIR, "prompts")
 PLAYBOOKS_DIR = os.path.join(RUNNER_DIR, "playbooks")
@@ -99,13 +100,15 @@ def oca_dirs(repos, series=None):
     return [os.path.join(oca_library_path(series), r) for r in repos]
 
 
-def tools(stage, folders=()):
+def tools(stage, folders=(), ws=""):
     """folders: what the agent may read besides the workspace: the client's Odoo source first, then the client's OCA
-    repositories and (for an Enterprise client) Odoo Enterprise."""
+    repositories and (for an Enterprise client) Odoo Enterprise. ws: the workspace, so that the read-only git commands
+    also work with the repository's full path, which agents tend to use."""
     source, *more = list(folders) or [ODOO_SOURCE]
     read = ["Read(./**)", f"Read(/{source}/**)", "Glob(./**)", f"Glob(/{source}/**)", "Grep(./**)",
-            f"Grep(/{source}/**)", "Bash(git -C repo log:*)",
-            "Bash(git -C repo show:*)", "Bash(git -C repo diff:*)", "Bash(git -C repo status:*)"]
+            f"Grep(/{source}/**)"]
+    read += [f"Bash(git -C {repo} {command}:*)" for repo in ("repo", *([f"{ws}/repo"] if ws else []))
+             for command in ("log", "show", "diff", "status")]
     for folder in more:
         read += [f"Read(/{folder}/**)", f"Glob(/{folder}/**)", f"Grep(/{folder}/**)"]
     if stage in ("build", "review"):
@@ -145,7 +148,7 @@ SCHEMAS = {
 }
 
 
-def claude_argv(stage, prompt, system, kind, resume=None, folders=()):
+def claude_argv(stage, prompt, system, kind, resume=None, folders=(), ws=""):
     """The Claude Code command line of one stage. folders: what the agent may read besides the workspace (see tools):
     the client's Odoo source, its own OCA repositories and, for an Enterprise client, Odoo Enterprise; nothing else."""
     argv = ["claude", "-p", "Read CLAUDE.md in the working directory first.\n\n" + prompt,
@@ -153,7 +156,7 @@ def claude_argv(stage, prompt, system, kind, resume=None, folders=()):
             "--max-budget-usd", f"{STAGE_BUDGET_USD[stage]:g}",
             "--permission-mode", "dontAsk", "--permission-prompts", "none",
             "--append-system-prompt", system, "--add-dir", *(list(folders) or [ODOO_SOURCE]),
-            "--allowedTools", *tools(stage, folders), "--disallowedTools", *DENIED]
+            "--allowedTools", *tools(stage, folders, ws), "--disallowedTools", *DENIED]
     if kind == "api_key":
         argv.insert(1, "--bare")       # no local hooks or settings: every run starts the same way
     argv += ["--model", STAGE_MODEL[stage], "--effort", STAGE_EFFORT[stage]]
@@ -183,6 +186,21 @@ def call_cost(total, before):
     if not before or total < before:           # a new session, or a total that does not include the earlier calls
         return total
     return round(total - before, 6)
+
+
+# git's words for a connection that was lost or never made, or a server error (5xx) of GitHub or the egress proxy:
+# worth another try. A refusal (4xx: no permission, no such repository, a site off the allowlist) is not.
+CONNECTION_LOST = re.compile(
+    r"could not resolve (host|proxy)|failed to connect|couldn't connect|empty reply from server|transfer closed|"
+    r"connection (was )?(reset|refused|timed out|closed)|operation (timed out|too slow)|(recv|send) failure|"
+    r"ssl_error_syscall|gnutls (recv|send) error|tls connection was non-properly terminated|unexpected eof|early eof|"
+    r"rpc failed|unexpected disconnect|remote end hung up|http/2 stream|(returned error:|tunnel failed, response) 5\d\d", re.I)
+REFUSED = re.compile(r"(returned error:|response|rpc failed; http) 4\d\d", re.I)
+GIT_STALL_SECONDS = 120                 # git gives up on a connection that has been silent for this long
+
+
+def connection_lost(git_error):
+    return bool(CONNECTION_LOST.search(git_error)) and not REFUSED.search(git_error)
 
 
 class AgentFailed(Exception):
@@ -257,13 +275,21 @@ def make(h):
         # hooks off: a hook in the repo's .git would otherwise run with the runner's rights (and the token on push)
         cfg = ["-c", f"user.name={BOT_NAME}", "-c", f"user.email={BOT_EMAIL}", "-c", "advice.detachedHead=false",
                "-c", "core.hooksPath=/dev/null"]
-        if token:
+        if token:                       # git talks to GitHub: a lost connection is tried again, then a Retry gate
             env["GH_TOKEN"] = token
-            cfg += ["-c", "credential.helper=", "-c", f"credential.helper={h.GIT_CREDENTIAL_HELPER}"]
-        code, out, err = h.run_process(job, ["git", *cfg, *args], env, 900, cwd=cwd)
-        if code not in ok_codes:
-            raise h.StageError(f"git {args[0]} failed: {(err or out).strip()[-500:]}")
-        return out.strip()
+            cfg += ["-c", "credential.helper=", "-c", f"credential.helper={h.GIT_CREDENTIAL_HELPER}",
+                    "-c", "http.lowSpeedLimit=1", "-c", f"http.lowSpeedTime={GIT_STALL_SECONDS}"]
+        for tried, delay in enumerate((*(h.GITHUB_RETRY_DELAYS if token else ()), None), start=1):
+            code, out, err = h.run_process(job, ["git", *cfg, *args], env, 900, cwd=cwd)
+            if code in ok_codes:
+                return out.strip()
+            problem = f"git {args[0]} failed: {(err or out).strip()[-500:]}"
+            if not token or not connection_lost(err):
+                raise h.StageError(problem)
+            if delay is None:
+                raise h.GitHubError(f"{problem} (tried {tried} times)")
+            h.log("github_retry", call=f"git {args[0]}", tried=tried, wait_seconds=delay, error=problem)
+            time.sleep(delay)
 
     def remote(repo):
         return f"{GIT_BASE_URL}/{repo}.git"
@@ -279,7 +305,16 @@ def make(h):
             if os.path.exists(path):
                 shutil.rmtree(path)
             git(job, ws, "clone", "--no-tags", *(["--depth", str(depth)] if depth else []), remote(repo), folder, token=token)
+        ignore_compiled_files(path)
         return path
+
+    def ignore_compiled_files(path):
+        """Compiled Python files (left by the checks) are never part of a change. Set in the clone only, so the client's
+        own .gitignore stays as it is."""
+        exclude = os.path.join(path, ".git", "info", "exclude")
+        os.makedirs(os.path.dirname(exclude), exist_ok=True)
+        with open(exclude, "w", encoding="utf-8") as fh:
+            fh.write("__pycache__/\n*.py[co]\n")
 
     def has_commits(job, path):
         return bool(git(job, path, "rev-parse", "--verify", "-q", "HEAD", ok_codes=(0, 1)))
@@ -519,6 +554,11 @@ Quick, while writing (manifest, lint, dependencies, changed files, acceptance cr
     {check} --skip-install
 Prints JSON; every check must be ok.
 
+## Commands
+
+You are in the workspace folder already. Only the commands in this file are allowed, one per call: a command joined to
+another one (cd, ;, &&, |) is refused as a whole. Read, list and search files with the Read, Glob and Grep tools.
+
 ## See the change
 
     git -C repo status
@@ -614,7 +654,8 @@ Rules:
             raise AgentFailed("The runner's model settings are wrong: " + "; ".join(problems), False)
         auth, kind = h.claude_auth()
         env = {**h.base_env(), **auth, **check_env(f["series"])}
-        argv = claude_argv(stage, prompt, instructions(r["category"], "system"), kind, resume, f["folders"])
+        argv = claude_argv(stage, prompt, instructions(r["category"], "system"), kind, resume, f["folders"],
+                           workspace(r))
         timeout = max(300, h.stage_timeout_seconds(r) - SECONDS_KEPT_FOR_RUNNER)
         h.log("agent_started", request_id=r["request_id"], stage=stage, resume=bool(resume),
               budget_usd=STAGE_BUDGET_USD[stage], model=STAGE_MODEL[stage], effort=STAGE_EFFORT[stage])
@@ -634,7 +675,7 @@ Rules:
         cost = call_cost(total, totals.get(resume) if resume else None)
         if session and cost is not None:
             state(workspace(r), session_costs={**totals, session: total})
-        job["agent"] = agent_used(reply, stage)
+        job["agent"], job["cost_usd"] = agent_used(reply, stage), cost
         h.log("agent_finished", request_id=r["request_id"], stage=stage, cost_usd=cost,
               session_cost_usd=total, turns=reply.get("num_turns"),
               outcome=reply.get("subtype"))
@@ -768,14 +809,21 @@ Rules:
                 "---\nOpened by the code-automation runner. Review here: **Merge** or **Request changes** decides "
                 "Gate 3 of the run, and the run follows this pull request.")[:65000]
         title = f"[{r['run_id']}] {r['project']}"[:250]
-        status, prs = h.github("GET", f"/repos/{f['code_repo']}/pulls?state=open&head={owner}:{f['branch']}", auth=f["token"])
-        if status == 200 and prs:
-            number = prs[0]["number"]
-            status, pr = h.github("PATCH", f"/repos/{f['code_repo']}/pulls/{number}", auth=f["token"],
-                                  body={"title": title, "body": body})
-        else:
-            status, pr = h.github("POST", f"/repos/{f['code_repo']}/pulls", auth=f["token"],
-                                  body={"title": title, "head": f["branch"], "base": f["base"], "body": body})
+
+        def update_open_one():
+            """Updates the branch's open pull request. None when there is none."""
+            status, prs = h.github("GET", f"/repos/{f['code_repo']}/pulls?state=open&head={owner}:{f['branch']}",
+                                   auth=f["token"])
+            if status != 200 or not prs:
+                return None
+            return h.github("PATCH", f"/repos/{f['code_repo']}/pulls/{prs[0]['number']}", auth=f["token"],
+                            body={"title": title, "body": body})
+
+        status, pr = update_open_one() or h.github(
+            "POST", f"/repos/{f['code_repo']}/pulls", auth=f["token"],
+            body={"title": title, "head": f["branch"], "base": f["base"], "body": body})
+        if status == 422:               # it exists already: an earlier try opened it, and only GitHub's answer was lost
+            status, pr = update_open_one() or (status, pr)
         if status not in (200, 201):
             raise h.StageError(f"GitHub did not open the pull request (HTTP {status}): {pr.get('message', '')} "
                                f"{json.dumps(pr.get('errors', ''))[:300]}")
@@ -807,7 +855,11 @@ Rules:
         git(job, f["repo"], "checkout", "-q", "--detach", f"origin/{f['base']}")     # the base branch as it is now
         st = state(f["ws"])
         resume = st.get("sessions", {}).get("analyse") if (inp.get("answers") or inp.get("feedback")) else None
-        answer, session, cost = agent(job, "analyse", instructions(r["category"], "analyse") + from_people(inp), f,
+        # the number Gate 1 and Google Drive show for this draft (rounds that only asked questions do not count)
+        version = len(glob.glob(os.path.join(f["ws"], "report", "ts_draft_v*.md"))) + 1
+        number = (f"\n\n## Draft number\n\nA draft you return now is draft v{version}. Where the specification or the "
+                  f"summary names its version, write v{version}.")
+        answer, session, cost = agent(job, "analyse", instructions(r["category"], "analyse") + from_people(inp) + number, f,
                                       resume)
         state(f["ws"], sessions={**st.get("sessions", {}), "analyse": session})
         if answer["status"] == "needs_input":
@@ -816,7 +868,6 @@ Rules:
         if not MODULE_NAME.match(module) or not draft:
             raise AgentFailed(f"The draft is incomplete: module {module!r} is not a valid module name, or the "
                               "technical spec is empty.", True, cost, session)
-        version = len(glob.glob(os.path.join(f["ws"], "report", "ts_draft_v*.md"))) + 1
         with open(os.path.join(f["ws"], "report", f"ts_draft_v{version}.md"), "w", encoding="utf-8") as fh:
             fh.write(draft)
         state(f["ws"], module=module)
@@ -950,7 +1001,7 @@ Rules:
         if not has_commits(job, path):
             git(job, path, "checkout", "-q", "-b", "main")
         slug = re.sub(r"[^a-z0-9]+", "-", r["project"].lower()).strip("-")[:60] or "project"
-        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        today = datetime.now().strftime("%Y-%m-%d")       # the runner's own time zone (TZ), as in the run record and emails
         titles = {"global": "Lessons for every Odoo project (candidates for the framework's global memory)",
                   "client": f"Lessons: client {r['client']}", "project": f"Lessons: project {r['project']}"}
         written = set()
