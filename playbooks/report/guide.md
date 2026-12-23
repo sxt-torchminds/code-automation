@@ -14,7 +14,7 @@ graph), or (c) an export (XLSX or CSV).
 ## Build
 
 - (a) Printable: an `ir.actions.report` with `report_type` `qweb-pdf`; `binding_model_id` puts it in the Print menu.
-  The template calls `web.external_layout` and prints values with `t-out`, money with
+  The template calls `web.external_layout` and prints values with `t-out` (never `t-raw`), money with
   `t-options="{'widget': 'monetary', 'display_currency': o.currency_id}"`. Extra data comes from an `AbstractModel`
   named `report.<module>.<template_id>` with `_get_report_values(self, docids, data=None)`.
 - (b) Analysis: a model with `_auto = False` whose SQL selects one row per record with a unique `id`; every field

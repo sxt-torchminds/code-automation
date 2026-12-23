@@ -36,7 +36,7 @@ RUN usermod -u 199 _apt \
 
 RUN mkdir -p /work /refs /runner/adapters/odoo && chown odoo:odoo /work
 COPY runner/check_server.py /runner/
-COPY adapters/odoo/check.py /runner/adapters/odoo/
+COPY adapters/odoo/check.py adapters/odoo/conventions.py /runner/adapters/odoo/
 
 ARG FRAMEWORK_VERSION=dev
 LABEL org.opencontainers.image.title="code-automation Gate 2 sandbox, Odoo 16.0" \

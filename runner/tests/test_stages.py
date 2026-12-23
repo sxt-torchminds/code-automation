@@ -452,7 +452,7 @@ class Stages(unittest.TestCase):
         self.assertFalse([n for n in os.listdir(TMP) if n.startswith("hook-ran")], "a git hook in the repo ran")
         argv = calls()[-1]["argv"]
         self.assertEqual(argv[argv.index("--resume") + 1], analyse_session, "the first build continues analyse")
-        self.assertEqual(set(r["checks"]), {"manifest", "lint", "dependencies", "install", "tests", "coverage",
+        self.assertEqual(set(r["checks"]), {"manifest", "lint", "conventions", "dependencies", "install", "tests", "coverage",
                                             "outside_module", "ac_tests"})
         self.assertTrue(r["checks"]["dependencies"]["ok"], r["checks"]["dependencies"])
         self.assertNotIn("oca_dependencies", r["details"])

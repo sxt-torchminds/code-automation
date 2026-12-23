@@ -4,6 +4,8 @@ From Odoo's coding guidelines. What differs per version is in CLAUDE.md ("Odoo .
 first: the approved spec and the approver's notes, the client's memory, CLAUDE.md, the style of the module you are
 changing, this file.
 
+Gate 2 checks what a script can ("conventions"); the reviewer judges the rest.
+
 When you change an existing module, keep its style and keep the change small: no reformatting, no renaming.
 
 ## Module layout
@@ -48,9 +50,11 @@ When you change an existing module, keep its style and keep the change small: no
 - Never `search` or `browse` inside a loop over records: search once, or use a grouped read, `mapped`, `filtered`.
 - Never `cr.commit()` or `cr.rollback()`. To survive one failing record: `with self.env.cr.savepoint():`. Catch
   specific exceptions, around as little code as possible.
-- Raw SQL only when the ORM cannot do it: values as parameters, never put into the text; flush before reading.
+- Raw SQL only when the ORM cannot do it: values as parameters, never put into the text; flush before reading. Names of
+  tables and columns: `psycopg2.sql.Identifier` (16.0) or `SQL.identifier` from `odoo.tools` (20.0).
 - `sudo()` only where the spec needs it, with a comment that says why. Never to silence an access error.
 - `safe_eval`, never `eval`. No key, password or token in code or data files: use system parameters.
+- Never translate a text put together from pieces, or a field's value (`translate=True` on the field does that).
 - User errors: `UserError`, `ValidationError`, `AccessError`, with a translated message. Translate a literal text and
   pass the values as arguments: `_("Order %s is confirmed", order.name)`, never a formatted text.
 - Keys you add to the context start with the module name. A `default_*` key also reaches records created further down.

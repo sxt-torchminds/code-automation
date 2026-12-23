@@ -11,6 +11,8 @@ agent has finished, and that run is the one Gate 2 judges.
 Checks (framework, "Gate 2 checks for Odoo"):
   manifest        the module folder has a valid __manifest__.py for this Odoo version (version, license, depends)
   lint            every Python file compiles; every XML and CSV data file parses
+  conventions     the rules a script can judge (conventions.py: this version's syntax, access rights of new models, no
+                  commit, no secrets, SQL with parameters ...), on what the change touched; minor notes never fail it
   dependencies    every module it depends on (and theirs, all the way down) is a standard Odoo module, a module of the
                   client's repository, or a module of one of the client's OCA repositories, installable on this
                   series, with the Python packages it needs installed
@@ -38,6 +40,7 @@ Versions and editions: the same script runs in each series' sandbox (ODOO_SERIES
 oca.json also says the client's edition and where this series' Odoo Enterprise copy is ("enterprise", empty when it is
 not configured). For an Enterprise client the Enterprise modules are on the addons path, ahead of Community, as in
 production. A Community client may never depend on an Enterprise module: the dependencies check says so plainly.
+The output also has "conventions": every finding of that check ({severity, rule, file, line, message}), minor notes too.
 The output then has "enterprise": {"commit": ..., "dependencies": [{module, license, direct}]} when it is used.
 Runs on the Python of each supported Odoo (3.9 for 16.0 and newer).
 """
@@ -55,6 +58,9 @@ import time
 import urllib.request
 import uuid
 import xml.etree.ElementTree as ET
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))      # the sandbox runs python3 -I, which leaves it out
+import conventions                                                  # noqa: E402  (next to this script)
 
 ODOO_SERIES = os.environ.get("ODOO_SERIES", "20.0")
 ODOO_ADDONS = os.environ.get("ODOO_ADDONS", "/usr/lib/python3/dist-packages/odoo/addons")
@@ -461,9 +467,22 @@ def install_and_test(repo, module, workdir, log_path, oca_paths=(), library="", 
     return install, tests, coverage
 
 
+def fork_point(repo, base):
+    """Where the run branch left the base branch, so later merges into the base do not count as changes."""
+    return git(repo, "merge-base", base, "HEAD").strip() if base else ""
+
+
+def conventions_check(path, repo, module, manifest, base):
+    """(check, findings). A module it cannot read fails the check: Gate 2 never passes something it did not look at."""
+    try:
+        findings = conventions.run(path, ODOO_SERIES, manifest, repo, module, fork_point(repo, base) or base)
+    except Exception as e:
+        return check(False, f"the module could not be checked: {type(e).__name__}: {e}"), []
+    return check(*conventions.summary(findings)), findings[:200]
+
+
 def outside_check(repo, module, base):
-    # from where the run branch left the base branch, so later merges into the base do not count as changes
-    fork = git(repo, "merge-base", base, "HEAD").strip() if base else ""
+    fork = fork_point(repo, base)
     changed = set(git(repo, "diff", "--name-only", fork or base).split()) if base else set()
     changed |= set(git(repo, "ls-files", "--others", "--exclude-standard").split())
     outside = sorted(f for f in changed if not f.startswith(module + "/"))
@@ -542,6 +561,9 @@ def main():
     checks = {}
     checks["manifest"], manifest = manifest_check(path)
     checks["lint"] = lint_check(path, manifest) if os.path.isdir(path) else check(False, "no module folder")
+    findings = []
+    if os.path.isdir(path):
+        checks["conventions"], findings = conventions_check(path, o.repo, o.module, manifest, o.base)
     oca = oca_setup(os.getcwd())
     oca_facts, oca_paths = {"repos": dict(oca["commits"]), "dependencies": []}, []
     enterprise = oca["enterprise"] if oca["edition"] == "enterprise" else ""
@@ -563,7 +585,7 @@ def main():
     checks["ac_tests"] = ac_check(path, o.ts)
     ok = all(c["ok"] for c in checks.values())
     out = {"module": o.module, "ok": ok, "checks": checks, "files_changed": changed, "oca": oca_facts,
-           "odoo": odoo_release()}
+           "odoo": odoo_release(), "conventions": findings}
     if enterprise:
         out["enterprise"] = {"commit": oca["enterprise_commit"],
                              "dependencies": sorted(oca.get("enterprise_used", {}).values(),

@@ -11,6 +11,8 @@ branch that is already checked out. Follow the conventions in rules/ (CLAUDE.md 
    security/ir.model.access.csv).
 3. Run the Gate 2 checks (command in CLAUDE.md) and fix what fails. Use the quick form (--skip-install) while
    you write, and the full form to finish. Stop after five full runs that still fail.
+   The "conventions" check fails on broken rules. Its minor notes (in the output's "conventions" list) do not fail it:
+   fix the ones that are right, and leave the others.
 
 Dependencies: only standard Odoo modules, modules in repo/, and the client's OCA modules listed in CLAUDE.md (and any
 the approver added at Gate 1, below). Reuse an OCA module by depending on it and extending it; never copy its code

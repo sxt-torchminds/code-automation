@@ -11,7 +11,10 @@ CLAUDE.md: no copied OCA code, and an OCA module is extended rather than duplica
 dead code. In a module that existed before, judge only what this change touches.
 
 Fix what you find directly in the module (small, safe changes only), then run the full Gate 2 checks (command in
-CLAUDE.md) so the change still passes. Do not commit; the runner does.
+CLAUDE.md) so the change still passes. The "conventions" check lists minor notes that do not fail it: judge each one
+(a sudo() without a reason, portal users who may change records), and fix or report the ones that matter. A script
+finds only what it can match: what the rules in rules/ ask beyond that is yours to judge. Do not commit; the runner
+does.
 
 Your summary is shown to the approver and opens the pull request description: say what you found and
 changed, in plain words. Do not mention committing, pushing or the pull request; the runner adds those facts.

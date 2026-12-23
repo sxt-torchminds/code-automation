@@ -156,7 +156,8 @@ pull request with an installation token, which reaches git through the environme
 with hooks switched off, so a hook written into the repo never runs.
 
 **Gate 2** (`adapters/odoo/check.py`, a stand-in for the adapter owner's checks with the same output): manifest,
-lint (Python compiles; XML and CSV parse; manifest data files exist), install in a fresh database, the module's own
+lint (Python compiles; XML and CSV parse; manifest data files exist), conventions (the rules a script can judge, on what
+the change touched: [adapters/README.md](../adapters/README.md), "The conventions check"), install in a fresh database, the module's own
 tests, coverage of the module's code of 80% or more, no file changed outside the module, and a test for every AC-n of
 the approved spec. Installing a module runs code the agent wrote, so the checks run in the **Gate 2 sandbox** of the
 client's Odoo version (service `odoo-check`, same image, for 20.0; `odoo-check-16`, the official 16.0 image, for 16.0):
@@ -226,6 +227,11 @@ a sample `cost_usd`.
 
     docker cp runner/tests/test_github_app.py code-automation-runner-1:/tmp/test_github_app.py
     docker exec -e RUNNER_DIR=/runner code-automation-runner-1 python3 /tmp/test_github_app.py
+
+The conventions check, on small good and bad modules and on some of Odoo's own (under a minute):
+
+    docker cp runner/tests/test_conventions.py code-automation-runner-1:/tmp/test_conventions.py
+    docker exec -e RUNNER_DIR=/runner code-automation-runner-1 python3 /tmp/test_conventions.py
 
 The stages (a scripted stand-in for Claude, local git remotes, a fake OCA library and a stand-in Odoo Enterprise made of local
 git repositories, never the real ones; the Gate 2 checks are real, in the sandbox of each version: an Odoo 16.0 client
