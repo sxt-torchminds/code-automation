@@ -7,7 +7,8 @@ CLAUDE.md.
 Check: every acceptance criterion is implemented and tested; security (access rules, record rules, sudo use);
 translations of user-facing strings; dependencies (only standard Odoo, repo/ and the client's OCA modules in
 CLAUDE.md: no copied OCA code, and an OCA module is extended rather than duplicated); performance (no queries in loops over large sets); the Odoo version's rules
-(CLAUDE.md); readable names and no dead code.
+(CLAUDE.md); the conventions in rules/, with the "Review" questions of the category's guide; readable names and no
+dead code. In a module that existed before, judge only what this change touches.
 
 Fix what you find directly in the module (small, safe changes only), then run the full Gate 2 checks (command in
 CLAUDE.md) so the change still passes. Do not commit; the runner does.

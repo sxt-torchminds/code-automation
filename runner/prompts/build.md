@@ -1,7 +1,7 @@
 # Stage: build
 
 Build the module described in report/ts_approved.md (the technical spec approved at Gate 1) in repo/, on the run
-branch that is already checked out. Work tests first:
+branch that is already checked out. Follow the conventions in rules/ (CLAUDE.md lists them). Work tests first:
 
 1. Write the tests for every acceptance criterion in <module>/tests/ (test_ac1_..., with the AC ID in the test
    name or docstring), and import them in tests/__init__.py.

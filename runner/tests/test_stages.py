@@ -301,6 +301,8 @@ def setUpModule():
     stages.CHECK_SCRIPT = os.path.join(RUNNER, "adapters", "odoo", "check.py")
     if not os.path.exists(stages.CHECK_SCRIPT):                       # running from the repository, not the image
         stages.CHECK_SCRIPT = os.path.join(os.path.dirname(RUNNER), "adapters", "odoo", "check.py")
+    if not os.path.isdir(stages.RULES_DIR):
+        stages.RULES_DIR = os.path.join(os.path.dirname(RUNNER), "adapters", "odoo", "rules")
     stages.PROMPTS_DIR = os.path.join(RUNNER, "prompts")
     stages.PLAYBOOKS_DIR = os.path.join(TMP, "no-playbooks")
     # the fake OCA library: the client's repository, another one, and one not ported to 20.0
@@ -815,6 +817,52 @@ class Stages(unittest.TestCase):
         finally:
             refs_sync.ENTERPRISE_GIT_URL = ""
             shutil.rmtree(ent_lib, ignore_errors=True)
+
+
+    def test_9c_conventions(self):
+        """Each run gets the conventions of its own Odoo version and category (adapters/odoo/rules, playbooks): the
+        version's rules in CLAUDE.md, the others in rules/. Needs no Odoo: only analyse runs."""
+        import re
+        playbooks = stages.PLAYBOOKS_DIR
+        real = os.path.join(RUNNER, "playbooks")
+        stages.PLAYBOOKS_DIR = real if os.path.isdir(real) else os.path.join(os.path.dirname(RUNNER), "playbooks")
+        self.addCleanup(setattr, stages, "PLAYBOOKS_DIR", playbooks)
+        cases = (("R-20261220-0021", "20.0", "enhancement", {"enhancement.md"}, "security/ir.access.csv", "<tree> (Odoo 16"),
+                 ("R-20261220-0022", "16.0", "report", {"report.md"}, "security/ir.model.access.csv", "_commit_progress"),
+                 ("R-20261220-0023", "20.0", "auto", {"enhancement.md", "report.md"}, "models.Constraint", "message_ids"))
+        for run, series, category, guides, has, has_not in cases:
+            with self.subTest(series=series, category=category):
+                scenario(analyse="done")
+                req = request(run, "analyse", version=series)
+                req["category"] = category
+                r = self.run_stage(req)
+                self.assertEqual(r["status"], "done", r.get("error"))
+                ws, argv = calls()[-1]["cwd"], calls()[-1]["argv"]
+                self.assertEqual(set(os.listdir(os.path.join(ws, "rules"))), {"common.md", "oca.md"} | guides)
+                with open(os.path.join(ws, "CLAUDE.md"), encoding="utf-8") as fh:
+                    md = fh.read()
+                for name in os.listdir(os.path.join(ws, "rules")):
+                    self.assertIn(f"- rules/{name}: ", md, "CLAUDE.md lists every rules file")
+                self.assertIn(has, md)
+                self.assertNotIn(has_not, md, "nothing of the other Odoo version")
+                self.assertNotIn("{source}", md)
+                source = stages.ODOO_VERSIONS[series]["source"]
+                named = {p.rstrip(".") for p in re.findall(re.escape(source) + r"/[\w./]+\.\w+", md)}
+                self.assertTrue(named, "the rules name examples in the Odoo source")
+                self.assertEqual([p for p in named if not os.path.exists(p)], [], "every example exists in this Odoo")
+                self.assertFalse([t for t in argv if t.startswith(("Edit(", "Write(")) and "rules" in t])
+        # Gate 1 changed the category: the next stage gets that category's guide only
+        req = request("R-20261220-0023", "analyse", feedback=[{"gate": "gate1", "outcome": "Request changes", "comment": "x"}])
+        req["category"] = "report"
+        self.assertEqual(self.run_stage(req)["status"], "done")
+        self.assertEqual(set(os.listdir(os.path.join(calls()[-1]["cwd"], "rules"))), {"common.md", "oca.md", "report.md"})
+        # an image without the rules stops before Claude is called
+        rules, stages.RULES_DIR = stages.RULES_DIR, os.path.join(TMP, "no-rules")
+        self.addCleanup(setattr, stages, "RULES_DIR", rules)
+        before = len(calls())
+        with self.assertRaisesRegex(app.StageError, "rebuild the runner image"):
+            self.run_stage(request("R-20261220-0024", "analyse"))
+        self.assertEqual(len(calls()), before, "Claude was not called")
 
 
 @unittest.skipUnless(os.environ.get("ODOO_CHECK_URL"), "no Gate 2 sandbox (ODOO_CHECK_URL)")
