@@ -39,7 +39,8 @@ import os
 import re
 import shutil
 import subprocess
-from datetime import datetime, timezone
+import time
+from datetime import datetime
 
 import refs_sync
 
@@ -183,6 +184,21 @@ def call_cost(total, before):
     return round(total - before, 6)
 
 
+# git's words for a connection that was lost or never made, or a server error (5xx) of GitHub or the egress proxy:
+# worth another try. A refusal (4xx: no permission, no such repository, a site off the allowlist) is not.
+CONNECTION_LOST = re.compile(
+    r"could not resolve (host|proxy)|failed to connect|couldn't connect|empty reply from server|transfer closed|"
+    r"connection (was )?(reset|refused|timed out|closed)|operation (timed out|too slow)|(recv|send) failure|"
+    r"ssl_error_syscall|gnutls (recv|send) error|tls connection was non-properly terminated|unexpected eof|early eof|"
+    r"rpc failed|unexpected disconnect|remote end hung up|http/2 stream|(returned error:|tunnel failed, response) 5\d\d", re.I)
+REFUSED = re.compile(r"(returned error:|response|rpc failed; http) 4\d\d", re.I)
+GIT_STALL_SECONDS = 120                 # git gives up on a connection that has been silent for this long
+
+
+def connection_lost(git_error):
+    return bool(CONNECTION_LOST.search(git_error)) and not REFUSED.search(git_error)
+
+
 class AgentFailed(Exception):
     """Claude Code ended without a usable answer. Keeps what the stage cost."""
 
@@ -255,13 +271,21 @@ def make(h):
         # hooks off: a hook in the repo's .git would otherwise run with the runner's rights (and the token on push)
         cfg = ["-c", f"user.name={BOT_NAME}", "-c", f"user.email={BOT_EMAIL}", "-c", "advice.detachedHead=false",
                "-c", "core.hooksPath=/dev/null"]
-        if token:
+        if token:                       # git talks to GitHub: a lost connection is tried again, then a Retry gate
             env["GH_TOKEN"] = token
-            cfg += ["-c", "credential.helper=", "-c", f"credential.helper={h.GIT_CREDENTIAL_HELPER}"]
-        code, out, err = h.run_process(job, ["git", *cfg, *args], env, 900, cwd=cwd)
-        if code not in ok_codes:
-            raise h.StageError(f"git {args[0]} failed: {(err or out).strip()[-500:]}")
-        return out.strip()
+            cfg += ["-c", "credential.helper=", "-c", f"credential.helper={h.GIT_CREDENTIAL_HELPER}",
+                    "-c", "http.lowSpeedLimit=1", "-c", f"http.lowSpeedTime={GIT_STALL_SECONDS}"]
+        for tried, delay in enumerate((*(h.GITHUB_RETRY_DELAYS if token else ()), None), start=1):
+            code, out, err = h.run_process(job, ["git", *cfg, *args], env, 900, cwd=cwd)
+            if code in ok_codes:
+                return out.strip()
+            problem = f"git {args[0]} failed: {(err or out).strip()[-500:]}"
+            if not token or not connection_lost(err):
+                raise h.StageError(problem)
+            if delay is None:
+                raise h.GitHubError(f"{problem} (tried {tried} times)")
+            h.log("github_retry", call=f"git {args[0]}", tried=tried, wait_seconds=delay, error=problem)
+            time.sleep(delay)
 
     def remote(repo):
         return f"{GIT_BASE_URL}/{repo}.git"
@@ -632,7 +656,7 @@ Rules:
         cost = call_cost(total, totals.get(resume) if resume else None)
         if session and cost is not None:
             state(workspace(r), session_costs={**totals, session: total})
-        job["agent"] = agent_used(reply, stage)
+        job["agent"], job["cost_usd"] = agent_used(reply, stage), cost
         h.log("agent_finished", request_id=r["request_id"], stage=stage, cost_usd=cost,
               session_cost_usd=total, turns=reply.get("num_turns"),
               outcome=reply.get("subtype"))
@@ -766,14 +790,21 @@ Rules:
                 "---\nOpened by the code-automation runner. Review here: **Merge** or **Request changes** decides "
                 "Gate 3 of the run, and the run follows this pull request.")[:65000]
         title = f"[{r['run_id']}] {r['project']}"[:250]
-        status, prs = h.github("GET", f"/repos/{f['code_repo']}/pulls?state=open&head={owner}:{f['branch']}", auth=f["token"])
-        if status == 200 and prs:
-            number = prs[0]["number"]
-            status, pr = h.github("PATCH", f"/repos/{f['code_repo']}/pulls/{number}", auth=f["token"],
-                                  body={"title": title, "body": body})
-        else:
-            status, pr = h.github("POST", f"/repos/{f['code_repo']}/pulls", auth=f["token"],
-                                  body={"title": title, "head": f["branch"], "base": f["base"], "body": body})
+
+        def update_open_one():
+            """Updates the branch's open pull request. None when there is none."""
+            status, prs = h.github("GET", f"/repos/{f['code_repo']}/pulls?state=open&head={owner}:{f['branch']}",
+                                   auth=f["token"])
+            if status != 200 or not prs:
+                return None
+            return h.github("PATCH", f"/repos/{f['code_repo']}/pulls/{prs[0]['number']}", auth=f["token"],
+                            body={"title": title, "body": body})
+
+        status, pr = update_open_one() or h.github(
+            "POST", f"/repos/{f['code_repo']}/pulls", auth=f["token"],
+            body={"title": title, "head": f["branch"], "base": f["base"], "body": body})
+        if status == 422:               # it exists already: an earlier try opened it, and only GitHub's answer was lost
+            status, pr = update_open_one() or (status, pr)
         if status not in (200, 201):
             raise h.StageError(f"GitHub did not open the pull request (HTTP {status}): {pr.get('message', '')} "
                                f"{json.dumps(pr.get('errors', ''))[:300]}")
@@ -951,7 +982,7 @@ Rules:
         if not has_commits(job, path):
             git(job, path, "checkout", "-q", "-b", "main")
         slug = re.sub(r"[^a-z0-9]+", "-", r["project"].lower()).strip("-")[:60] or "project"
-        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        today = datetime.now().strftime("%Y-%m-%d")       # the runner's own time zone (TZ), as in the run record and emails
         titles = {"global": "Lessons for every Odoo project (candidates for the framework's global memory)",
                   "client": f"Lessons: client {r['client']}", "project": f"Lessons: project {r['project']}"}
         written = set()

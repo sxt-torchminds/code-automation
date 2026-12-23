@@ -29,7 +29,9 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from datetime import datetime
 
 RUNNER = os.environ.get("RUNNER_DIR") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 os.environ.setdefault("CONTRACT_DIR", os.path.join(RUNNER, "contract"))
@@ -175,6 +177,22 @@ def sh(*args, cwd=None):
     return subprocess.run(args, cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
 
 
+FAKE_GIT = r'''#!/usr/bin/env python3
+"""Stands in front of git: loses the connection of the next calls that git.json names, else it is the real git.
+"before": nothing reached GitHub. "after": the work was done, only the answer was lost."""
+import json, os, subprocess, sys
+here = os.path.dirname(os.path.abspath(__file__))
+path = os.path.join(here, "git.json")
+lost = json.load(open(path)) if os.path.exists(path) else []
+if lost and lost[0][0] in sys.argv[1:]:
+    json.dump(lost[1:], open(path, "w"))
+    if lost[0][1] == "after":
+        subprocess.run([REAL_GIT, *sys.argv[1:]], check=True)
+    sys.exit("fatal: unable to access 'https://github.com/x/y.git/': Recv failure: Connection reset by peer")
+os.execv(REAL_GIT, [REAL_GIT, *sys.argv[1:]])
+'''
+
+
 def make_remote(name, files):
     bare = os.path.join(REMOTES, name + ".git")
     seed = os.path.join(TMP, "seed-" + name.replace("/", "-"))
@@ -194,6 +212,7 @@ class FakeGitHub:
     def __init__(self):
         self.installed = {"acme-co/acme-addons", "our-co/memory-acme"}
         self.tokens, self.pulls, self.calls = [], {}, []
+        self.answer_lost = False        # the next new pull request is opened, but its answer is lost and asked for again
 
     def installation_for(self, repo):
         return 7 if repo in self.installed else None
@@ -209,6 +228,9 @@ class FakeGitHub:
         if method == "POST" and path.endswith("/pulls"):
             n = len(self.pulls) + 1
             self.pulls[n] = {"number": n, "state": "open", "html_url": f"https://github.com/acme-co/acme-addons/pull/{n}", **body}
+            if self.answer_lost:
+                self.answer_lost = False
+                return 422, {"message": "Validation Failed", "errors": [{"message": "A pull request already exists"}]}
             return 201, self.pulls[n]
         if method == "PATCH":
             n = int(path.rsplit("/", 1)[1])
@@ -225,6 +247,7 @@ def helpers():
              "run_process", "base_env", "stage_timeout_seconds", "db_password")
     h = type("H", (), {n: (staticmethod(getattr(app, n)) if callable(getattr(app, n)) and not isinstance(getattr(app, n), type)
                            else getattr(app, n)) for n in names})
+    h.GITHUB_RETRY_DELAYS = (0, 0, 0)
     h.WORK_DIR = os.path.join(TMP, "work")
     h.log = staticmethod(lambda event, **f: None)
     h.github = staticmethod(GH.github)
@@ -239,6 +262,12 @@ def helpers():
 def scenario(**modes):
     with open(SCENARIO, "w") as f:
         json.dump(modes, f)
+
+
+def lose_connection(*calls):
+    """The next git calls that lose their connection: (git command, "before" or "after" its work was done)."""
+    with open(os.path.join(BIN, "git.json"), "w") as f:
+        json.dump(calls, f)
 
 
 def calls():
@@ -297,6 +326,9 @@ def setUpModule():
     with open(os.path.join(BIN, "claude"), "w") as f:
         f.write(FAKE_CLAUDE)
     os.chmod(os.path.join(BIN, "claude"), stat.S_IRWXU)
+    with open(os.path.join(BIN, "git"), "w") as f:
+        f.write(FAKE_GIT.replace("REAL_GIT", repr(shutil.which("git"))))
+    os.chmod(os.path.join(BIN, "git"), stat.S_IRWXU)
     os.environ["PATH"] = BIN + os.pathsep + os.environ["PATH"]
     make_remote("acme-co/acme-addons", {"README.md": "ACME addons\n"})
     make_remote("our-co/memory-acme", {"client/conventions.md": "# Conventions\n\n- Module names start with x_.\n"})
@@ -536,8 +568,11 @@ class Stages(unittest.TestCase):
         scenario()
         self.assertEqual(self.run_stage(request(run, "build"))["status"], "done")
         scenario(review="breaks")
+        before, GH.answer_lost = len(GH.pulls), True
         r = self.run_stage(request(run, "review"))
         self.assertEqual(r["status"], "done")
+        self.assertEqual((len(GH.pulls), r["pull_request"]["number"]), (before + 1, before + 1),
+                         "a pull request whose answer was lost is found again, not opened twice")
         self.assertIn("were not kept", r["report"])
         self.assertIn("broke Gate 2, so the runner did not keep them. Pull request #", r["summary"])
         self.assertNotIn("review fixes", self.remote_log("acme-co/acme-addons", f"run/{run}"))
@@ -577,6 +612,45 @@ class Stages(unittest.TestCase):
             self.assertEqual(list(json.load(f)["session_costs"].values()), [41.52], "one session, its total kept")
         for total, before, cost in ((2.5, None, 2.5), (2.5, 2.0, 0.5), (2.0, 2.0, 0), (0.4, 2.0, 0.4), (None, 1.0, None)):
             self.assertEqual(stages.call_cost(total, before), cost, (total, before))
+
+    def test_4c_lost_connection(self):
+        """git tries again when its connection is lost. When it stays lost, the stage can be retried and keeps its cost."""
+        run = "R-20261220-0041"
+        self.addCleanup(lose_connection)                            # none left for the other tests
+        self.prepared(run, criteria=("AC-1 under", "AC-2 over"))
+        scenario()
+        lose_connection(("clone", "before"), ("clone", "before"), *[("push", "before")] * 4)
+        r = self.run_stage(request(run, "build"))
+        self.assertEqual((r["status"], r["error"]["retryable"]), ("failed", True), r)
+        self.assertIn("GitHub could not be used: git push failed", r["summary"])
+        self.assertIn("(tried 4 times)", r["summary"])
+        self.assertEqual(r["cost_usd"], 2.25, "the agent did its work, so its cost counts")
+        lose_connection(("fetch", "before"), ("push", "before"), ("push", "after"))     # last: only the answer is lost
+        r = self.run_stage(request(run, "build"))
+        self.assertEqual(r["status"], "done", r.get("error"))
+        self.assertEqual(self.remote_log("acme-co/acme-addons", f"run/{run}").count(run), 1, "pushed once")
+        lose_connection(("clone", "before"), ("push", "after"))
+        r = self.run_stage(request(run, "remember", entries=[{"id": "M9", "statement": "Filed once.", "level": "client"}]))
+        self.assertEqual((r["status"], r["cost_usd"]), ("done", None))
+        shown = sh("git", "--git-dir", os.path.join(REMOTES, "our-co/memory-acme.git"), "show", "main:client/lessons.md")
+        self.assertEqual(shown.count("Filed once."), 1)
+        with open(os.path.join(BIN, "git.json")) as f:
+            self.assertEqual(json.load(f), [], "every lost connection was met")
+
+    def test_4d_lessons_carry_the_local_date(self):
+        """The date of the runner's time zone (TZ), as in the emails. At any moment, one of these two is not at UTC's date."""
+        old = os.environ.get("TZ")
+        try:
+            for i, zone in enumerate(("Pacific/Kiritimati", "Etc/GMT+12")):     # UTC+14 and UTC-12
+                os.environ["TZ"] = zone
+                time.tzset()
+                today = datetime.now().strftime("%Y-%m-%d")
+                self.run_stage(request(f"R-20261220-005{i}", "remember", entries=[{"id": "M1", "statement": zone, "level": "client"}]))
+                shown = sh("git", "--git-dir", os.path.join(REMOTES, "our-co/memory-acme.git"), "show", "main:client/lessons.md")
+                self.assertIn(f"_R-20261220-005{i} · M1 · {today} · kept by", shown)
+        finally:
+            os.environ.pop("TZ") if old is None else os.environ.update(TZ=old)
+            time.tzset()
 
     def test_4b_every_promised_document_fits(self):
         """4 documents of 10 MB, in base64, with the rest of the request."""

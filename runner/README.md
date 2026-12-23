@@ -75,6 +75,7 @@ pretend GitHub (Tests, below).
 | Jobs still waiting in the queue during a restart | Started again after the restart | the normal result |
 | n8n unreachable when the result is ready | Retried after 5 s, 15 s, 1 min and 5 min; at the next start-up if the runner restarted meanwhile | the result, late |
 | n8n refuses the result (execution stopped, or its wait limit passed) | Not retried; logged as `callback_gave_up`; the result stays readable at `GET /jobs/<id>` | nothing |
+| The connection to GitHub is lost during a stage, or GitHub answers with a server error (5xx) | The call, or the git command, is tried again after 2, 10 and 30 seconds (`GITHUB_RETRY_DELAYS`; git also gives up on a connection that is silent for 2 minutes). A refusal (no permission, no such branch) is never tried again, and a pull request is never opened twice | nothing, when a further try works; else `failed`, `retryable: true`, with the agent's cost if it had finished |
 | The same request is sent twice (n8n retry) | Only one job runs | one result |
 
 `retryable: true` in the error means sending the stage again (with a new `request_id`) may succeed.
@@ -227,7 +228,7 @@ a sample `cost_usd`.
 
 The stages (a scripted stand-in for Claude, local git remotes, a fake OCA library and a stand-in Odoo Enterprise made of local
 git repositories, never the real ones; the Gate 2 checks are real, in the sandbox of each version: an Odoo 16.0 client
-is installed and tested on real Odoo 16; about 12 minutes):
+is installed and tested on real Odoo 16; lost connections are played by a stand-in for git; about 13 minutes):
 
     docker cp runner/tests/test_stages.py code-automation-runner-1:/tmp/test_stages.py
     docker exec -e RUNNER_DIR=/runner code-automation-runner-1 python3 /tmp/test_stages.py
@@ -236,6 +237,7 @@ is installed and tested on real Odoo 16; about 12 minutes):
 
 One JSON line per event: `docker compose logs runner`. Events: `started`, `job_accepted`, `job_started`,
 `job_finished`, `callback_sent`, `callback_retry`, `callback_gave_up`, `job_interrupted`, `job_requeued`,
-`stopping`, `stopped`, `selftest`, `client_checked`, `agent_started`, `agent_finished` (cost, turns),
+`stopping`, `stopped`, `selftest`, `client_checked`, `github_retry` (a lost connection, tried again), `agent_started`,
+`agent_finished` (cost, turns),
 `workspace_deleted`. Secret values are never logged. The sandbox logs `check_started`, `check_finished` and
 `check_refused`: `docker compose logs odoo-check`.
