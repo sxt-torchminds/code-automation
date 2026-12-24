@@ -345,7 +345,7 @@ class Arguments(Folder):
     def test_quick_checks_here(self):
         write(self.path("repo", "x_mod", "__manifest__.py"), "{}")
         out = json.loads(self.run_check("--repo", "repo", "--module", "x_mod", "--skip-install").stdout)
-        self.assertEqual(set(out["checks"]), {"manifest", "lint", "dependencies", "outside_module", "secrets", "ac_tests"})
+        self.assertEqual(set(out["checks"]), {"manifest", "lint", "conventions", "dependencies", "outside_module", "secrets", "ac_tests"})
         out = json.loads(self.run_check("--repo", "repo", "--module", "../x").stdout)
         self.assertIn("not a valid Odoo module name", out["checks"]["manifest"]["summary"])
 
@@ -434,6 +434,7 @@ class ThroughTheServer(Folder):
         write(os.path.join(repo, "x_mod", "__init__.py"), "")
         write(os.path.join(repo, "x_mod", "__manifest__.py"), repr({
             "name": "X", "version": check.ODOO_SERIES + ".1.0.0", "license": "LGPL-3", "depends": []}))
+        write(os.path.join(repo, "x_mod", "tests", "__init__.py"), "from . import test_x\n")
         write(os.path.join(repo, "x_mod", "tests", "test_x.py"), AcceptanceCriteria.class_with("test_ac1_x"))
         git(self.dir, "init", "-q", "-b", "main", repo)
         git(repo, "commit", "-q", "--allow-empty", "-m", "start")
@@ -447,8 +448,8 @@ class ThroughTheServer(Folder):
     def test_quick_checks(self):
         out = json.loads(self.ask().stdout)
         self.assertTrue(out["ok"], out)
-        self.assertEqual(list(out["checks"]), ["manifest", "lint", "dependencies", "outside_module", "secrets", "ac_tests"])
-        self.assertEqual(len(out["files_changed"]), 3)
+        self.assertEqual(list(out["checks"]), ["manifest", "lint", "conventions", "dependencies", "outside_module", "secrets", "ac_tests"])
+        self.assertEqual(len(out["files_changed"]), 4)
 
     def test_git_part_is_judged_here(self):
         write(self.path("repo", "README.md"), "outside\n")
@@ -461,7 +462,7 @@ class ThroughTheServer(Folder):
         write(self.path("repo", "x_mod", "api.py"), f'TOKEN = "ghp_{token}"\n')
         p = self.ask()
         out = json.loads(p.stdout)
-        self.assertEqual([n for n, c in out["checks"].items() if not c["ok"]], ["secrets"])
+        self.assertEqual([n for n, c in out["checks"].items() if not c["ok"]], ["conventions", "secrets"])
         self.assertIn("x_mod/api.py line 1", out["checks"]["secrets"]["summary"])
         self.assertNotIn(token, p.stdout + p.stderr)
 
@@ -484,6 +485,23 @@ class ThroughTheServer(Folder):
         out = json.loads(self.ask().stdout)
         self.assertEqual(out["lint"]["problems"], ["new.py line 2: Print used. Use `logger` instead (print-used)"])
 
+    def test_conventions_count_what_the_change_touches(self):
+        """Compared with the same copy of the base branch; the findings come back in full."""
+        repo, old = self.path("repo"), "def f(env):\n    env.cr.rollback()\n"
+        write(os.path.join(repo, "x_mod", "old.py"), old)
+        out = json.loads(self.ask().stdout)
+        self.assertEqual([n for n, c in out["checks"].items() if not c["ok"]], ["conventions"])
+        self.assertEqual([(i["file"], i["line"], i["rule"]) for i in out["conventions"]], [("old.py", 2, "P02")])
+        git(repo, "add", "-A")
+        git(repo, "commit", "-q", "-m", "the module, as it is at the client")
+        git(repo, "checkout", "-q", "-b", "run/x")
+        write(os.path.join(repo, "x_mod", "old.py"), "A = 1\n\n\n" + old)
+        out = json.loads(self.ask().stdout)
+        self.assertTrue(out["ok"], out)
+        write(os.path.join(repo, "x_mod", "old.py"), old.replace("rollback()", "rollback()  # needed"))
+        out = json.loads(self.ask().stdout)
+        self.assertIn("old.py:2 never rollback() yourself", out["checks"]["conventions"]["summary"])
+
     def test_old_files_are_read_from_git_itself(self):
         """Any name and content, no link, and no program that a setting of the repository names."""
         repo = self.path("repo")
@@ -499,7 +517,8 @@ class ThroughTheServer(Folder):
         git(repo, "config", "diff.bad.textconv", f"touch {self.path('ran')}")
         got = dict(check.base_files(repo, "x_mod", "main"))
         self.assertEqual(sorted(got), sorted(f"x_mod/{n}" for n in (
-            ".gitattributes", "__init__.py", "__manifest__.py", "empty.txt", "sp ace \u00e9.bin", "tests/test_x.py")))
+            ".gitattributes", "__init__.py", "__manifest__.py", "empty.txt", "sp ace \u00e9.bin", "tests/__init__.py",
+            "tests/test_x.py")))
         self.assertEqual(got["x_mod/sp ace \u00e9.bin"], b"\x00\n\xff" * 100)
         self.assertEqual(got["x_mod/empty.txt"], b"")
         self.assertFalse(os.path.exists(self.path("ran")))

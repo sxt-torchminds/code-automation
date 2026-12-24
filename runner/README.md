@@ -134,6 +134,7 @@ ran with (`agent`), and the run report shows them per stage.
 | `repo/` | The client's code repository: cloned at analyse, fetched again at every stage |
 | `memory/` | The client's memory repository (read-only for the agent) |
 | `report/` | `ts_draft_v<n>.md` per draft, `ts_approved.md` (the last draft, fixed when the first build starts), `ts_asbuilt.md`, Gate 2 logs |
+| `rules/` | The conventions for this run, rewritten before every stage: `common.md`, `oca.md` (from `adapters/odoo/rules/`) and the category's guide (from `playbooks/<category>/guide.md`; every category's while it is still open). Read-only for the agent |
 | `CLAUDE.md` | The run's facts for the agent, rewritten before every stage: client, versions, paths, the Gate 2 command, the rules of the client's Odoo version and edition |
 | `run.json` | What the runner keeps between stages: module name, agent sessions, build and review counts, the test-first proof (`test_first`) |
 
@@ -178,7 +179,8 @@ cloned afresh for every stage. The agent's own `git` goes through `git_guard.py`
 the repository and similar are refused, since Claude Code allows a command by its beginning only.
 
 **Gate 2** (`adapters/odoo/check.py`): manifest,
-lint (what Odoo can read, and OCA's rules: below), install in a fresh database, the module's own
+lint (what Odoo can read, and OCA's rules: below), conventions (the rules a script can judge that OCA's tools do not know:
+[adapters/README.md](../adapters/README.md), "The conventions check"), install in a fresh database, the module's own
 tests, coverage of the module's code of 80% or more, no file changed outside the module, no secret in the change (below), and a test for every AC-n of
 the approved spec: a `test_…` function that names it in its name or docstring (AC-10 does not count for AC-1, nor does a
 comment) and that ran (not skipped, and imported in `tests/__init__.py`). The runner adds one more check, `test_first` (below).
@@ -271,7 +273,7 @@ before the push. The scanner is Betterleaks, the successor of gitleaks by the sa
   push themselves (switch on GitHub's push protection where the plan offers it); emails and Google Drive documents.
 
 **Versions and editions** (`stages.py` `ODOO_VERSIONS`). The client's `version` picks the Odoo source the agent reads
-(`--add-dir`), the sandbox, the OCA library and the rules in `CLAUDE.md` (Odoo 16: `<tree>`, `attrs`/`states`,
+(`--add-dir`), the sandbox, the OCA library and the rules in `CLAUDE.md` (from `adapters/odoo/rules/<version>.md`; Odoo 16: `<tree>`, `attrs`/`states`,
 `security/ir.model.access.csv`, `from odoo import _`; Odoo 20: `<list>`, `invisible="..."`, `security/ir.access.csv`,
 `self.env._`). A version the runner does not have fails at analyse with the reason. For an Enterprise client, when the
 Enterprise source is configured, the runner fetches that version's Enterprise into `/refs/enterprise-<version>/`,
@@ -338,6 +340,11 @@ The GitHub App code, against a pretend GitHub (seconds):
 
     docker cp runner/tests/test_github_app.py code-automation-runner-1:/tmp/test_github_app.py
     docker exec -e RUNNER_DIR=/runner code-automation-runner-1 python3 /tmp/test_github_app.py
+
+The conventions check, on small good and bad modules and on some of Odoo's own (under a minute):
+
+    docker cp runner/tests/test_conventions.py code-automation-runner-1:/tmp/test_conventions.py
+    docker exec -e RUNNER_DIR=/runner code-automation-runner-1 python3 /tmp/test_conventions.py
 
 The cleanup of old client data, in a temporary folder (under a second):
 

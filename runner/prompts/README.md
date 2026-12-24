@@ -13,6 +13,7 @@ for a run of category `<category>`, the runner reads `playbooks/<category>/syste
 | `review.md` | A second agent reviews the change against the spec and fixes what it finds |
 | `retro.md` | As-built spec, release notes and lessons for the client's memory |
 
-The runner adds the run's facts (`CLAUDE.md` in the run's workspace), the answers, the feedback of change requests
+The runner adds the run's facts (`CLAUDE.md` in the run's workspace), the conventions (`rules/`, see
+`adapters/README.md` and `playbooks/README.md`), the answers, the feedback of change requests
 and the notes people wrote at the gates. The `remember` stage needs no agent: the runner writes the lessons kept at
 Gate 5 to the memory repository itself.

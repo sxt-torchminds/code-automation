@@ -10,6 +10,8 @@ run lives in its workspace, so a gate can pause the run for days and the next st
   /work/<run_id>/memory/      the client's memory repository, read-only to the agent
   /work/<run_id>/report/      technical spec drafts (ts_draft_v<n>.md), the approved spec (ts_approved.md), the
                               as-built spec, Gate 2 logs
+  /work/<run_id>/rules/       the conventions for this run (adapters/odoo/rules/ and the category's guide.md), copied
+                              by the runner before every stage
   /work/<run_id>/CLAUDE.md    the run's facts and rules for the agent, written by the runner before every stage
   /work/<run_id>/oca.json     the client's OCA repositories for the Gate 2 checks, written before every stage
   /work/<run_id>/run.json     what the runner keeps between stages: the module name, the agent sessions and the test-first proof
@@ -44,8 +46,8 @@ The build is two steps in one agent session (tests_step, then the code):
   A run whose build had passed before this proof existed says "not recorded" (built_before); any other run without a proof fails.
 
 Instructions: playbooks/<category>/system.md and stages/<stage>.md when the playbook has them, otherwise the
-built-in prompts in runner/prompts/. Model and effort per stage: STAGE_DEFAULTS (Opus, high effort, for analyse,
-build and review; Sonnet, medium, for the retro), overridable with STAGE_MODEL_* / STAGE_EFFORT_*. Each stage's spend is capped by Claude Code (--max-budget-usd, STAGE_BUDGET_USD);
+built-in prompts in runner/prompts/. Conventions: adapters/odoo/rules/ and playbooks/<category>/guide.md.
+Model and effort per stage: STAGE_DEFAULTS (Opus, high effort, for analyse, build and review; Sonnet, medium, for the retro), overridable with STAGE_MODEL_* / STAGE_EFFORT_*. Each stage's spend is capped by Claude Code (--max-budget-usd, STAGE_BUDGET_USD);
 n8n caps the whole run (max_run_cost_usd).
 """
 import glob
@@ -82,6 +84,8 @@ RUNNER_DIR = os.environ.get("RUNNER_DIR", "/runner")
 PROMPTS_DIR = os.path.join(RUNNER_DIR, "prompts")
 PLAYBOOKS_DIR = os.path.join(RUNNER_DIR, "playbooks")
 CHECK_SCRIPT = os.path.join(RUNNER_DIR, "adapters", "odoo", "check.py")
+RULES_DIR = os.path.join(RUNNER_DIR, "adapters", "odoo", "rules")      # common.md, oca.md and one file per series
+CATEGORIES = ("enhancement", "report")                                  # the categories a run can have
 ODOO_SOURCE = os.environ.get("ODOO_SOURCE", "/usr/lib/python3/dist-packages/odoo")
 ODOO_SERIES = os.environ.get("ODOO_VERSION", "20.0")          # the Odoo this image runs (the default series)
 # The Odoo versions the framework builds and tests, Community and Enterprise alike: where the agent reads each one's
@@ -150,7 +154,7 @@ SCHEMAS = {
             "type": "object", "required": ["repo", "modules", "reason"], "properties": {
                 "repo": {"type": "string"}, "modules": {"type": "array", "items": {"type": "string"}, "maxItems": 10},
                 "reason": {"type": "string"}, "fallback": {"type": "string"}}}},
-        "category": {"type": "object", "properties": {"value": {"enum": ["enhancement", "report"]},
+        "category": {"type": "object", "properties": {"value": {"enum": list(CATEGORIES)},
                                                        "reason": {"type": "string"}}}}},
     "build": {"type": "object", "additionalProperties": False, "required": ["status", "summary"], "properties": {
         "status": {"enum": ["done", "failed", "needs_input"]}, "summary": {"type": "string", "maxLength": 4000},
@@ -629,39 +633,44 @@ def make(h):
                 "Community instead) so the approver decides at Gate 1.\n")
 
     def odoo_rules(series, source):
-        """The rules that differ between the Odoo versions the framework supports (CLAUDE.md, "Odoo <series> rules")."""
-        if series == "16.0":
-            return f"""- List views use <tree> (Odoo 16 has no <list> view type). Conditional attributes use the domain
-  form: attrs="{{'invisible': [('state', '!=', 'draft')]}}" and states="draft,sent" (the Python-expression form
-  invisible="state != 'draft'" only arrived in Odoo 17: do not use it here).
-- Manifest version starts with 16.0. (for example 16.0.1.0.0); give a licence (LGPL-3 unless the client's memory says
-  otherwise).
-- Access rights: every new model needs lines in security/ir.model.access.csv, listed in the manifest's data. Columns:
-  id,name,model_id:id,group_id:id,perm_read,perm_write,perm_create,perm_unlink . model_id:id is model_ plus the model
-  name with dots as underscores (model_x_bank); a line without a group gives the access to everyone. Record rules are
-  ir.rule records in XML. Copy the format of {source}/addons/sale/security/ir.model.access.csv.
-- When unsure how Odoo 16.0 does something, read how a standard module in {source}/addons/ does it: the source is the
-  truth, not what later Odoo versions do.
-- Tests: odoo.tests.TransactionCase (or tagged HttpCase), in <module>/tests/, imported in tests/__init__.py.
-- Translatable user messages: from odoo import _ , then _("...") with %s or named placeholders (self.env._ does not
-  exist in Odoo 16)."""
-        return f"""- List views use <list>, not <tree> (since 18). No attrs= or states= in views (since 17): write
-  invisible="...", readonly="...", required="..." as Python expressions.
-- Manifest version starts with {series}. (for example {series}.1.0.0); give a licence (LGPL-3 unless the
-  client's memory says otherwise).
-- Access rights: Odoo {series} has no ir.model.access and no ir.rule (both replaced by ir.access). Every new
-  model needs lines in security/ir.access.csv, listed in the manifest's data. Columns:
-  id,name,model_id,group_id/id,operation,domain . model_id is the model's name (x.bank), operation a subset of
-  crud (r, cru, crud), domain optional (limits the records); a line without a group restricts everyone. Copy the
-  format of {source}/addons/account/security/ir.access.csv. Never write ir.model.access.csv.
-- When unsure how Odoo {series} does something, read how a standard module in {source}/addons/ does it:
-  the source is the truth, not what earlier Odoo versions did.
-- Tests: odoo.tests.TransactionCase (or tagged HttpCase), in <module>/tests/, imported in tests/__init__.py.
-- Translatable user messages: self.env._("...") or _("...") with named placeholders."""
+        """The rules that differ between the Odoo versions the framework supports (CLAUDE.md, "Odoo <series> rules"):
+        adapters/odoo/rules/<series>.md, with this image's path of the Odoo source filled in."""
+        return read_rules(os.path.join(RULES_DIR, f"{series}.md")).replace("{source}", source).rstrip("\n")
+
+    def read_rules(path):
+        try:
+            with open(path, encoding="utf-8") as fh:
+                return fh.read()
+        except OSError:
+            raise h.StageError(f"The Odoo rules file {path} is not in this runner image: rebuild the runner image.")
+
+    def write_rules(r, f):
+        """The conventions this run follows, in its workspace (rules/), where the agent can read but not change them:
+        the ones for every Odoo version, where to look for OCA modules, and the guide of the run's category (while the
+        category is still open, every category's). Rewritten before every stage: Gate 1 may change the category.
+        Returns the lines that present them in CLAUDE.md."""
+        folder = os.path.join(f["ws"], "rules")
+        shutil.rmtree(folder, ignore_errors=True)
+        os.makedirs(folder)
+        lines = []
+
+        def add(name, text, what):
+            with open(os.path.join(folder, name), "w", encoding="utf-8") as fh:
+                fh.write(text)
+            lines.append(f"- rules/{name}: {what}")
+
+        add("common.md", read_rules(os.path.join(RULES_DIR, "common.md")), "conventions for every Odoo version")
+        add("oca.md", read_rules(os.path.join(RULES_DIR, "oca.md")), "where to look for an OCA module first")
+        for category in ([r["category"]] if r["category"] in CATEGORIES else CATEGORIES):
+            path = os.path.join(PLAYBOOKS_DIR, category, "guide.md")
+            if os.path.isfile(path):
+                add(f"{category}.md", read_rules(path), f"what to settle, build, test and review for category {category}")
+        return "\n".join(lines)
 
     def write_claude_md(r, f):
         p = r["client_profile"]
         module = f["module"] or "<module>"
+        rules = write_rules(r, f)
         check = (f"python3 {CHECK_SCRIPT} --repo repo --module {module} --ts report/ts_approved.md "
                  f"--base origin/{f['base']} --report report/check-agent.log")
         text = f"""# Run {r['run_id']}: {r['project']}
@@ -677,8 +686,18 @@ def make(h):
 - memory/    the client's approved memory: conventions and decisions to follow (client/, projects/; an older global/
              folder, when there is one, counts as client/).
 - report/    technical spec drafts (ts_draft_v<n>.md), the approved spec (ts_approved.md), check logs.
+- rules/     the conventions to follow (below). Read-only.
 - Odoo {f['series']} source, read-only: {f['source']} (standard modules in {f['source']}/addons/).
 {spec_pictures(f['ws'])}
+## Conventions
+
+Read these before you design, write or review code:
+
+{rules}
+
+When conventions disagree: the approved spec and the approver's notes come first, then the client's memory, then this file,
+then rules/.
+
 ## Gate 2 checks
 
 Full (installs the module with its tests in a fresh database, a few minutes):
@@ -1366,8 +1385,8 @@ Rules:
                             "acceptance_criteria": [str(a) for a in answer.get("acceptance_criteria") or []][:100],
                             "documents": [{k: d.get(k) for k in ("kind", "name", "bytes", "sha256")}
                                           for d in r.get("documents") or []],
-                            "category": {"value": category.get("value") if category.get("value") in ("enhancement", "report")
-                                         else r["category"] if r["category"] in ("enhancement", "report") else "enhancement",
+                            "category": {"value": category.get("value") if category.get("value") in CATEGORIES
+                                         else r["category"] if r["category"] in CATEGORIES else "enhancement",
                                          "reason": str(category.get("reason", ""))[:1000]}}}
 
     def build(job):

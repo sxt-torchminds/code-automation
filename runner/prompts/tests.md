@@ -2,7 +2,8 @@
 
 You build the module described in report/ts_approved.md (the technical spec approved at Gate 1) in repo/, on the run branch
 that is already checked out. This step is only about the tests. The runner then proves that they fail without the change, and
-commits them. After that you write the code in the same session.
+commits them. After that you write the code in the same session. Follow the conventions in rules/ (CLAUDE.md lists them), above all
+their parts about tests.
 
 1. Write the tests in <module>/tests/ and import them in tests/__init__.py. Each test names what it covers in its name or
    docstring: AC-n for an acceptance criterion (test_ac1_...), CR-n for a change request (test_cr1_...).

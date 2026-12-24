@@ -13,6 +13,9 @@ Checks (framework, "Gate 2 checks for Odoo"):
   lint            every Python file compiles, every XML and CSV data file parses, and the change breaks none of the rules
                   OCA makes mandatory for this Odoo version (pylint-odoo, odoo-pre-commit-hooks, ruff: lint/lint.py). A
                   problem the module already had on the base branch does not count; a rule switched off by a comment is shown
+  conventions     the rules a script can judge that the lint does not know (conventions.py: this version's syntax, access
+                  rights of new models, no commit, files Odoo never loads ...), on what the change touched; minor notes
+                  never fail it
   dependencies    every module it depends on (and theirs, all the way down) is a standard Odoo module, a module of the
                   client's repository, or a module of one of the client's OCA repositories, installable on this
                   series, with the Python packages it needs installed
@@ -54,6 +57,7 @@ Versions and editions: the same script runs in each series' sandbox (ODOO_SERIES
 oca.json also says the client's edition and where this series' Odoo Enterprise copy is ("enterprise", empty when it is
 not configured). For an Enterprise client the Enterprise modules are on the addons path, ahead of Community, as in
 production. A Community client may never depend on an Enterprise module: the dependencies check says so plainly.
+The output also has "conventions": every finding of that check ({severity, rule, file, line, message}), minor notes too.
 The output then has "enterprise": {"commit": ..., "dependencies": [{module, license, direct}]} when it is used.
 Runs on the Python of each supported Odoo (3.9 for 16.0 and newer).
 """
@@ -79,6 +83,9 @@ import urllib.request
 import uuid
 import xml.etree.ElementTree as ET
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))      # the sandbox runs python3 -I, which leaves it out
+import conventions                                                  # noqa: E402  (next to this script)
+
 ODOO_SERIES = os.environ.get("ODOO_SERIES", "20.0")
 ODOO_ADDONS = os.environ.get("ODOO_ADDONS", "/usr/lib/python3/dist-packages/odoo/addons")
 DB_HOST = os.environ.get("ODOO_TEST_DB_HOST", "odoo-test-db")
@@ -101,7 +108,7 @@ MAX_BUNDLE_BYTES = int(os.environ.get("CHECK_MAX_BUNDLE_BYTES", "400000000"))   
 MAX_BUNDLE_FILES = 50_000
 MAX_LOG_BYTES = 20_000_000
 # The order the checks are reported in. The sandbox reports all but those that need Git (GIT_CHECKS).
-CHECKS = ("manifest", "lint", "dependencies", "install", "tests", "coverage", "outside_module", "secrets", "ac_tests")
+CHECKS = ("manifest", "lint", "conventions", "dependencies", "install", "tests", "coverage", "outside_module", "secrets", "ac_tests")
 INSTALL_CHECKS = ("install", "tests", "coverage")
 GIT_CHECKS = ("outside_module", "secrets")
 REPO_NAME = re.compile(r"^[a-z0-9][a-z0-9._-]{0,99}$")
@@ -630,6 +637,16 @@ def install_and_test(repo, module, workdir, log_path, oca_paths=(), library="", 
                                       if install["ok"] else None)
 
 
+def conventions_check(path, manifest, base_root=""):
+    """(check, findings). base_root: a folder with the module as it is on the base branch, if it is there. A module it cannot
+    read fails the check: Gate 2 never passes something it did not look at."""
+    try:
+        findings = conventions.run(path, ODOO_SERIES, manifest, os.path.join(base_root, os.path.basename(path)) if base_root else "")
+    except Exception as e:
+        return check(False, f"the module could not be checked: {type(e).__name__}: {e}"), []
+    return check(*conventions.summary(findings)), findings[:200]
+
+
 def outside_check(repo, module, base):
     """No file outside the module folder changed. Needs Git, so it runs beside the repository, never in the sandbox. A
     base branch Git does not know fails the check: a change that cannot be compared is not a change that was checked."""
@@ -1051,7 +1068,7 @@ def forward(url, o):
         c = reported.get(name)
         checks[name] = check(c.get("ok") is True, c.get("summary", "")) if isinstance(c, dict) else check(
             False, "the sandbox did not report this check")
-    return finish(o, checks, {k: data[k] for k in ("oca", "odoo", "enterprise", "lint", "tests_ran") if k in data})
+    return finish(o, checks, {k: data[k] for k in ("oca", "odoo", "enterprise", "lint", "conventions", "tests_ran") if k in data})
 
 
 def texts(value, limit=2000):
@@ -1205,9 +1222,10 @@ def run_here(o, base_root):
     path = os.path.join(o.repo, o.module)
     checks, ran = {}, None
     checks["manifest"], manifest = manifest_check(path)
-    installable, lint_facts = False, {}
+    installable, lint_facts, findings = False, {}, []
     if os.path.isdir(path):
         checks["lint"], installable, lint_facts = lint_check(path, manifest, base_root)
+        checks["conventions"], findings = conventions_check(path, manifest, base_root)
     else:
         checks["lint"] = check(False, "no module folder")
     oca = oca_setup(os.getcwd())
@@ -1228,7 +1246,7 @@ def run_here(o, base_root):
         for name in INSTALL_CHECKS:
             checks[name] = check(False, f"not run: fix {first} first")
     checks["ac_tests"] = ac_check(path, o.ts, ran)
-    facts = {"oca": oca_facts, "odoo": odoo_release(), "lint": lint_facts,
+    facts = {"oca": oca_facts, "odoo": odoo_release(), "lint": lint_facts, "conventions": findings,
              "tests_ran": None if ran is None else sorted(".".join(t) for t in ran)}
     if enterprise:
         facts["enterprise"] = {"commit": oca["enterprise_commit"],

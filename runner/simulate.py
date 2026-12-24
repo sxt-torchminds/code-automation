@@ -175,6 +175,8 @@ def build(request, outcome):
         result = failed("build", "Gate 2 checks still failing after 5 attempts")
         result.update(branch=branch, files_changed=files, checks={
             "lint": {"ok": True, "summary": "0 issues"},
+            "conventions": {"ok": True, "summary": "no broken rules, no minor notes"},
+            "conventions": {"ok": True, "summary": "no broken rules, no minor notes"},
             "install": {"ok": True, "summary": "installed in a fresh database"},
             "tests": {"ok": False, "summary": "3 of 4 passed; test_ac2_override_by_manager failed"},
             "coverage": {"ok": False, "summary": "72% (80% needed)"},
@@ -208,6 +210,7 @@ TEST_FIRST = "AC-1, AC-2, AC-3: a test failed before the code was written"
 def build_checks():
     return {
         "lint": {"ok": True, "summary": "0 issues"},
+        "conventions": {"ok": True, "summary": "no broken rules, no minor notes"},
         "dependencies": {"ok": True, "summary": "every dependency is standard Odoo, the client's repository or "
                                                 "the client's OCA repositories"},
         "install": {"ok": True, "summary": "installed in a fresh database"},

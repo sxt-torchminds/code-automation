@@ -42,5 +42,6 @@ volume `code-automation_refs`); the commit used is recorded in the PR and the ru
 ## Not affected
 
 - A client without OCA repositories behaves as today.
-- Another Odoo version is added the same way: its source in the runner image, a sandbox, an entry in
+- Another Odoo version is added the same way: its source in the runner image, a sandbox, its rules
+  (`adapters/odoo/rules/<version>.md`), an entry in
   `runner/stages.py` `ODOO_VERSIONS` and `n8n/build_workflows.py` `ODOO_VERSIONS`; the library paths follow.

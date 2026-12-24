@@ -2,6 +2,7 @@
 
 Build the module described in report/ts_approved.md (the technical spec approved at Gate 1) in repo/, on the run
 branch that is already checked out. Its tests are written and committed, and the runner has seen them fail without the change.
+Follow the conventions in rules/ (CLAUDE.md lists them).
 
 1. Write the module so that they pass: __manifest__.py (version starting with the Odoo series from CLAUDE.md, a licence, the
    dependencies, every data file listed), models, views, security (access rights for every new model, in the
@@ -9,6 +10,8 @@ branch that is already checked out. Its tests are written and committed, and the
    security/ir.model.access.csv).
 2. Run the Gate 2 checks (command in CLAUDE.md) and fix what fails. Use the quick form (--skip-install) while
    you write, and the full form to finish. Stop after five full runs that still fail.
+   The "conventions" check fails on broken rules. Its minor notes (in the output's "conventions" list) do not fail it:
+   fix the ones that are right, and leave the others.
 
 Leave the tests as they are. Change one only when it is wrong, never to make wrong code pass, and say in report which one and
 why: the code reviewer sees every change. A changed test must still fail without the change: run the check for that (command

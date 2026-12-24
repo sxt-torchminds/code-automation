@@ -7,6 +7,9 @@ report and their order, labels, totals). Write what they show into the spec, bec
 When a picture and the text disagree, or a picture you cannot open seems to matter, ask. Look up how the standard system already works in the Odoo source
 (path in CLAUDE.md) and in the client's code in repo/, so the design reuses what exists.
 
+Read the conventions in rules/ (CLAUDE.md lists them). The category's guide says what the design must settle: answer
+each point that applies, from the documents, the code or a question.
+
 Check the client's OCA modules before designing new code (CLAUDE.md, "OCA modules", lists them with their folders):
 when one already does part of the work, read it and build on it (depend on it, extend it) rather than writing the
 same thing again. Only those OCA modules may be dependencies.
