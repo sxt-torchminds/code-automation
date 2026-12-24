@@ -24,6 +24,14 @@ Checks (framework, "Gate 2 checks for Odoo"):
   ac_tests        every acceptance criterion ID (AC-n) in the technical spec is named by at least one test function (in its
                   name or docstring) that really ran; a comment, or AC-10 for AC-1, does not count
 
+Test-first proof (--before <commit>): do the tests fail without the change? The module as it was at that commit (or, when it was
+not there, an empty module with the same dependencies) is installed with the tests/ folder as it is now. Every criterion needs a
+new or changed test that fails there for the right reason: a check in the test that is not met, a model, field, method or
+view that does not exist yet, or a message of Odoo to the user. A broken test (an import, an unknown name, a wrong call), a
+skipped one, one that checks nothing and one that was there before prove nothing. Prints one check, "test_first", and
+"criteria" with the result of each test. --criteria CR-1 asks for the tests of a change request instead of the spec's criteria.
+The runner decides with it (stages.py); the agent runs it while it writes the tests.
+
 The output also has "lint": every problem in full (the summary holds the first few), the rules switched off and the number of
 style suggestions. The database server is the odoo-test-db service; its password comes from the environment (PGPASSWORD),
 never from the command line.
@@ -53,6 +61,7 @@ import argparse
 import ast
 import csv
 import fcntl
+import hashlib
 import io
 import json
 import os
@@ -171,6 +180,15 @@ def lint_check(path, manifest, base_root=""):
     return check(not problems, "; ".join([first, *notes])), True, {
         "problems": problems[:MAX_LINT_LINES], "more_problems": max(0, len(problems) - MAX_LINT_LINES), "switched_off": off[:MAX_LINT_LINES],
         "style_suggestions": len(found["suggestions"])}
+
+
+def unknown_names(path):
+    """Names in tests/ that exist nowhere, as [(file, text)]: such a test fails for its typing error, not for the missing change."""
+    lint = lint_tools()
+    try:
+        return lint.unknown_names(os.path.dirname(os.path.abspath(path)), os.path.basename(path), ODOO_SERIES)
+    except lint.LintFailed as e:
+        return [("", f"the names in the tests could not be checked: {e}")]
 
 
 def readable(path, manifest):
@@ -477,18 +495,16 @@ def run_logged(cmd, timeout, env):
         return out.read().decode(errors="replace"), code
 
 
-def install_and_test(repo, module, workdir, log_path, oca_paths=(), library="", enterprise=""):
-    """Installs the module with its tests in a fresh database under coverage. Returns three checks and the tests that ran
-    (None when the module did not install), as a set of (class, function). oca_paths: the
-    client's OCA repositories the module's dependencies come from (on the addons path; never measured). enterprise:
-    Odoo Enterprise's addons folder for an Enterprise client (ahead of Community, as in production; never measured)."""
+def run_odoo(repo, module, workdir, log_path, oca_paths, library, enterprise, measure=True):
+    """Installs the module with its tests in a fresh database. Returns (log, exit code, seconds, percent of the module's code
+    that ran, or None). measure: count that, with coverage."""
     db = f"ca_{re.sub(r'[^a-z0-9]', '_', module.lower())[:30]}_{uuid.uuid4().hex[:8]}"
     data_dir = os.path.join(workdir, f".odoo-data-{db}")
     cov_file = os.path.join(workdir, f".coverage-{db}")
     module_path = os.path.join(os.path.abspath(repo), module)
     http_port, gevent_port = free_ports(2)
-    cmd = ["coverage", "run", f"--data-file={cov_file}", f"--source={module_path}",
-           f"--omit={module_path}/tests/*,{module_path}/__manifest__.py",
+    cmd = [*(["coverage", "run", f"--data-file={cov_file}", f"--source={module_path}",
+              f"--omit={module_path}/tests/*,{module_path}/__manifest__.py"] if measure else []),
            "/usr/bin/odoo", "server", "-c", "/dev/null", "-d", db, f"--db_host={DB_HOST}", f"--db_user={DB_USER}",
            f"--addons-path={','.join([os.path.abspath(repo), *oca_paths, *([enterprise] if enterprise else []), ODOO_ADDONS])}",
            f"--data-dir={data_dir}",
@@ -511,32 +527,88 @@ def install_and_test(repo, module, workdir, log_path, oca_paths=(), library="", 
         os.makedirs(os.path.dirname(os.path.abspath(log_path)), exist_ok=True)
         with open(log_path, "w", encoding="utf-8") as f:
             f.write(log)
+    percent = None
+    if os.path.exists(cov_file):
+        p = subprocess.run(["coverage", "report", f"--data-file={cov_file}", "--format=total"], capture_output=True, text=True)
+        if p.returncode == 0 and p.stdout.strip().isdigit():
+            percent = int(p.stdout.strip())
+        os.remove(cov_file)
+    subprocess.run(["rm", "-rf", data_dir])
+    return log, code, seconds, percent
+
+
+LOG_LINE = re.compile(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d+ ")
+
+
+def final_error(lines):
+    """The error a traceback ends with, for example "KeyError: 'x.bank'": the first line after the frames of the last one."""
+    at = max((i for i, l in enumerate(lines) if l.startswith("Traceback (most recent call last)")), default=-1)
+    return next((l.strip()[:300] for l in lines[at + 1:] if l.strip() and not l[0].isspace()), "")
+
+
+def read_log(log, module):
+    """What Odoo's log says about the module's tests: {"started", "skipped", "failed" (sets of names), "errors": {Class.function:
+    [the error each failure ended with]}, "classes": {class: [the error of its shared preparation]}}."""
     lines = log.splitlines()
     # Odoo log line: date time pid LEVEL db logger: message. The module's tests log as odoo.addons.<module>.tests...
     own = re.compile(rf"\s(INFO|WARNING|ERROR|CRITICAL) \S+ odoo\.addons\.{re.escape(module)}\.tests\b[\w.]*: (.*)$")
-    started, failed, skipped = set(), set(), set()
-    for l in lines:
+    # a class whose setUpClass fails starts none of its tests, and is logged by the test framework itself
+    whole = re.compile(rf"\s(?:ERROR|CRITICAL) \S+ \S+: (?:FAIL|ERROR): (?:setUpClass|tearDownClass|setUpModule|tearDownModule) "
+                       rf"\((odoo\.addons\.{re.escape(module)}\.tests\b[\w.]*)\)")
+    out = {"started": set(), "failed": set(), "skipped": set(), "errors": {}, "classes": {}}
+
+    def error_after(i):
+        end = i + 1
+        while end < len(lines) and not LOG_LINE.match(lines[end]):
+            end += 1
+        return final_error(lines[i + 1:end])
+    for i, l in enumerate(lines):
         m = own.search(l)
-        if m and m.group(2).startswith("Starting "):
-            started.add(m.group(2).split()[1])
+        w = whole.search(l)
+        if w:
+            name = w.group(1).rsplit(".", 1)[-1]
+            out["classes"].setdefault(name, []).append(error_after(i))
+        elif m and m.group(2).startswith("Starting "):
+            out["started"].add(m.group(2).split()[1])
         elif m and m.group(2).startswith("skipped "):
-            skipped.add(m.group(2).split()[1])
+            out["skipped"].add(m.group(2).split()[1])
         elif m and m.group(1) in ("ERROR", "CRITICAL") and re.match(r"(FAIL|ERROR): ", m.group(2)):
-            failed.add(m.group(2).split(": ", 1)[1].strip())
-    # test results of any module (other suites can run alongside) are not install problems; Odoo 16 also sums them up
-    # from its module loader ("Module x: 1 failures, 0 errors of 2 tests", "At least one test failed when loading ...")
+            name = m.group(2).split(": ", 1)[1].strip()
+            out["failed"].add(name)
+            test = re.match(r"(?:Subtest )?(\w+\.\w+)", name)            # a subtest counts for its test
+            if test:
+                out["errors"].setdefault(test.group(1), []).append(error_after(i))
+    return out
+
+
+def install_check(log, code, seconds):
+    """Whether the module installed. Test results of any module (other suites can run alongside) are not install problems; Odoo
+    16 also sums them up from its module loader ("Module x: 1 failures, 0 errors of 2 tests", "At least one test failed when
+    loading ...")."""
+    lines = log.splitlines()
     errors = [l for l in lines if re.search(r"\s(ERROR|CRITICAL) ", l)]
     install_errors = [l for l in errors if not re.search(r" odoo\.(addons\.\w+\.tests\b|tests\b)", l)
                       and not re.search(r" odoo\.modules\.loading: (Module \w+: \d+ failures, \d+ errors of \d+ tests"
                                         r"|At least one test failed when loading the modules)", l)]
     test_errors = len(errors) > len(install_errors)
     if code == -1:
-        install = check(False, f"stopped after {INSTALL_TIMEOUT} seconds")
-    elif install_errors or (code != 0 and not test_errors):
+        return check(False, f"stopped after {INSTALL_TIMEOUT} seconds")
+    if install_errors or (code != 0 and not test_errors):
         first = (install_errors or [l for l in lines if l.strip()][-1:] or ["no output"])[0]
-        install = check(False, f"install failed (exit {code}): {first.strip()[-400:]}")
-    else:
-        install = check(True, f"installed in a fresh database in {seconds} s")
+        return check(False, f"install failed (exit {code}): {first.strip()[-400:]}")
+    return check(True, f"installed in a fresh database in {seconds} s")
+
+
+def install_and_test(repo, module, workdir, log_path, oca_paths=(), library="", enterprise=""):
+    """Installs the module with its tests in a fresh database under coverage. Returns three checks and the tests that ran
+    (None when the module did not install), as a set of (class, function). oca_paths: the
+    client's OCA repositories the module's dependencies come from (on the addons path; never measured). enterprise:
+    Odoo Enterprise's addons folder for an Enterprise client (ahead of Community, as in production; never measured)."""
+    log, code, seconds, percent = run_odoo(repo, module, workdir, log_path, oca_paths, library, enterprise)
+    seen = read_log(log, module)
+    started, skipped = seen["started"], seen["skipped"]
+    failed = seen["failed"] | {f"{name} (its shared preparation)" for name in seen["classes"]}
+    install = install_check(log, code, seconds)
     ran = len(started | failed)
     if not install["ok"]:
         tests = check(False, "not run: the module did not install")
@@ -549,18 +621,11 @@ def install_and_test(repo, module, workdir, log_path, oca_paths=(), library="", 
     else:
         left_out = len(skipped & started)
         tests = check(True, f"{ran - left_out} of {ran - left_out} passed" + (f", {left_out} skipped" if left_out else ""))
-    percent = None
-    if os.path.exists(cov_file):
-        p = subprocess.run(["coverage", "report", f"--data-file={cov_file}", "--format=total"], capture_output=True, text=True)
-        if p.returncode == 0 and p.stdout.strip().isdigit():
-            percent = int(p.stdout.strip())
-        os.remove(cov_file)
     if percent is None:
         coverage = check(False, "no coverage data (the module's code did not run)")
     else:
         coverage = check(percent >= COVERAGE_NEEDED, f"{percent}% of the module's code ran in the tests "
                                                       f"({COVERAGE_NEEDED}% needed)")
-    subprocess.run(["rm", "-rf", data_dir])
     return install, tests, coverage, ({tuple(t.rsplit(".", 1)) for t in started - skipped if "." in t}
                                       if install["ok"] else None)
 
@@ -656,11 +721,154 @@ def ac_check(path, ts_path, ran=None):
     return check(True, f"{listed(ids[:1])} to {listed(ids[-1:])} each have {what}" if len(ids) > 1 else f"{listed(ids)} has {what}")
 
 
-def base_files(repo, module, base):
-    """The module's files as they were where the run branch left the base branch: [(path, content)], empty for a new
-    module. Read from Git's own store, so no filter that a setting names is started."""
-    fork = (git(repo, "merge-base", base, "HEAD") or "").strip() if base else ""
-    listed = (git(repo, "ls-tree", "-r", "-z", fork, "--", module + "/") or "") if fork else ""
+# ---------------------------------------------------------------- the test-first proof
+
+CR_IN_TEST = re.compile(r"(?<![A-Za-z0-9])CR[-_ ]?(\d+)", re.I)
+# An error that says "this is not there yet", or that the test's own check was not met. Anything else is a broken test, or
+# says too little: then the test must check for what is missing itself.
+RIGHT_REASON = re.compile("|".join((
+    r"AssertionError\b", r"odoo\.exceptions\.\w+",
+    r"KeyError: '[A-Za-z_][\w.]*'$",                                                             # env['x.bank'], _fields['x']
+    r"AttributeError: '[a-z0-9_]+(?:\.[a-z0-9_]+)+' object has no attribute",                    # a model's field or method
+    r"ValueError: (?:Invalid field|External ID not found|No record found for unique ID|Invalid template id|Wrong value for)",
+    r"TypeError: .*(?:got an unexpected keyword argument|positional arguments? but \d+ w(?:as|ere) given)",
+    r"psycopg2\.errors\.Undefined(?:Column|Table)\b")))
+CALLED = re.compile(r"TypeError: (?:\w+\.)*(\w+)\(\)")
+
+
+def digest(text):
+    return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:16]
+
+
+class TestFiles:
+    """The tests/ folder of a module, read as text and never started. files: [(path inside the module, content)]."""
+
+    def __init__(self, files):
+        self.own, self.bases, self.helpers, rest = {}, {}, {}, []           # own: {class: {test function: its syntax tree}}
+        for path, data in sorted(files):
+            try:
+                tree = ast.parse(data) if path.endswith(".py") else None
+            except (SyntaxError, ValueError):
+                tree = None
+            if tree is None:
+                rest.append(f"{path} {hashlib.sha256(data).hexdigest()}")
+                continue
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and not node.name.startswith("test"):
+                    self.helpers.setdefault(node.name, []).append(node)
+                if isinstance(node, ast.ClassDef):
+                    tests = {n.name: n for n in node.body
+                             if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name.startswith("test")}
+                    self.own.setdefault(node.name, {}).update(tests)
+                    self.bases[node.name] = [b.id if isinstance(b, ast.Name) else getattr(b, "attr", "") for b in node.bases]
+            for node in ast.walk(tree):                         # what is left without the tests: imports, setUp, helpers
+                if isinstance(node, ast.ClassDef):
+                    node.body = [n for n in node.body if getattr(n, "name", None) not in self.own[node.name]]
+            rest.append(f"{path} {ast.dump(tree)}")
+        self.shared = digest("\n".join(rest))
+
+    def of(self, name, seen=()):
+        """The tests a class runs: its own and the ones it inherits from classes of this folder."""
+        found = {}
+        for base in self.bases.get(name, []):
+            if base in self.own and base not in (*seen, name):
+                found.update(self.of(base, (*seen, name)))
+        return {**found, **self.own.get(name, {})}
+
+    def all(self):
+        """{"Class.function": syntax tree} of every test, by the name Odoo's log gives it."""
+        return {f"{c}.{n}": node for c in self.own for n, node in self.of(c).items()}
+
+    def index(self):
+        """{"tests": {name: fingerprint}, "shared": fingerprint of everything else}: comments and layout do not count."""
+        return {"tests": {name: digest(ast.dump(node)) for name, node in self.all().items()}, "shared": self.shared}
+
+    def checks_something(self, node, seen=()):
+        """Whether a test can fail by itself: an assert, or a helper of this folder that has one."""
+        for n in ast.walk(node):
+            if isinstance(n, ast.Assert):
+                return True
+            if not isinstance(n, ast.Call):
+                continue
+            name = n.func.attr if isinstance(n.func, ast.Attribute) else getattr(n.func, "id", "")
+            if name in self.helpers:
+                if name not in seen and any(self.checks_something(h, (*seen, name)) for h in self.helpers[name]):
+                    return True
+            elif "assert" in name.lower() or name in ("fail", "start_tour", "browser_js"):
+                return True
+        return False
+
+
+def names_criteria(name, node):
+    """The criteria a test names in its name or docstring: {"AC-1", "CR-2"}."""
+    text = f"{name.rsplit('.', 1)[-1]}\n{ast.get_docstring(node) or ''}"
+    return {f"AC-{int(n)}" for n in AC_IN_TEST.findall(text)} | {f"CR-{int(n)}" for n in CR_IN_TEST.findall(text)}
+
+
+def folder_files(path):
+    """The files of tests/, as [(path inside the module, content)]. No links."""
+    out = []
+    for root, dirs, names in os.walk(os.path.join(path, "tests")):
+        dirs[:] = [d for d in dirs if d != "__pycache__"]
+        for name in names:
+            full = os.path.join(root, name)
+            if not name.endswith((".pyc", ".pyo")) and os.path.isfile(full) and not os.path.islink(full):
+                with open(full, "rb") as f:
+                    out.append((os.path.relpath(full, path), f.read()))
+    return out
+
+
+def wrong_reason(error, helpers=()):
+    """Why this error does not show that the change is missing, or "" when it does."""
+    if RIGHT_REASON.match(error):
+        called = CALLED.match(error)
+        return "" if not (called and called.group(1) in helpers) else "a helper of the tests is called wrongly"
+    if re.match(r"(ImportError|ModuleNotFoundError)\b", error):
+        return "an import that does not work"
+    if re.match(r"(NameError|UnboundLocalError)\b", error):
+        return "a name the test does not know"
+    return "a mistake in the test, or an error that does not say what is missing: check for it with an assert"
+
+
+def judge_tests(now, before, seen, wanted):
+    """{criterion: {"ok", "tests": [{"test", "result", "how"}], "problem"}} for the criteria wanted. now, before: TestFiles; seen:
+    read_log of the run without the change. Only a new or changed test counts, and only one that failed for the right reason."""
+    old = {(name.rsplit(".", 1)[1], fingerprint) for name, fingerprint in before.index()["tests"].items()}
+    fingerprints, out = now.index()["tests"], {}
+    for want in wanted:
+        naming = {name: node for name, node in now.all().items() if want in names_criteria(name, node)}
+        rows = []
+        for name, node in sorted(naming.items()):
+            cls, function = name.rsplit(".", 1)
+            if (function, fingerprints[name]) in old:
+                continue
+            errors = seen["errors"].get(name) or seen["classes"].get(cls) or []
+            reasons = [wrong_reason(e, now.helpers) for e in errors]
+            if name in seen["skipped"]:
+                row = ("skipped", "it was skipped")
+            elif errors and not now.checks_something(node):
+                row = ("empty", "it checks nothing: it has no assert")
+            elif errors and "" in reasons:
+                row = ("failed", errors[reasons.index("")])
+            elif errors:
+                row = ("wrong", f"it fails for another reason ({errors[0] or 'no error text'}): {reasons[0]}")
+            elif name in seen["started"]:
+                row = ("passed", "it passes already, without the change")
+            else:
+                row = ("not run", "it did not run (is its file imported in tests/__init__.py?)")
+            rows.append({"test": name, "result": row[0], "how": row[1]})
+        ok = any(r["result"] == "failed" for r in rows)
+        out[want] = {"ok": ok, "tests": rows[:20], "problem": "" if ok else (
+            "; ".join(f"{r['test']}: {r['how']}" for r in rows[:4]) if rows else
+            f"no new or changed test names {want} in its name or docstring" + (
+                f" ({', '.join(sorted(naming)[:3])} was there before)" if naming else ""))}
+    return out
+
+
+def files_at(repo, module, commit):
+    """The module's files at a commit: [(path, content)], empty when it was not there. Read from Git's own store, so no filter
+    that a setting names is started."""
+    listed = (git(repo, "ls-tree", "-r", "-z", commit, "--", module + "/") or "") if commit else ""
     files = [(name, meta.split()[2]) for meta, name in (x.split("\t", 1) for x in listed.split("\0") if x)
              if meta.startswith("100")]                                                     # no links, no submodules
     if not files:
@@ -678,6 +886,29 @@ def base_files(repo, module, base):
         out.append((name, p.stdout[start:start + size]))
         at = start + size + 1
     return out
+
+
+def base_files(repo, module, base):
+    """The module's files as they were where the run branch left the base branch."""
+    return files_at(repo, module, (git(repo, "merge-base", base, "HEAD") or "").strip() if base else "")
+
+
+def without_change(repo, module, commit):
+    """The module as the test-first proof installs it: [(path, content)]. Its files at that commit, or an empty module when it was
+    not there, with the dependencies of today's manifest too (they are not the change) and today's tests."""
+    old = {name: data for name, data in files_at(repo, module, commit) if not name.startswith(f"{module}/tests/")}
+    now = read_manifest_dict(os.path.join(repo, module)) or {}
+    try:
+        was = ast.literal_eval(old.get(f"{module}/__manifest__.py", b"").decode("utf-8"))
+    except (ValueError, SyntaxError):
+        was = None
+    if not isinstance(was, dict):
+        old = {f"{module}/__init__.py": b""}
+        was = {k: now[k] for k in ("name", "version", "license") if k in now}
+    depends = [d for m in (was, now) for d in (m.get("depends") if isinstance(m.get("depends"), list) else [])]
+    was["depends"] = list(dict.fromkeys(str(d) for d in depends)) or ["base"]
+    old[f"{module}/__manifest__.py"] = (repr(was) + "\n").encode()
+    return [*old.items(), *((f"{module}/{name}", data) for name, data in folder_files(os.path.join(repo, module)))]
 
 
 class BundleProblem(Exception):
@@ -708,9 +939,12 @@ class Bundle:
         info.size, info.mode = len(data), 0o644
         self._add(info, io.BytesIO(data))
 
-    def tree(self, src, dest):
+    def tree(self, src, dest, leave_out=""):
+        """leave_out: a folder directly in src that is not sent."""
         src = os.path.realpath(src)
         for root, dirs, names in os.walk(src):                       # links to folders are listed, never followed
+            if root == src and leave_out:
+                dirs[:], names = [d for d in dirs if d != leave_out], [n for n in names if n != leave_out]
             links = [d for d in dirs if os.path.islink(os.path.join(root, d))]
             dirs[:] = sorted(d for d in dirs if d not in (".git", "__pycache__") and d not in links)
             for name in sorted(names + links):
@@ -756,25 +990,25 @@ def add_libraries(bundle, cwd):
     bundle.text("oca.json", json.dumps(data))
 
 
-def forward(url, o):
-    """Runs the checks in the Gate 2 sandbox, on a copy of the files they need, and prints the result as if they had run
-    here. The sandbox runs code the agent wrote, so its answer is read as data: only the known checks, as plain text."""
-    cwd = os.getcwd()
+class SandboxProblem(Exception):
+    """The sandbox gave no usable answer."""
+
+
+def ask_sandbox(url, o, request, fill):
+    """Sends one request with a copy of the files to the Gate 2 sandbox. fill: adds the module's files to the bundle. Returns the
+    JSON object the checks printed there, read as data: the sandbox runs code the agent wrote."""
     with tempfile.TemporaryFile() as body:
         try:
             bundle = Bundle(body)
-            bundle.text("request.json", json.dumps({"module": o.module, "skip_install": o.skip_install}))
+            bundle.text("request.json", json.dumps({"module": o.module, **request}))
             if o.ts and os.path.isfile(o.ts):
                 with open(o.ts, encoding="utf-8", errors="replace") as f:
                     bundle.text("ts.md", f.read())
-            add_libraries(bundle, cwd)
-            bundle.tree(o.repo, "repo")
-            for name, data in base_files(o.repo, o.module, o.base):
-                bundle.data(f"{SENT_BASE}/{name}", data)
+            add_libraries(bundle, os.getcwd())
+            fill(bundle)
             bundle.close()
         except BundleProblem as e:
-            print(f"the Gate 2 checks cannot start: {e}", file=sys.stderr)
-            return 2
+            raise SandboxProblem(f"the Gate 2 checks cannot start: {e}")
         size = body.tell()
         body.seek(0)
         req = urllib.request.Request(url.rstrip("/") + "/check", data=body, method="POST",
@@ -784,22 +1018,32 @@ def forward(url, o):
             with opener.open(req, timeout=INSTALL_TIMEOUT + 300) as resp:
                 answer = json.loads(resp.read())
         except urllib.error.HTTPError as e:
-            print(f"the Gate 2 sandbox refused the check: {e.read()[:300].decode(errors='replace')}", file=sys.stderr)
-            return 2
+            raise SandboxProblem(f"the Gate 2 sandbox refused the check: {e.read()[:300].decode(errors='replace')}")
         except Exception as e:
-            print(f"the Gate 2 sandbox ({url}) could not be reached: {e}", file=sys.stderr)
-            return 2
+            raise SandboxProblem(f"the Gate 2 sandbox ({url}) could not be reached: {e}")
     if o.report and answer.get("log") is not None:
         os.makedirs(os.path.dirname(os.path.abspath(o.report)), exist_ok=True)
         with open(o.report, "w", encoding="utf-8", errors="replace") as f:
             f.write(str(answer["log"])[:MAX_LOG_BYTES])
     try:
         data = json.loads(str(answer.get("stdout", "")).strip().splitlines()[-1])
-        reported = data["checks"]
-        assert isinstance(reported, dict)
-    except (ValueError, IndexError, KeyError, TypeError, AssertionError):
-        print(f"the Gate 2 sandbox gave no result: {str(answer.get('stderr', ''))[-400:]}", file=sys.stderr)
-        return 2
+        assert isinstance(data, dict)
+    except (ValueError, IndexError, AssertionError):
+        raise SandboxProblem(f"the Gate 2 sandbox gave no result: {str(answer.get('stderr', ''))[-400:]}")
+    return data
+
+
+def forward(url, o):
+    """Runs the checks in the Gate 2 sandbox, on a copy of the files they need, and prints the result as if they had run
+    here. Of its answer only the known checks count, as plain text."""
+    def fill(bundle):
+        bundle.tree(o.repo, "repo")
+        for name, data in base_files(o.repo, o.module, o.base):
+            bundle.data(f"{SENT_BASE}/{name}", data)
+    data = ask_sandbox(url, o, {"skip_install": o.skip_install}, fill)
+    reported = data.get("checks")
+    if not isinstance(reported, dict):
+        raise SandboxProblem("the Gate 2 sandbox gave no result")
     checks = {}
     for name in CHECKS:
         if name in GIT_CHECKS or (o.skip_install and name in INSTALL_CHECKS):
@@ -807,7 +1051,65 @@ def forward(url, o):
         c = reported.get(name)
         checks[name] = check(c.get("ok") is True, c.get("summary", "")) if isinstance(c, dict) else check(
             False, "the sandbox did not report this check")
-    return finish(o, checks, {k: data[k] for k in ("oca", "odoo", "enterprise", "lint") if k in data})
+    return finish(o, checks, {k: data[k] for k in ("oca", "odoo", "enterprise", "lint", "tests_ran") if k in data})
+
+
+def texts(value, limit=2000):
+    return [str(x)[:300] for x in value[:limit]] if isinstance(value, list) else []
+
+
+def prove(url, o):
+    """The test-first proof: do the tests fail without the change (--before)? Needs the sandbox, and Git here."""
+    if git(o.repo, "cat-file", "-e", o.before + "^{commit}") is None:
+        return first_result(o, f"Git does not know the commit {o.before}", {})
+    path = os.path.join(o.repo, o.module)
+    old = files_at(o.repo, o.module, o.before)
+    before = TestFiles([(n[len(o.module) + 1:], d) for n, d in old if n.startswith(f"{o.module}/tests/")])
+    tests = folder_files(path)
+    now = TestFiles(tests)
+    wanted = o.criteria
+    if not wanted:
+        try:
+            with open(o.ts, encoding="utf-8") as f:
+                wanted = [f"AC-{n}" for n in sorted({int(n) for n in AC_IN_SPEC.findall(f.read())})]
+        except OSError:
+            wanted = []
+    if not wanted:
+        return first_result(o, "the technical spec lists no acceptance criteria (AC-1, AC-2 ...)", {})
+    if read_manifest_dict(path) is None:
+        return first_result(o, "the module has no __manifest__.py that is a plain dictionary", {})
+
+    def fill(bundle):
+        bundle.tree(o.repo, "repo", leave_out=o.module)
+        for name, data in without_change(o.repo, o.module, o.before):
+            bundle.data(f"repo/{name}", data)
+    seen = ask_sandbox(url, o, {"before_code": True}, fill).get("before_code")
+    seen = seen if isinstance(seen, dict) else {"problem": "the sandbox did not report the tests"}
+    was = {n[len(o.module) + 1:]: d for n, d in old}
+    changed = {n for n, d in tests if was.get(n) != d}
+    unknown = [str(x[1])[:300] for x in seen.get("unknown_names") or [] if isinstance(x, list) and len(x) == 2 and (not x[0] or x[0] in changed)]
+    problem = str(seen.get("problem") or "")[:900] or "; ".join(unknown[:5])
+    lists = lambda key: {str(k)[:300]: texts(v, 50) for k, v in seen[key].items()} if isinstance(seen.get(key), dict) else {}  # noqa: E731
+    return first_result(o, problem, {} if problem else judge_tests(now, before, {
+        "started": set(texts(seen.get("started"))), "skipped": set(texts(seen.get("skipped"))),
+        "errors": lists("errors"), "classes": lists("classes")}, wanted))
+
+
+def first_result(o, problem, criteria):
+    """Prints the proof. problem: why no test could be judged."""
+    missing = [f"{name}: {c['problem']}" for name, c in criteria.items() if not c["ok"]]
+    if problem:
+        first = check(False, f"the tests could not be judged: {problem}")
+    elif missing:
+        first = check(False, f"{len(missing)} of {len(criteria)} without a test that fails without the change: " + " / ".join(missing))
+    else:
+        first = check(True, f"{', '.join(criteria)}: a test of each fails without the change")
+    return report({"module": o.module, "checks": {"test_first": first}, "criteria": criteria, "problem": problem, **index_facts(o)})
+
+
+def index_facts(o):
+    """Only for the runner (--facts): the fingerprints of the tests, to see later which ones changed."""
+    return {"tests_index": TestFiles(folder_files(os.path.join(o.repo, o.module))).index()} if o.facts else {}
 
 
 def finish(o, checks, facts):
@@ -815,6 +1117,9 @@ def finish(o, checks, facts):
     checks["outside_module"], changed = outside_check(o.repo, o.module, o.base)
     checks["secrets"] = secrets_check(o.repo, o.base)
     checks = {name: checks[name] for name in CHECKS if name in checks}
+    ran = facts.pop("tests_ran", None)
+    if o.facts:
+        facts = {**facts, **index_facts(o), "tests_ran": texts(ran) if isinstance(ran, list) else None}
     return report({"module": o.module, "checks": checks, "files_changed": changed, **facts})
 
 
@@ -845,6 +1150,10 @@ def arguments():
     a.add_argument("--base", default="")
     a.add_argument("--report", default="")
     a.add_argument("--skip-install", action="store_true", help="static checks only (quick feedback while building)")
+    a.add_argument("--before", default="", help="the test-first proof: the commit without the change")
+    a.add_argument("--criteria", default="", help="with --before: CR-1,CR-2 instead of the spec's AC-n")
+    a.add_argument("--facts", action="store_true", help="used by the runner: more facts about the tests")
+    a.add_argument("--before-code", action="store_true", help="used by runner/check_server.py: the files are without the change")
     a.add_argument("--in-sandbox", action="store_true", help="used by runner/check_server.py: on a copy without Git")
     o = a.parse_args()
     # The agent runs this script too, and it writes a file and reads others: only inside the run's workspace.
@@ -857,7 +1166,37 @@ def arguments():
         a.error("--report must be a .log file outside the repository")
     if o.base and not BASE_REF.fullmatch(o.base):
         a.error("--base must be a branch, for example origin/main")
+    if o.before and not re.fullmatch(r"[0-9a-f]{7,64}", o.before):
+        a.error("--before must be a commit")
+    o.criteria = [c for c in o.criteria.split(",") if c]
+    if not all(re.fullmatch(r"(AC|CR)-[1-9]\d{0,5}", c) for c in o.criteria):
+        a.error("--criteria must be a list such as CR-1,CR-2")
     return o
+
+
+def run_before(o):
+    """In the sandbox: runs the tests on the module without the change, and reports what each one did. Nothing is judged here."""
+    path = os.path.join(o.repo, o.module)
+    result, manifest = manifest_check(path)
+    if not result["ok"]:
+        return {"problem": f"the manifest: {result['summary']}"}
+    problems, _ = readable(path, {})
+    problems = [p for p in problems if p.startswith("tests" + os.sep)]
+    if problems:
+        return {"problem": "; ".join(problems[:5])}
+    oca = oca_setup(os.getcwd())
+    result, _, oca_paths = dependency_check(o.repo, o.module, manifest, oca)
+    if not result["ok"]:
+        return {"problem": f"the dependencies: {result['summary']}"}
+    log, code, seconds, _ = run_odoo(o.repo, o.module, os.path.dirname(os.path.abspath(o.report)), o.report, oca_paths,
+                                     oca["library"], oca["enterprise"] if oca["edition"] == "enterprise" else "", measure=False)
+    result = install_check(log, code, seconds)
+    if not result["ok"]:
+        return {"problem": "the tests cannot be loaded, or the module does not install without the change: "
+                           + (final_error(log.splitlines()) if "Traceback (most recent" in log else result["summary"])}
+    seen = read_log(log, o.module)
+    return {"started": sorted(seen["started"]), "skipped": sorted(seen["skipped"]), "errors": seen["errors"],
+            "classes": seen["classes"], "unknown_names": unknown_names(path)}
 
 
 def run_here(o, base_root):
@@ -889,7 +1228,8 @@ def run_here(o, base_root):
         for name in INSTALL_CHECKS:
             checks[name] = check(False, f"not run: fix {first} first")
     checks["ac_tests"] = ac_check(path, o.ts, ran)
-    facts = {"oca": oca_facts, "odoo": odoo_release(), "lint": lint_facts}
+    facts = {"oca": oca_facts, "odoo": odoo_release(), "lint": lint_facts,
+             "tests_ran": None if ran is None else sorted(".".join(t) for t in ran)}
     if enterprise:
         facts["enterprise"] = {"commit": oca["enterprise_commit"],
                                "dependencies": sorted(oca.get("enterprise_used", {}).values(),
@@ -902,11 +1242,21 @@ def main():
     if not MODULE_NAME.fullmatch(o.module):
         return report({"module": o.module, "checks": {
             "manifest": check(False, f"{o.module!r} is not a valid Odoo module name (lower case, digits, _)")}})
+    if o.in_sandbox and o.before_code:
+        return report({"module": o.module, "checks": {}, "before_code": run_before(o)})
     if o.in_sandbox:
         checks, facts = run_here(o, SENT_BASE)
         return report({"module": o.module, "checks": checks, **facts})
-    if os.environ.get("ODOO_CHECK_URL"):
-        return forward(os.environ["ODOO_CHECK_URL"], o)
+    url = os.environ.get("ODOO_CHECK_URL")
+    if o.before and not url:
+        print("the test-first proof needs the Gate 2 sandbox (ODOO_CHECK_URL)", file=sys.stderr)
+        return 2
+    if url:
+        try:
+            return prove(url, o) if o.before else forward(url, o)
+        except SandboxProblem as e:
+            print(e, file=sys.stderr)
+            return 2
     with tempfile.TemporaryDirectory(prefix="base-") as folder:
         for name, data in base_files(o.repo, o.module, o.base):
             path = os.path.join(folder, name)

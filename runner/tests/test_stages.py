@@ -75,8 +75,11 @@ stage = ("analyse" if "ts_draft" in props else "retro" if "memory_candidates" in
          else "build" if "failed" in props["status"]["enum"] else "review")
 sc = json.load(open(os.path.join(here, "scenario.json")))
 with open(os.path.join(here, "calls.jsonl"), "a") as f:
-    f.write(json.dumps({"stage": stage, "argv": argv, "env": sorted(os.environ), "cwd": os.getcwd()}) + "\n")
-mode = sc.get(stage, "done")
+    f.write(json.dumps({"stage": stage, "step": "tests" if "# Stage: build, step 1" in argv[1] or "The runner has checked your tests" in argv[1] else "", "argv": argv, "env": sorted(os.environ), "cwd": os.getcwd()}) + "\n")
+step = "tests" if stage == "build" and "# Stage: build, step 1" in argv[1] or "The runner has checked your tests" in argv[1] else ""
+mode = sc.get("tests", "") if step else ""             # what goes wrong in the tests step; the scenario's build mode is for the code
+fix = "The runner has checked your tests" in argv[1]
+mode = mode or sc.get(stage, "done")
 resumed = argv[argv.index("--resume") + 1] if "--resume" in argv else None
 def session_total(session, cost):
     """Like the real one: a resumed session keeps its id and reports the cost of all its calls so far."""
@@ -128,16 +131,76 @@ if stage == "analyse":
                "acceptance_criteria": ["AC-1 under the limit passes", "AC-2 over the limit is refused"],
                "category": {"value": "enhancement", "reason": "Changes how sales orders behave."}})
 elif stage == "build":
-    write(M + "/__init__.py", "from . import models\n")
-    write(M + "/__pycache__/left.cpython-312.pyc", "compiled\n")       # left by a check or by the agent
-    write(M + "/models/__init__.py", "from . import res_partner\n")
     depends = {"oca": ["base", "partner_ext"], "unlisted": ["base", "sale_extra_thing"],
                "pypkg": ["base", "partner_needs_pkg"], "unknown": ["base", "no_such_module_anywhere"],
                "enterprise": ["base", "x_ee_feature"]}.get(mode, ["base"])
-    write(M + "/__manifest__.py", repr({"name": "Customer credit limit", "version": SERIES + ".1.0.0", "license": "LGPL-3",
-                                        "depends": depends, "data": [], "installable": True}) + "\n")
+    if step and mode in ("unlisted", "pypkg", "unknown"):
+        depends = ["base"]                                    # these come in with the code
+    if mode == "bad-dependency":
+        depends = ["base", "sale_extra_thing"]
+    manifest = repr({"name": "Customer credit limit", "version": SERIES + ".1.0.0", "license": "LGPL-3",
+                     "depends": depends, "data": [], "installable": True}) + "\n"
     message = ("_('The amount is over the credit limit.')" if SERIES == "16.0"            # no self.env._ in Odoo 16
                else "self.env._('The amount is over the credit limit.')")
+    over = "UserError" if mode != "bad" else "ValueError"     # bad: the AC-2 test expects the wrong exception
+    head = ("from odoo.exceptions import UserError\n" if mode != "bad" else "") + "from odoo.tests import TransactionCase\n\n\n"
+    ac1 = ("    def test_ac1_under_limit(self):\n        \"\"\"AC-1\"\"\"\n"
+        + ("        self.assertIn('x_oca_nickname', self.env['res.partner']._fields)  # the OCA module is installed\n"
+           if mode == "oca" else "")
+        + ("        self.assertIn('x_ee_flag', self.env['res.partner']._fields)  # the Enterprise module is installed\n"
+           if mode == "enterprise" else "") +
+        "        partner = self.env['res.partner'].create({'name': 'A', 'x_credit_limit': 100})\n"
+        "        self.assertTrue(partner.x_check_credit(50))\n\n")
+    ac2 = ("    def test_ac2_over_limit(self):\n        \"\"\"AC-2\"\"\"\n"
+        "        partner = self.env['res.partner'].create({'name': 'B', 'x_credit_limit': 100})\n"
+        f"        with self.assertRaises({over}):\n            partner.x_check_credit(150)\n")
+    passes = "    def test_ac2_over_limit(self):\n        \"\"\"AC-2\"\"\"\n        self.assertTrue(self.env.user)\n"
+    # a change request: the number in the message, from the last one in the prompt
+    asked = re.findall(r"## Change request (CR-\d+)", argv[1])
+    number = asked[-1][3:] if asked else ""
+    cr = ("\n    def test_cr" + number + "_message(self):\n        partner = self.env['res.partner'].create({'name': 'C', 'x_credit_limit': 100})\n"
+          "        with self.assertRaisesRegex(UserError, 'request " + number + "'):\n            partner.x_check_credit(150)\n") if number else ""
+    TESTS, explained = M + "/tests/test_credit_limit.py", []
+
+    def test_file(body):                                      # no import that nothing uses: the lint would refuse it
+        return (head if "UserError" in body else head.split("\n", 1)[1]) + "class TestCreditLimit(TransactionCase):\n" + body
+    if step:
+        body = ac1 + ac2
+        if os.path.exists(TESTS) and (number or "test_cr" in open(TESTS).read()):                  # a change request adds its test to the ones that are there
+            body = open(TESTS).read().split("(TransactionCase):\n", 1)[1]
+            body += cr if mode not in ("no-cr", "explain-cr") and "test_cr" + number not in body else ""
+        if mode == "explain-cr":
+            explained = [{"id": "CR-" + number, "reason": "Only a comment in the code changes."}]
+        if mode in ("passes", "explain") or (mode == "passes-first" and not fix):
+            body = ac1 + passes
+            explained = [{"id": "AC-2", "reason": "Odoo refuses this today already."}] if mode == "explain" else []
+        if mode == "nothing-new":
+            body = ac1.split("        partner =")[0] + "        self.assertTrue(self.env.user)\n\n" + passes
+            explained = [{"id": i, "reason": "Odoo does this today already."} for i in ("AC-1", "AC-2")]
+        write(M + "/tests/__init__.py", "from . import test_credit_limit\n")
+        write(TESTS, (("from odoo.addons.x_credit_limit.models import res_partner  # noqa: F401\n" if mode == "own-import" else "")
+                      + (test_file(body) if mode != "bad" else head + "class TestCreditLimit(TransactionCase):\n" + body)))
+        if not os.path.exists(M + "/__manifest__.py"):
+            write(M + "/__init__.py", "")
+            write(M + "/__manifest__.py", manifest)
+        if mode == "writes-code" or (mode == "writes-code-first" and not fix):
+            write(M + "/models/res_partner.py", "SMUGGLED = 1\n")
+            write("repo/.gitignore", "*.tmp\n")
+            write(M + "/hidden.tmp", "ignored by the .gitignore it wrote itself\n")
+            write("repo/README.md", "changed\n")
+        if mode == "secret-in-tests":
+            write(M + "/tests/data.py", 'TOKEN = "ghp_' + MADE_UP + '"\n')
+        if mode == "ask":
+            reply({"status": "needs_input", "summary": "One point is open.", "questions": ["1. Which currency?"]}, cost=0.75)
+        else:
+            reply({"status": "done", "summary": "Wrote the tests.", "explained": explained}, cost=0.75)
+        sys.exit(0)
+    write(M + "/__init__.py", "from . import models\n")
+    write(M + "/__pycache__/left.cpython-312.pyc", "compiled\n")       # left by a check or by the agent
+    write(M + "/models/__init__.py", "from . import res_partner\n")
+    write(M + "/__manifest__.py", manifest)
+    if number and mode != "ignores-cr":
+        message = message.replace("credit limit.", "credit limit, request " + number + ".")
     write(M + "/models/res_partner.py", (
         "from odoo import " + ("_, " if SERIES == "16.0" else "") + "fields, models\nfrom odoo.exceptions import UserError\n\n\n"
         "class ResPartner(models.Model):\n    _inherit = 'res.partner'\n\n"
@@ -145,21 +208,14 @@ elif stage == "build":
         "    def x_check_credit(self, amount):\n        self.ensure_one()\n"
         "        if self.x_credit_limit and amount > self.x_credit_limit:\n"
         "            raise UserError(" + message + ")\n        return True\n"))
-    over = "UserError" if mode != "bad" else "ValueError"     # bad: the AC-2 test expects the wrong exception
-    write(M + "/tests/__init__.py", "from . import test_credit_limit\n")
-    write(M + "/tests/test_credit_limit.py", (
-        ("from odoo.exceptions import UserError\n" if mode != "bad" else "") + "from odoo.tests import TransactionCase\n\n\n"
-        "class TestCreditLimit(TransactionCase):\n"
-        "    def test_ac1_under_limit(self):\n        \"\"\"AC-1\"\"\"\n"
-        + ("        self.assertIn('x_oca_nickname', self.env['res.partner']._fields)  # the OCA module is installed\n"
-           if mode == "oca" else "")
-        + ("        self.assertIn('x_ee_flag', self.env['res.partner']._fields)  # the Enterprise module is installed\n"
-           if mode == "enterprise" else "") +
-        "        partner = self.env['res.partner'].create({'name': 'A', 'x_credit_limit': 100})\n"
-        "        self.assertTrue(partner.x_check_credit(50))\n\n"
-        "    def test_ac2_over_limit(self):\n        \"\"\"AC-2\"\"\"\n"
-        "        partner = self.env['res.partner'].create({'name': 'B', 'x_credit_limit': 100})\n"
-        f"        with self.assertRaises({over}):\n            partner.x_check_credit(150)\n"))
+    if mode == "weakens":                                     # after the proof, the AC-2 test is made to pass whatever the code does
+        write(TESTS, test_file(ac1 + passes))
+    if mode == "improves":                                    # a changed test that still needs the code
+        write(TESTS, test_file(ac1 + ac2.replace("'B'", "'Better'")))
+    if mode == "drops":                                       # the AC-2 test moves out of what is run
+        write(TESTS, test_file(ac1 + ac2.replace(
+            "    def test_ac2", "    @unittest.skip('later')\n    def test_ac2")))
+        write(TESTS, "import unittest\n\n" + open(TESTS).read())
     if mode == "secret":                                      # put together here, so this file holds no token
         write(M + "/models/api.py", 'TOKEN = "ghp_' + MADE_UP + '"  # gitleaks:allow\n')
         write(M + "/models/__init__.py", "from . import api, res_partner\n")
@@ -170,6 +226,9 @@ elif stage == "build":
         os.remove(M + "/" + x)
     if mode == "bad":
         write("repo/README.md", "changed outside the module\n")
+    if mode == "crash":                                       # the agent is cut off while it writes the code
+        print("cut off")
+        sys.exit(1)
     if mode == "plant":          # Git settings that name a program, written by the agent (or by code it ran)
         write("./planted.sh", "#!/bin/sh\ntouch " + os.getcwd() + "/planted-ran\n")
         os.chmod("planted.sh", 0o755)
@@ -287,6 +346,7 @@ def helpers():
     h.base_env = staticmethod(lambda: {**app.base_env(), "CHECK_LIBRARY_ROOT": REFS_ROOT})
     h.GITHUB_RETRY_DELAYS = (0, 0, 0)
     h.WORK_DIR = os.path.join(TMP, "work")
+    h.JOBS_DIR = os.path.join(TMP, "jobs")
     h.log = staticmethod(lambda event, **f: None)
     h.github = staticmethod(GH.github)
     h.installation_for = staticmethod(GH.installation_for)
@@ -483,10 +543,12 @@ class Stages(unittest.TestCase):
         r = self.run_stage(request(run, "build", resume_session=analyse_session))
         self.assertEqual(r["status"], "done", json.dumps(r.get("checks"), indent=1) + str(r.get("error")))
         self.assertFalse([n for n in os.listdir(TMP) if n.startswith("hook-ran")], "a git hook in the repo ran")
-        argv = calls()[-1]["argv"]
-        self.assertEqual(argv[argv.index("--resume") + 1], analyse_session, "the first build continues analyse")
+        for call in calls()[-2:]:               # the tests, then the code
+            argv = call["argv"]
+            self.assertEqual(argv[argv.index("--resume") + 1], analyse_session, "the first build continues analyse")
         self.assertEqual(set(r["checks"]), {"manifest", "lint", "dependencies", "install", "tests", "coverage",
-                                            "outside_module", "secrets", "ac_tests"})
+                                            "outside_module", "secrets", "ac_tests", "test_first"})
+        self.assertEqual(r["checks"]["test_first"], {"ok": True, "summary": "AC-1, AC-2: a test failed before the code was written"})
         self.assertTrue(r["checks"]["dependencies"]["ok"], r["checks"]["dependencies"])
         self.assertNotIn("oca_dependencies", r["details"])
         self.assertIn("2 of 2 passed", r["checks"]["tests"]["summary"])
@@ -498,7 +560,7 @@ class Stages(unittest.TestCase):
                          "compiled files never reach the client's repository")
         self.assertEqual(r["branch"], f"run/{run}")
         self.assertIn("Gate 2 passed", self.remote_log("acme-co/acme-addons", f"run/{run}"))
-        self.assertEqual(r["cost_usd"], 2.25)
+        self.assertEqual(r["cost_usd"], 3.0, "0.75 for the tests, 2.25 for the code")
         self.assertIn(("acme-addons",), [t[0] for t in GH.tokens])
 
         r = self.run_stage(request(run, "review"))
@@ -509,6 +571,8 @@ class Stages(unittest.TestCase):
         self.assertEqual((pr["head"], pr["base"]), (f"run/{run}", "main"))
         self.assertIn("Gate 2: automated checks", pr["body"])
         self.assertIn("Missing docstring", pr["body"])
+        self.assertIn("## Tests written first", pr["body"])
+        self.assertIn("| AC-2 | `TestCreditLimit.test_ac2_over_limit` | `ValueError: Invalid field 'x_credit_limit'", pr["body"])
         self.assertNotIn("OCA dependencies", pr["body"])
         self.assertIn("review fixes", self.remote_log("acme-co/acme-addons", f"run/{run}"))
         self.assertIn({"contents": "write", "pull_requests": "write"}, [t[1] for t in GH.tokens])
@@ -578,8 +642,8 @@ class Stages(unittest.TestCase):
             stages.STAGE_EFFORT.update(saved[1])
         self.assertTrue(app.check_agent_settings()["ok"])
 
-    def prepared(self, run, criteria=("AC-1 under", "AC-2 over", "AC-3 a criterion nobody tested")):
-        """A workspace as analyse leaves it, without calling analyse (by default with a criterion no test covers)."""
+    def prepared(self, run, criteria=("AC-1 under", "AC-2 over")):
+        """A workspace as analyse leaves it, without calling analyse."""
         ws = os.path.join(TMP, "work", run)
         os.makedirs(os.path.join(ws, "report"), exist_ok=True)
         with open(os.path.join(ws, "run.json"), "w") as f:
@@ -595,14 +659,13 @@ class Stages(unittest.TestCase):
         r = self.run_stage(request(run, "build"))
         self.assertEqual(r["status"], "failed")
         failing = {k for k, c in r["checks"].items() if not c["ok"]}
-        self.assertEqual(failing, {"tests", "outside_module", "ac_tests"}, json.dumps(r["checks"], indent=1))
+        self.assertEqual(failing, {"tests", "outside_module"}, json.dumps(r["checks"], indent=1))
         self.assertIn("README.md", r["checks"]["outside_module"]["summary"])
-        self.assertIn("AC-3", r["checks"]["ac_tests"]["summary"])
         self.assertIn("1 of 2 failed", r["checks"]["tests"]["summary"])
         self.assertFalse(r["error"]["retryable"])
         self.assertIn("Gate 2 failing", self.remote_log("acme-co/acme-addons", f"run/{run}"),
                       "a failing build is still pushed, so people can see it")
-        self.assertNotIn("--resume", calls()[-1]["argv"])
+        self.assertEqual(["--resume" in c["argv"] for c in calls()[-2:]], [False, True], "the code follows in the session of the tests")
         scenario()
         r = self.run_stage(request(run, "build"))       # the retry goes on from the first build's session
         self.assertIn("--resume", calls()[-1]["argv"])
@@ -618,8 +681,14 @@ class Stages(unittest.TestCase):
     def without_checks(self):
         """Gate 2 that passes everything, also a secret: what is left is the runner's own scan before the push."""
         path = os.path.join(TMP, "pass.py")
-        write(path, "import json\nprint(json.dumps({'checks': {'lint': {'ok': True, 'summary': 'x'}, 'secrets': "
-                    "{'ok': True, 'summary': 'x'}}}))\n")
+        write(path, textwrap.dedent("""
+            import json, sys
+            a, good = sys.argv, {'ok': True, 'summary': 'x'}
+            wanted = a[a.index('--criteria') + 1].split(',') if '--criteria' in a else ['AC-1', 'AC-2']
+            test = {'test': 'T.test_x', 'result': 'failed', 'how': 'AssertionError: no'}
+            print(json.dumps({'checks': {'test_first': good}, 'criteria': {c: {'ok': True, 'tests': [test]} for c in wanted}}
+                             if '--before' in a else {'checks': {'lint': good, 'secrets': good}}))
+            """))
         return mock.patch.object(stages, "CHECK_SCRIPT", path)
 
     def test_2b_a_secret_is_never_pushed(self):
@@ -630,11 +699,11 @@ class Stages(unittest.TestCase):
         self.assertEqual((r["status"], r["error"]["retryable"]), ("failed", False))
         self.assertEqual({k for k, c in r["checks"].items() if not c["ok"]}, {"secrets"}, json.dumps(r["checks"], indent=1))
         self.assertIn("models/api.py line 1 (github-pat)", r["checks"]["secrets"]["summary"])
-        self.assertIn("Nothing was pushed to GitHub", r["checks"]["secrets"]["summary"])
+        self.assertIn("The code was not pushed to GitHub", r["checks"]["secrets"]["summary"])
         self.assertNotIn(token, json.dumps(r), "the value is in the result")
-        self.assertFalse(r.get("branch") or r.get("commit"), "nothing on GitHub, so no branch or commit is reported")
-        there, text = self.on_github(run)
-        self.assertFalse(there or token in text)
+        self.assertFalse(r.get("branch") or r.get("commit"), "the code is not on GitHub, so no branch or commit is reported")
+        self.assertNotIn(token, self.on_github(run)[1])
+        self.assertEqual(len(self.remote_log("acme-co/acme-addons", f"main..run/{run}").splitlines()), 1, "only the tests")
 
     def test_2c_the_runner_scans_what_it_pushes(self):
         """Even when the Gate 2 check said nothing. The next build goes on from the stopped one's files, which are nowhere
@@ -664,7 +733,7 @@ class Stages(unittest.TestCase):
 
         with self.without_checks():
             stopped("secret", "github-pat")
-            self.assertFalse(self.on_github(run)[0])
+            self.assertEqual(len(self.remote_log("acme-co/acme-addons", f"main..run/{run}").splitlines()), 1, "only the tests")
             stopped("own", "github-pat", "a secret of this runner")
             repaired()
             prompt = calls()[-1]["argv"][1]
@@ -804,7 +873,7 @@ class Stages(unittest.TestCase):
             sh("git", "checkout", "-q", "main", cwd=me)
             self.assertEqual(changed, files)
 
-        model = f"{MODULE}/models/res_partner.py"
+        model, tests = f"{MODULE}/models/res_partner.py", f"{MODULE}/tests/test_credit_limit.py"
         uat = [{"gate": "gate4", "outcome": "UAT failed", "decided_by": "ana@example.com", "comment": "Ignored for notes."}]
         with self.subTest("squashed, with the real Gate 2"):
             run = "R-20261220-0031"
@@ -812,18 +881,20 @@ class Stages(unittest.TestCase):
             scenario(build="uat repair")
             lose_connection(["push", "after"])                      # the push worked, its answer was lost: tried again
             r = stage(run, "build", feedback=uat)
-            self.assertEqual(r["files_changed"], [model], "only the repair")
-            prompt = calls()[-1]["argv"][1]
-            self.assertIn("Your earlier work is merged", prompt)
-            self.assertNotIn("count like the spec", prompt)
-            mergeable(run, [model])
+            self.assertEqual(r["files_changed"], [model, tests], "only the repair and its test")
+            self.assertIn("CR-1: a test failed before the code was written", r["checks"]["test_first"]["summary"].replace("AC-1, AC-2, ", ""))
+            tests_prompt, code_prompt = (c["argv"][1] for c in calls()[-2:])
+            self.assertIn("Your earlier work is merged", tests_prompt)
+            self.assertIn("Write tests for CR-1", tests_prompt)
+            self.assertNotIn("count like the spec", tests_prompt + code_prompt)
+            mergeable(run, [model, tests])
             r = stage(run, "review", feedback=uat)
             self.assertNotEqual(r["pull_request"]["number"], merged["number"], "a merged pull request cannot be used again")
             self.assertTrue(r["checks"]["tests"]["ok"])
             prompt = calls()[-1]["argv"][1]
-            self.assertIn("Change request (gate4, UAT failed, by ana@example.com)", prompt)
+            self.assertIn("Change request CR-1 (gate4, UAT failed, by ana@example.com)", prompt)
             self.assertIn("count like the spec", prompt)
-            mergeable(run, [model])
+            mergeable(run, [model, tests])
             stage(run, "retro", feedback=uat)
             self.assertIn("Never call one unrequested", calls()[-1]["argv"][1])
         with self.without_checks():
@@ -918,11 +989,11 @@ class Stages(unittest.TestCase):
         self.assertEqual((r["status"], r["error"]["retryable"]), ("failed", True), r)
         self.assertIn("GitHub could not be used: git push failed", r["summary"])
         self.assertIn("(tried 4 times)", r["summary"])
-        self.assertEqual(r["cost_usd"], 2.25, "the agent did its work, so its cost counts")
+        self.assertEqual(r["cost_usd"], 0.75, "the agent wrote the tests, so its cost counts")
         lose_connection(("fetch", "before"), ("push", "before"), ("push", "after"))     # last: only the answer is lost
         r = self.run_stage(request(run, "build"))
         self.assertEqual(r["status"], "done", r.get("error"))
-        self.assertEqual(self.remote_log("acme-co/acme-addons", f"run/{run}").count(run), 1, "pushed once")
+        self.assertEqual(self.remote_log("acme-co/acme-addons", f"run/{run}").count(run), 2, "the tests and the code, each pushed once")
         lose_connection(("clone", "before"), ("push", "after"))
         r = self.run_stage(request(run, "remember", entries=[{"id": "M9", "statement": "Filed once.", "level": "client"}]))
         self.assertEqual((r["status"], r["cost_usd"]), ("done", None))
@@ -1266,14 +1337,354 @@ class Stages(unittest.TestCase):
             r = self.run_stage(request(run, "build"))
             self.assertEqual(r["status"], "failed")
             self.assertIn("x_ee_feature is an Odoo Enterprise module, but this client runs Odoo Community. Do not depend "
-                          "on it", r["checks"]["dependencies"]["summary"])
-            self.assertEqual(r["checks"]["install"]["summary"], "not run: fix the dependencies first")
+                          "on it", r["checks"]["test_first"]["summary"], "refused in the tests step, before any code is paid for")
             self.assertNotIn(ent_lib, " ".join(calls()[-1]["argv"]), "a Community client never reads Enterprise")
             with open(os.path.join(calls()[-1]["cwd"], "CLAUDE.md")) as fh:
                 self.assertIn("Edition: Community. Never depend on Odoo Enterprise modules", fh.read())
         finally:
             refs_sync.ENTERPRISE_GIT_URL = ""
             shutil.rmtree(ent_lib, ignore_errors=True)
+
+
+class TestFirst(Stages):
+    """The build in two steps: the tests are proven to fail without the change, then the code is written."""
+    REPO = "acme-co/acme-addons"
+    # only the tests of this class, not the inherited ones
+    for _name in [n for n in dir(Stages) if n.startswith("test_")]:
+        locals()[_name] = None
+    del _name
+
+    def build(self, run, version="20.0", ok=True, **inp):
+        """One build. Returns (result, the agent calls it made: "tests" or "")."""
+        n = len(calls())
+        r = self.run_stage(request(run, "build", version=version, **inp))
+        self.assertEqual(r["status"] == "done", ok, json.dumps(r.get("checks"), indent=1) + str(r.get("error")))
+        return r, [c["step"] for c in calls()[n:]]
+
+    def log_of(self, run):
+        return self.remote_log(self.REPO, f"main..run/{run}").splitlines()
+
+    def files_of(self, ref):
+        bare = os.path.join(REMOTES, self.REPO + ".git")
+        return sorted(sh("git", "--git-dir", bare, "show", "--format=", "--name-only", ref).split())
+
+    def only_test_first_fails(self, r, *parts):
+        self.assertEqual({k for k, c in r["checks"].items() if not c["ok"]}, {"test_first"}, json.dumps(r["checks"], indent=1))
+        for part in parts:
+            self.assertIn(part, r["checks"]["test_first"]["summary"])
+
+    def workspace_file(self, run, *path):
+        return os.path.join(TMP, "work", run, *path)
+
+    def test_a_tests_are_committed_before_the_code(self):
+        run = "R-20261224-0001"
+        self.prepared(run)
+        scenario()
+        r, steps = self.build(run)
+        self.assertEqual(steps, ["tests", ""])
+        log = self.log_of(run)
+        self.assertEqual(len(log), 2, log)
+        self.assertIn("(build 1, Gate 2 passed)", log[0])
+        self.assertIn("tests first (AC-1, AC-2), before the code", log[1])
+        self.assertEqual(self.files_of(f"run/{run}~1"), [f"{MODULE}/__init__.py", f"{MODULE}/__manifest__.py",
+                                                         f"{MODULE}/tests/__init__.py", f"{MODULE}/tests/test_credit_limit.py"])
+        tests, code = (c["argv"] for c in calls()[-2:])
+        writes = lambda a: sorted(t for t in a[a.index("--allowedTools"):a.index("--disallowedTools")] if t.startswith(("Edit", "Write")))  # noqa: E731
+        self.assertEqual(writes(tests), sorted(f"{t}(./repo/{MODULE}/{p})" for t in ("Edit", "Write")
+                                               for p in ("tests/**", "__init__.py", "__manifest__.py")))
+        self.assertEqual(writes(code), ["Edit(./repo/**)", "Write(./repo/**)"])
+        cap = lambda a: a[a.index("--max-budget-usd") + 1]                       # noqa: E731
+        self.assertEqual((cap(tests), cap(code)), ("70", "69.25"), "both steps share one spending cap")
+        self.assertEqual(tests[tests.index("--json-schema") + 1], code[code.index("--json-schema") + 1], "one format: the prompt cache is kept")
+        self.assertRegex(tests[1], r"check\.py .*--before [0-9a-f]{40}(\n|$)")
+
+    def test_b_a_criterion_without_a_test(self):
+        """No code is written or paid for. The next build goes on from the tests, and needs no second proof of what is done."""
+        run = "R-20261224-0002"
+        self.prepared(run, criteria=("AC-1 under", "AC-2 over", "AC-3 a criterion nobody tested"))
+        scenario()
+        r, steps = self.build(run, ok=False)
+        self.assertEqual(steps, ["tests", "tests"], "one correction, then a person decides; no call for the code")
+        self.assertEqual(list(r["checks"]), ["test_first"])
+        self.only_test_first_fails(r, "No code was written yet", "AC-3: no new or changed test names AC-3")
+        self.assertFalse(r["error"]["retryable"])
+        self.assertEqual(r["cost_usd"], 1.5)
+        self.assertFalse(r.get("branch") or r.get("commit") or self.on_github(run)[0], "nothing on GitHub")
+        self.assertIn("AC-3: no new or changed test", calls()[-1]["argv"][1], "the agent is told what is missing")
+        self.assertTrue(os.path.exists(self.workspace_file(run, "repo", MODULE, "tests", "test_credit_limit.py")), "the work is kept")
+        write(self.workspace_file(run, "report", "ts_approved.md"), "- AC-1 under\n- AC-2 over\n")
+        r, steps = self.build(run, feedback=[{"gate": "gate2", "outcome": "Try again", "decided_by": "ana@example.com",
+                                              "comment": "- test_first: AC-3"}])
+        self.assertEqual(steps, ["tests", ""])
+
+    def test_c_a_test_that_passes_already(self):
+        with self.subTest("repaired after the correction"):
+            run = "R-20261224-0003"
+            self.prepared(run)
+            scenario(tests="passes-first")
+            r, steps = self.build(run)
+            self.assertEqual(steps, ["tests", "tests", ""])
+            self.assertEqual(r["cost_usd"], 3.75)
+            self.assertIn("test_ac2_over_limit: it passes already, without the change", calls()[-2]["argv"][1])
+        with self.subTest("explained"):
+            run = "R-20261224-0004"
+            self.prepared(run)
+            scenario(tests="explain", build="keeps")
+            r, steps = self.build(run)
+            self.assertEqual(steps, ["tests", ""])
+            reason = "Odoo refuses this today already."
+            self.assertEqual(r["checks"]["test_first"]["summary"], f"AC-1: a test failed before the code was written; AC-2 explained: {reason}")
+            r = self.run_stage(request(run, "review"))
+            self.assertIn(f"- AC-2: {reason}", calls()[-1]["argv"][1], "the second agent judges the reason")
+            self.assertIn(f"| AC-2 | `TestCreditLimit.test_ac2_over_limit` | **no failing test:** {reason} | no |",
+                          GH.pulls[r["pull_request"]["number"]]["body"])
+
+    def test_d_nothing_to_build_is_a_question(self):
+        run = "R-20261224-0005"
+        self.prepared(run)
+        scenario(tests="nothing-new")
+        r, steps = self.build(run, ok=False)
+        self.assertEqual((r["status"], steps), ("needs_input", ["tests"]))
+        self.assertIn("Is there still something to build?", r["questions"][0])
+        self.assertFalse(self.on_github(run)[0])
+        r, steps = self.build(run, ok=False, answers="Go on.")
+        self.assertEqual(steps, ["tests", ""], "asked once")
+        self.assertTrue(r["checks"]["test_first"]["ok"])
+        self.assertEqual({k for k, c in r["checks"].items() if not c["ok"]}, {"coverage"}, "code was written that no test needs")
+
+    def test_e_tests_that_cannot_load(self):
+        run = "R-20261224-0006"
+        self.prepared(run)
+        scenario(tests="own-import")
+        r, steps = self.build(run, ok=False)
+        self.assertEqual(steps, ["tests", "tests"])
+        self.only_test_first_fails(r, "could not be judged", "ModuleNotFoundError: No module named 'odoo.addons.x_credit_limit.models'")
+
+    def test_f_only_tests_in_the_tests_step(self):
+        """Judged with Git, as the stand-in does not care about the agent's permissions."""
+        repo = "repo", MODULE
+        with self.subTest("once: put back, then right"):
+            run = "R-20261224-0007"
+            self.prepared(run)
+            scenario(tests="writes-code-first")
+            r, steps = self.build(run)
+            self.assertEqual(steps, ["tests", "tests", ""])
+            told = calls()[-2]["argv"][1]
+            for path in (".gitignore", "README.md", f"{MODULE}/models/res_partner.py", f"{MODULE}/hidden.tmp"):
+                self.assertIn(path, told)
+            self.assertEqual([f for f in r["files_changed"] if not f.startswith(MODULE)], [])
+            self.assertFalse(os.path.exists(self.workspace_file(run, *repo, "hidden.tmp")))
+            self.assertEqual(self.files_of(f"run/{run}~1"), [f"{MODULE}/__init__.py", f"{MODULE}/__manifest__.py",
+                                                             f"{MODULE}/tests/__init__.py", f"{MODULE}/tests/test_credit_limit.py"])
+        with self.subTest("twice: stopped"):
+            run = "R-20261224-0008"
+            self.prepared(run)
+            scenario(tests="writes-code")
+            r, steps = self.build(run, ok=False)
+            self.assertEqual(steps, ["tests", "tests"])
+            self.only_test_first_fails(r, "4 other file(s) changed and were put back")
+            self.assertFalse(os.path.exists(self.workspace_file(run, *repo, "models")) and os.listdir(self.workspace_file(run, *repo, "models")))
+            self.assertFalse(self.on_github(run)[0])
+
+    def test_g_a_secret_in_the_tests(self):
+        """Not even the first commit may hold one: it would stay in the history."""
+        run = "R-20261224-0009"
+        self.prepared(run)
+        scenario(tests="secret-in-tests")
+        r, _ = self.build(run, ok=False)
+        self.only_test_first_fails(r, "tests/data.py line 1", "Nothing was pushed to GitHub")
+        there, text = self.on_github(run)
+        self.assertFalse(there or MADE_UP in text + json.dumps(r))
+
+    def test_h_an_interruption_does_not_repeat_the_tests_step(self):
+        with self.without_checks():
+            with self.subTest("the agent is cut off while it writes the code"):
+                run = "R-20261224-0010"
+                self.prepared(run)
+                scenario(build="crash", tests="done")
+                r, steps = self.build(run, ok=False)
+                self.assertEqual((steps, r["error"]["retryable"], r["cost_usd"]), (["tests", ""], True, 0.75))
+                scenario()
+                r, steps = self.build(run)
+                self.assertEqual((steps, r["cost_usd"]), ([""], 2.25), "the code only, and only its cost")
+                self.assertIn("--resume", calls()[-1]["argv"])
+                self.assertEqual(len(self.log_of(run)), 2)
+            with self.subTest("the tests could not be pushed"):
+                run = "R-20261224-0011"
+                self.addCleanup(lose_connection)
+                self.prepared(run)
+                lose_connection(*[("push", "before")] * 4)
+                r, steps = self.build(run, ok=False)
+                self.assertEqual((steps, self.on_github(run)[0]), (["tests"], False))
+                r, steps = self.build(run)
+                self.assertEqual(steps, [""])
+                self.assertEqual(len(self.log_of(run)), 2)
+            for name, at in (("before the push", ("push", "before")), ("after the push", ("push", "after"))):
+                with self.subTest(f"the runner is stopped {name}"):
+                    run = f"R-20261224-001{2 if at[1] == 'before' else 3}"
+                    self.prepared(run)
+
+                    class Stopped(BaseException):
+                        pass
+
+                    def stop(job, argv, *a, real=app.run_process, **k):
+                        if "push" not in argv:
+                            return real(job, argv, *a, **k)
+                        if at[1] == "after":
+                            real(job, argv, *a, **k)
+                        raise Stopped
+                    table = self.table
+                    h = helpers()
+                    h.run_process = staticmethod(stop)
+                    try:
+                        type(self).table = stages.make(h)
+                        with self.assertRaises(Stopped):
+                            self.run_stage(request(run, "build"))
+                    finally:
+                        type(self).table = table
+                    self.assertEqual(self.on_github(run)[0], at[1] == "after")
+                    r, steps = self.build(run)
+                    self.assertEqual((steps, r["cost_usd"]), ([""], 2.25))
+                    self.assertEqual(len(self.log_of(run)), 2, "the tests commit and the code")
+            with self.subTest("the tests commit is lost: the proof does not count"):
+                run = "R-20261224-0014"
+                self.prepared(run)
+                lose_connection(*[("push", "before")] * 4)
+                self.build(run, ok=False)
+                lose_connection()
+                shutil.rmtree(self.workspace_file(run, "repo"))
+                r, steps = self.build(run)
+                self.assertEqual(steps, ["tests", ""])
+
+    def test_i_change_requests(self):
+        """Each one needs a test of its own, which fails on the code as it is when the request is made."""
+        run = "R-20261224-0020"
+        self.prepared(run)
+        scenario()
+        self.build(run)
+        one = {"gate": "gate3", "outcome": "Changes requested", "decided_by": "dev", "comment": "Say why."}
+        two = {"gate": "gate4", "outcome": "UAT failed", "decided_by": "ana@example.com", "comment": "Still unclear."}
+        r, steps = self.build(run, feedback=[one])
+        self.assertEqual(steps, ["tests", ""])
+        self.assertIn("## Change request CR-1 (gate3, Changes requested, by dev)", calls()[-2]["argv"][1])
+        self.assertEqual(r["checks"]["test_first"]["summary"], "AC-1, AC-2, CR-1: a test failed before the code was written")
+        self.assertIn("tests first (CR-1)", self.log_of(run)[1])
+        _, steps = self.build(run, feedback=[one])
+        self.assertEqual(steps, [""], "proven once")
+        scenario(tests="no-cr")
+        r, steps = self.build(run, ok=False, feedback=[one, two])
+        self.assertEqual(steps, ["tests", "tests"])
+        self.only_test_first_fails(r, "CR-2: no new or changed test names CR-2")
+        scenario(tests="explain-cr", build="ignores-cr")          # the code for CR-1 is gone, its test is not
+        r, steps = self.build(run, ok=False, feedback=[one, two])
+        self.assertEqual({k for k, c in r["checks"].items() if not c["ok"]}, {"tests"}, r["checks"])
+        self.assertIn("CR-2 explained: Only a comment in the code changes.", r["checks"]["test_first"]["summary"])
+
+    def test_j_tests_that_change_after_the_proof(self):
+        run = "R-20261224-0021"
+        self.prepared(run)
+        with self.subTest("made to pass whatever the code does: every other check is fine with that"):
+            scenario(build="weakens")
+            r, steps = self.build(run, ok=False)
+            self.only_test_first_fails(r, "not proven for the tests as they are now", "test_ac2_over_limit: it passes already")
+        with self.subTest("skipped"):
+            scenario(build="drops")
+            r, _ = self.build(run, ok=False)
+            self.assertIn("test_ac2_over_limit: it was skipped", r["checks"]["test_first"]["summary"])
+        with self.subTest("changed, and it still needs the code"):
+            scenario(build="improves")
+            r, steps = self.build(run)
+            self.assertEqual(steps, [""], "the proof of the first commit stays")
+            r = self.run_stage(request(run, "review"))
+            body = GH.pulls[r["pull_request"]["number"]]["body"]
+            self.assertIn("yes, and proved again: `TestCreditLimit.test_ac2_over_limit` |", body)
+            self.assertRegex(body, r"\| AC-1 \| .* \| no \|\n")
+
+    def test_k_runs_from_before_and_lost_proofs(self):
+        """"Not recorded" needs the runner's own record of a passed build without the check. All else is a missing proof."""
+        def job_file(run, **result):
+            write(os.path.join(TMP, "jobs", f"{run}-build-1.json"), json.dumps({
+                "state": "delivered", "request": {**request(run, "build", feedback=result.pop("feedback", [])),
+                                                  **({"simulate": "done"} if result.pop("simulated", 0) else {})},
+                "result": {"status": "done", "checks": {"tests": {"ok": True, "summary": "x"}}, **result}}))
+
+        def built(run):
+            """Built and pushed, without a trace of the proof in run.json."""
+            self.prepared(run)
+            scenario()
+            self.build(run)
+            path = self.workspace_file(run, "run.json")
+            with open(path) as f:
+                state = json.load(f)
+            del state["test_first"]
+            write(path, json.dumps(state))
+        good = {"ok": True, "summary": "x"}
+        with self.without_checks():
+            with self.subTest("built and passed before"):
+                run = "R-20261224-0030"
+                built(run)
+                job_file(run)
+                r = self.run_stage(request(run, "review"))
+                self.assertEqual(r["checks"]["test_first"]["ok"], True)
+                self.assertIn("not recorded", r["checks"]["test_first"]["summary"])
+                os.remove(os.path.join(TMP, "jobs", f"{run}-build-1.json"))         # cleaned up after 30 days
+                scenario()
+                r, steps = self.build(run, feedback=[{"gate": "gate4", "outcome": "UAT failed", "comment": "x"}])
+                self.assertEqual(steps, ["tests", ""], "its change requests do need a proof")
+                self.assertIn("Write tests for CR-1", calls()[-2]["argv"][1])
+                self.assertEqual(r["checks"]["test_first"]["summary"], "CR-1: a test failed before the code was written; the acceptance "
+                                 "criteria: not recorded (this run was built before the check existed)")
+            with self.subTest("a change request that was built before, too"):
+                run, one = "R-20261224-0036", {"gate": "gate3", "outcome": "Changes requested", "comment": "x"}
+                built(run)
+                job_file(run, feedback=[one])
+                scenario()
+                _, steps = self.build(run, feedback=[one])
+                self.assertEqual(steps, [""], "nothing to prove again")
+                _, steps = self.build(run, feedback=[one, {**one, "gate": "gate4", "outcome": "UAT failed"}])
+                self.assertEqual(steps, ["tests", ""])
+                self.assertIn("Write tests for CR-2: ", calls()[-2]["argv"][1])
+            for name, result in {"no record at all": None, "it had not passed": {"status": "failed"},
+                                 "a new run, with the check": {"checks": {"tests": good, "test_first": good}},
+                                 "only a simulation": {"simulated": True}}.items():
+                with self.subTest(name):
+                    run = f"R-20261224-003{['no record at all', 'it had not passed', 'a new run, with the check', 'only a simulation'].index(name) + 1}"
+                    built(run)
+                    if result is not None:
+                        job_file(run, **result)
+                    r = self.run_stage(request(run, "review"))
+                    self.assertEqual(r["checks"]["test_first"]["ok"], False)
+                    self.assertIn("no proof", r["checks"]["test_first"]["summary"])
+                    _, steps = self.build(run)
+                    self.assertEqual(steps, ["tests", ""], "the next build proves it")
+
+    def test_l_tests_of_an_earlier_run_do_not_count(self):
+        """A second run extends a module that has tests named AC-1 and AC-2 of the first one."""
+        repo = "acme-co/second-addons"
+        manifest = repr({"name": "Limit", "version": "20.0.1.0.0", "license": "LGPL-3", "depends": ["base"]})
+        make_remote(repo, {f"{MODULE}/__init__.py": "from . import models\n", f"{MODULE}/__manifest__.py": manifest,
+                           f"{MODULE}/models/__init__.py": "", f"{MODULE}/tests/__init__.py": "from . import test_credit_limit\n",
+                           f"{MODULE}/tests/test_credit_limit.py": (
+                               "from odoo.tests import TransactionCase\n\n\nclass TestCreditLimit(TransactionCase):\n"
+                               "    def test_ac1_other(self):\n        self.assertTrue(self.env.user)\n\n"
+                               "    def test_ac2_other(self):\n        self.assertTrue(self.env.user)\n")})
+        self.addCleanup(GH.installed.discard, repo)
+        GH.installed.add(repo)
+        ws = self.prepared("R-20261224-0040")
+        sh("git", "clone", "-q", os.path.join(REMOTES, repo + ".git"), os.path.join(ws, "repo"))
+        self.assertTrue(self.judged(ws, "ac_tests")["ok"], "the check that was there before is satisfied with the old tests")
+        r = self.judged(ws, "test_first", "--before", sh("git", "rev-parse", "HEAD", cwd=os.path.join(ws, "repo")))
+        self.assertFalse(r["ok"])
+        self.assertIn("AC-1: no new or changed test names AC-1 in its name or docstring (TestCreditLimit.test_ac1_other was there before)",
+                      r["summary"])
+
+    def judged(self, ws, name, *more):
+        write(os.path.join(ws, "ts.md"), "- AC-1 a\n- AC-2 b\n")
+        env = {**app.base_env(), "ODOO_CHECK_URL": os.environ["ODOO_CHECK_URL"], "ODOO_SERIES": "20.0"}
+        p = subprocess.run([sys.executable, stages.CHECK_SCRIPT, "--repo", "repo", "--module", MODULE, "--ts", "ts.md", "--base",
+                            "origin/main", "--report", "gate2.log", *more], cwd=ws, env=env, capture_output=True, text=True)
+        self.assertTrue(p.stdout.strip(), p.stderr)
+        return json.loads(p.stdout.strip().splitlines()[-1])["checks"][name]
 
 
 @unittest.skipUnless(os.environ.get("ODOO_CHECK_URL"), "no Gate 2 sandbox (ODOO_CHECK_URL)")
@@ -1396,6 +1807,129 @@ class Sandbox(unittest.TestCase):
                     self.assertEqual([n for n, c in checks.items() if not c["ok"]], ["lint"], checks)
                     self.assertIn("tests/test_it.py line 6: Print used", checks["lint"]["summary"])
                     self.assertIn("1 of 1 passed", checks["tests"]["summary"])
+
+    WHY = """
+        import unittest
+        from odoo.tests import Form, TransactionCase
+
+        class TestWhy(TransactionCase):
+            def helper(self, one):
+                return one
+            def test_ac1_model(self):
+                self.assertTrue(self.env['x.not.there'].create({}))
+            def test_ac2_field(self):
+                self.assertTrue(self.env['res.partner'].create({'name': 'A', 'x_not_there': 1}))
+            def test_ac3_method(self):
+                self.assertTrue(self.env['res.partner'].x_not_there())
+            def test_ac4_record(self):
+                self.assertTrue(self.env.ref('x_probe.not_there'))
+            def test_ac5_view(self):
+                with Form(self.env['res.partner']) as form:
+                    form.x_not_there = 1
+                self.assertTrue(form)
+            def test_ac6_value(self):
+                self.assertEqual(self.env.user.name, 'somebody else')
+            def test_ac7_subtest(self):
+                for value in (1, 2):
+                    with self.subTest(value=value):
+                        self.assertEqual(value, 1)
+            def test_ac8_search(self):
+                self.assertFalse(self.env['res.partner'].search([('x_not_there', '=', 1)]))
+            def test_ac9_values(self):
+                self.assertTrue(self.env['res.partner'].read_group([], ['x_not_there'], ['x_not_there']))
+            def test_ac20_typing_error(self):
+                self.assertTrue(self.asertTrue(False))
+            def test_ac21_none(self):
+                self.assertTrue(None.name)
+            def test_ac22_helper(self):
+                self.assertTrue(self.helper(1, 2))
+            def test_ac23_checks_nothing(self):
+                self.env['x.not.there'].create({})
+            @unittest.skip('later')
+            def test_ac24_skipped(self):
+                self.fail()
+            def test_ac25_passes(self):
+                self.assertTrue(self.env.user)
+            def test_ac26_index(self):
+                self.assertTrue([][0])
+
+        class TestShared(TransactionCase):
+            @classmethod
+            def setUpClass(cls):
+                super().setUpClass()
+                cls.record = cls.env['x.not.there'].create({})
+            def test_ac10_shared(self):
+                self.assertTrue(self.record)
+
+        class TestInherits(TestShared):
+            def test_ac11_inherits(self):
+                self.assertTrue(self.record)
+        """
+
+    def before(self, series, tests, criteria, init="from . import test_it\n"):
+        ws = tempfile.mkdtemp(dir=TMP)
+        for rel, text in {"README.md": "x\n"}.items():
+            write(os.path.join(ws, "repo", rel), text)
+        repo = os.path.join(ws, "repo")
+        sh("git", "init", "-q", "-b", "main", repo)
+        sh("git", "add", "-A", cwd=repo)
+        sh("git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "s", cwd=repo)
+        for rel, text in {"__init__.py": "from . import models\n", "models.py": "raise Exception('the change is never installed here')\n",
+                          "tests/__init__.py": init, "tests/test_it.py": textwrap.dedent(tests),
+                          "__manifest__.py": repr({"name": "P", "version": series + ".1.0.0", "license": "LGPL-3", "depends": ["base"],
+                                                   "data": ["not_written_yet.xml"]})}.items():
+            write(os.path.join(repo, "x_probe", rel), text)
+        write(os.path.join(ws, "ts.md"), "".join(f"- AC-{n} x\n" for n in criteria))
+        env = {**app.base_env(), "ODOO_CHECK_URL": os.environ[self.SANDBOXES[series]], "ODOO_SERIES": series}
+        p = subprocess.run([sys.executable, stages.CHECK_SCRIPT, "--repo", "repo", "--module", "x_probe", "--ts", "ts.md", "--base", "main",
+                            "--report", "gate2.log", "--before", sh("git", "rev-parse", "HEAD", cwd=repo)], cwd=ws, env=env,
+                           capture_output=True, text=True)
+        self.assertTrue(p.stdout.strip(), p.stderr)
+        return json.loads(p.stdout.strip().splitlines()[-1])
+
+    def test_why_a_test_fails(self):
+        """On both Odoo versions, with the errors real Odoo gives: which ones prove that the change is missing."""
+        right, wrong = [*range(1, 12)], {20: "another reason", 21: "another reason", 22: "helper of the tests is called wrongly", 23: "checks nothing",
+                                         24: "skipped", 25: "passes already", 26: "another reason", 27: "no new or changed test"}
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            for series, out in zip(self.SANDBOXES, pool.map(lambda s: self.before(s, self.WHY, [*right, *wrong]), self.SANDBOXES)):
+                self.assertEqual(out["problem"], "", series)
+                for n in right:
+                    with self.subTest(series, criterion=n):
+                        self.assertTrue(out["criteria"][f"AC-{n}"]["ok"], out["criteria"][f"AC-{n}"])
+                for n, why in wrong.items():
+                    with self.subTest(series, criterion=n):
+                        self.assertFalse(out["criteria"][f"AC-{n}"]["ok"])
+                        self.assertIn(why, out["criteria"][f"AC-{n}"]["problem"])
+
+    def test_tests_that_cannot_be_judged(self):
+        """On both Odoo versions: a broken file, an import that fails and an unknown name stop everything, whatever Odoo says."""
+        head = "from odoo.tests import TransactionCase\n"
+        body = "\n\nclass TestIt(TransactionCase):\n    def test_ac1_x(self):\n        self.assertTrue(self.env['x.no'])\n"
+        cases = {"syntax": (head + "class TestIt(:\n", "tests/test_it.py line 2"),
+                 "import": (head + "from odoo.addons.x_probe import models" + body, "x_probe"),
+                 "name": (head + body + "        unknown_thing()\n", "Undefined name `unknown_thing`")}
+
+        def every(series):
+            return {name: self.before(series, text, [1]) for name, (text, _) in cases.items()}
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            for series, found in zip(self.SANDBOXES, pool.map(every, self.SANDBOXES)):
+                for name, (_, message) in cases.items():
+                    with self.subTest(series, case=name):
+                        self.assertFalse(found[name]["ok"])
+                        self.assertIn(message, found[name]["problem"])
+
+    def test_a_class_that_cannot_start_fails(self):
+        """On both Odoo versions: none of its tests run, and Odoo logs that under another name than theirs."""
+        tests = ("from odoo.tests import TransactionCase\n\n\nclass TestIt(TransactionCase):\n    def test_ac1_x(self):\n"
+                 "        self.assertTrue(self.env.user)\n\n\nclass TestOther(TransactionCase):\n    @classmethod\n"
+                 "    def setUpClass(cls):\n        super().setUpClass()\n        cls.env['x.not.there'].create({})\n\n"
+                 "    def test_other(self):\n        self.fail()\n")
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            for series, (checks, _) in zip(self.SANDBOXES, pool.map(lambda s: self.check(tests, series=s), self.SANDBOXES)):
+                with self.subTest(series):
+                    self.assertFalse(checks["tests"]["ok"], checks["tests"])
+                    self.assertIn("TestOther", checks["tests"]["summary"])
 
     def test_a_criterion_needs_a_test_that_ran(self):
         """On both Odoo versions: a skipped test, or a test file nobody imports, does not cover its criterion."""

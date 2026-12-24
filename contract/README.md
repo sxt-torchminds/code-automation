@@ -53,7 +53,8 @@ Absent or empty means no OCA, exactly as before.
 A retry (after a temporary failure or no result in time) sends the same `input` again, with a new `request_id`
 (`<run_id>-<stage>-<attempt>`) and the notes known by then.
 
-`build` and `review` return `checks`. The review's are of the final commit, with the reviewer's fixes, so n8n shows those at
+`build` and `review` return `checks`, with `test_first`: every criterion and change request has a test that failed before its code
+was written. A `build` that fails on it before any code was written returns only that check. The review's are of the final commit, with the reviewer's fixes, so n8n shows those at
 Gate 3, in the run record and in the run report; without them, the build's.
 
 n8n reads `cost_usd`, `duration_seconds`, `files_changed`, `report` (review), and `details.ts_asbuilt` and

@@ -131,6 +131,15 @@ def ruff(root, module, series, home):
                       m["location"]["row"], rule, m["message"])
 
 
+def unknown_names(root, module, series):
+    """Names in the module's tests/ that exist nowhere (ruff F821), as [(path in the module, text)]."""
+    with tempfile.TemporaryDirectory(prefix="lint-") as home:
+        code, out, err = run("ruff", ["check", "--isolated", "--no-respect-gitignore", "--no-cache", "--no-fix", "--output-format=json", "--exit-zero",
+                                      f"--target-version={PYTHON[series]}", "--select", "F821", os.path.join(module, "tests")], root, home)
+    where = lambda m: os.path.relpath(m["filename"], os.path.join(os.path.realpath(root), module))      # noqa: E731
+    return [(where(m), f"{where(m)} line {m['location']['row']}: {m['message']}") for m in answer("ruff", out, err)]
+
+
 # the two forms of odoo-pre-commit-hooks:  path:12: rule text   (0.2)     path:12 text - [rule]   (0.0)
 HOOK_LINES = (re.compile(r"^(?P<path>[^:\n]+?)(?::(?P<line>\d+))?: (?P<rule>[a-z][a-z0-9]*(?:-[a-z0-9]+)+) (?P<text>.*)$"),
               re.compile(r"^(?P<path>[^:\n]+?)(?::(?P<line>\d+))? (?P<text>.*) - \[(?P<rule>[a-z][a-z0-9-]+)\]$"))

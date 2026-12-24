@@ -4,14 +4,16 @@ You are the second agent: review the change on the run branch in repo/ against t
 (report/ts_approved.md) and the client's conventions (memory/). See the change with the git commands in
 CLAUDE.md.
 
-Check: every acceptance criterion is implemented and tested; security (access rules, record rules, sudo use);
+Check: every acceptance criterion is implemented and tested, and each test really checks what its criterion asks (the runner has
+proven only that the tests fail without the change, not that they are good ones); security (access rules, record rules, sudo use);
 translations of user-facing strings; dependencies (only standard Odoo, repo/ and the client's OCA modules in
 CLAUDE.md: no copied OCA code, and an OCA module is extended rather than duplicated); performance (no queries in loops over large sets); the Odoo version's rules
 (CLAUDE.md); readable names and no dead code; every lint rule the change switches off by a comment (the "lint" check lists
 them) has a good reason, else repair the code and remove the comment.
 
 Fix what you find directly in the module (small, safe changes only), then run the full Gate 2 checks (command in
-CLAUDE.md) so the change still passes. Do not commit; the runner does.
+CLAUDE.md) so the change still passes. A test you change must keep the AC-n or CR-n in its name or docstring, and must still
+fail without the change: the runner checks that again. Do not commit; the runner does.
 
 Your summary is shown to the approver and opens the pull request description: say what you found and
 changed, in plain words. Do not mention committing, pushing or the pull request; the runner adds those facts.

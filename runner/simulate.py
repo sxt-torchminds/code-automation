@@ -180,7 +180,8 @@ def build(request, outcome):
             "coverage": {"ok": False, "summary": "72% (80% needed)"},
             "outside_module": {"ok": True, "summary": "no change outside the module"},
             "secrets": {"ok": True, "summary": "no secret in 3 changed files"},
-            "ac_tests": {"ok": True, "summary": "AC-1 to AC-3 each have a test"}})
+            "ac_tests": {"ok": True, "summary": "AC-1 to AC-3 each have a test"},
+            "test_first": {"ok": True, "summary": TEST_FIRST}})
         if SECRET_MARK in request.get("project", ""):
             for name in ("tests", "coverage"):
                 result["checks"][name] = {"ok": True, "summary": "passed"}
@@ -201,6 +202,9 @@ def build(request, outcome):
                         **({"oca_dependencies": oca_dependencies(request)} if oca_dependencies(request) else {})}}
 
 
+TEST_FIRST = "AC-1, AC-2, AC-3: a test failed before the code was written"
+
+
 def build_checks():
     return {
         "lint": {"ok": True, "summary": "0 issues"},
@@ -211,7 +215,8 @@ def build_checks():
         "coverage": {"ok": True, "summary": "91% (80% needed)"},
         "outside_module": {"ok": True, "summary": "no change outside the module"},
         "secrets": {"ok": True, "summary": "no secret in 3 changed files"},
-        "ac_tests": {"ok": True, "summary": "AC-1 to AC-3 each have a test"}}
+        "ac_tests": {"ok": True, "summary": "AC-1 to AC-3 each have a test"},
+        "test_first": {"ok": True, "summary": TEST_FIRST}}
 
 
 def review(request, outcome, code_repo):

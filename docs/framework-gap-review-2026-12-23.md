@@ -30,7 +30,7 @@ The document also missed 13 points (section 2). Four of them matter more than mo
 
 **Update, 2026-12-24:** D and E are fixed too, with the two findings of the live test (`docs/test-report-2026-12-24.md`):
 the review and the retro now get the change requests of Gates 3 and 4, and Gate 3 shows the checks of the final commit. Improvement 1, the OCA lint, is built and
-tested on the laptop (section 3). The rest is open.
+tested on the laptop (section 3). So is improvement 4: the runner proves that the tests fail before the code is written. The rest is open.
 
 ## 1. The order I recommend
 
@@ -44,7 +44,7 @@ tested on the laptop (section 3). The rest is open.
 | 6 | F. Prepare the playbook and graph connection | Small to medium | Otherwise the teammates' files are partly ignored |
 | 7 | 1. OCA lint with pylint-odoo | Medium | Done 2026-12-24. Agree who owns the adapter |
 | 8 | D and E. UAT repair after a squash merge; cleanup while running | Small | Before the first real client |
-| 9 | 4. Prove test-first | Medium | Changes how the build stage works |
+| 9 | 4. Prove test-first | Medium | Done 2026-12-24. Changes how the build stage works |
 | 10 | G to M, then 6, 7, 10 | Small each, G medium | During the pilot |
 | 11 | 9. Golden set | Medium | After the playbooks land, before the first prompt or model change |
 
@@ -186,7 +186,7 @@ USD 350, while the two live runs cost about USD 2 each, so it will not notice a 
 | 1 | OCA lint with pylint-odoo | **Needed** | *Tested:* the current lint accepts an SQL injection and an undefined name. It is medium, not small: the sandbox has no internet, so the hooks must be built into the image; the 16.0 sandbox has no pre-commit and an old Python (3.9). `pre-commit` is installed in the runner image but never used. Check only the module's folder, and do not let formatters rewrite files. **Fixed 2026-12-24:** OCA's tools and mandatory rules of each version run in both sandboxes, on the module only, without rewriting anything; only problems the change adds count. *Measured* on 199 modules (190 of OCA, 9 built here): 6 have a problem, each a real one. `pre-commit` is out of the image: it only starts the same tools, and downloads them |
 | 2 | Secret scan | **Needed** | The document's place is too late. The runner pushes the branch even when Gate 2 fails (`runner/stages.py:968`), so a secret would already be on GitHub. Scan before the push, and do not push when something is found. **Fixed 2026-12-23:** every push, pull request text and lesson is scanned first (`runner/README.md`, Secret scan) |
 | 3 | Category playbooks | Teammates | See F for your part |
-| 4 | Prove test-first | **Needed** | The prompt asks for it, nothing checks it. Suggested: the agent writes the tests, the runner runs them and records that each AC test fails, commits them, and the same session then writes the code. List later changes to the tests in the pull request |
+| 4 | Prove test-first | **Needed** | The prompt asks for it, nothing checks it. Suggested: the agent writes the tests, the runner runs them and records that each AC test fails, commits them, and the same session then writes the code. List later changes to the tests in the pull request. **Fixed 2026-12-24:** as suggested, and for the change requests of Gates 3 and 4 too (`runner/README.md`, Tests first). A test must fail for the right reason; a proven test that changes later is proved again; without a proof the build does not pass. *Found while fixing, and fixed too:* tests of an earlier run on the same module counted for the criteria of a new spec, as both are named AC-1, AC-2; and a test class whose shared preparation (`setUpClass`) failed was not counted, so Gate 2 said "1 of 1 passed". Not yet seen with the real Claude |
 | 5 | Gate 2 failure to a person | **Needed** | The framework contradicts itself: the flow table says "to a human", the version 1 steps say "stops the run". Your design follows the second. The first is better. The build session can already be continued, so a gate "try again with a note, or stop" is small. **Fixed 2026-12-23:** a failed check opens that gate for the submitter, with at most two more builds per round (`n8n/README.md`, A failed Gate 2) |
 | 6 | Glossary and domain model | Smaller | The agent already reads the whole client memory. Needed: a starter `client/glossary.md` for each new client, and one prompt line to use its terms. The domain model belongs in the teammates' `ts_fields.md` |
 | 7 | Licence decision | Smaller | Partly there: the pull request marks AGPL modules with "check the licence terms", and Gates 1 and 3 show licences. Missing: a warning when an LGPL or proprietary module depends on an AGPL one |
@@ -203,7 +203,7 @@ USD 350, while the two live runs cost about USD 2 each, so it will not notice a 
 | Requirement | Document | My verdict | Reason when different |
 |---|---|---|---|
 | Spec-driven | Met | Partial | No link to requirement IDs (I) |
-| Test-driven | Partial | Partial | |
+| Test-driven | Partial | Partial | Met since the fix of 2026-12-24 (4) |
 | Domain-driven | Partial | Partial | Closer than described (6) |
 | Humans decide, bots check | Met | Met | One person decides four gates, by your choice |
 | Swappable agent | Met | Met | |

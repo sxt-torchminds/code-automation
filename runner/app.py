@@ -1593,7 +1593,7 @@ def startup_check():
 
 # the stages work in the background, so they can wait for GitHub to come back
 STAGES.update(stages.make(type("RunnerHelpers", (), {k: staticmethod(v) if callable(v) and not isinstance(v, type) else v
-    for k, v in {"WORK_DIR": WORK_DIR, "GIT_CREDENTIAL_HELPER": GIT_CREDENTIAL_HELPER, "StageError": StageError,
+    for k, v in {"WORK_DIR": WORK_DIR, "JOBS_DIR": JOBS_DIR, "GIT_CREDENTIAL_HELPER": GIT_CREDENTIAL_HELPER, "StageError": StageError,
                  "GitHubError": GitHubError, "GitHubNotSetUp": GitHubNotSetUp, "log": log, "failure": failure,
                  "GITHUB_RETRY_DELAYS": GITHUB_RETRY_DELAYS,
                  "github": functools.partial(github, delays=GITHUB_RETRY_DELAYS),

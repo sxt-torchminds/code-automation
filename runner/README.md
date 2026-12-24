@@ -95,7 +95,7 @@ Job files are deleted 30 days after delivery (see Workspace, Cleanup).
 |---|---|---|---|
 | `ping` | Connection test: a child process sleeps `input.delay_seconds` (0 to 3600), then answers `pong` | no | - |
 | `analyse` | Reads the spec documents and the client's memory; asks questions, or writes the technical spec draft (`details.ts_draft`, module name, acceptance criteria, category) | reads only | USD 40 |
-| `build` | Tests first, then the module, on branch `run/<run-id>`; runs the Gate 2 checks itself until they pass (at most five full runs); then the runner runs them once more, commits and pushes | edits `repo/` only | USD 70 |
+| `build` | Two steps in one agent session, on branch `run/<run-id>`. **Tests:** the agent writes only the tests; the runner proves that they fail without the change, commits and pushes them. **Code:** the agent writes the module and runs the Gate 2 checks itself until they pass (at most five full runs); then the runner runs them once more, commits and pushes. See Tests first | edits `repo/` only | USD 70 |
 | `review` | A second agent (new session) reviews the change against the spec and fixes small things; the runner keeps the fixes only if Gate 2 still passes, then opens (or updates) the pull request with the checks, the review and the spec | edits `repo/` only | USD 45 |
 | `retro` | After the merge: as-built spec, release notes, at most five lessons for the client's memory | reads only | USD 35 |
 | `remember` | Appends the lessons kept or added at Gate 5 to the memory repo (`client/` or `projects/<project>/lessons.md`) and commits | no | - |
@@ -135,7 +135,7 @@ ran with (`agent`), and the run report shows them per stage.
 | `memory/` | The client's memory repository (read-only for the agent) |
 | `report/` | `ts_draft_v<n>.md` per draft, `ts_approved.md` (the last draft, fixed when the first build starts), `ts_asbuilt.md`, Gate 2 logs |
 | `CLAUDE.md` | The run's facts for the agent, rewritten before every stage: client, versions, paths, the Gate 2 command, the rules of the client's Odoo version and edition |
-| `run.json` | What the runner keeps between stages: module name, agent sessions, build and review counts |
+| `run.json` | What the runner keeps between stages: module name, agent sessions, build and review counts, the test-first proof (`test_first`) |
 
 **Cleanup.** At start-up and then once a day the runner deletes what is older than 30 days (`JOB_RETENTION_DAYS`): the
 workspace of a run whose last stage is that long ago, the agent's sessions of that run (they quote the same code and
@@ -164,7 +164,7 @@ calls one unrequested. `review` also returns `checks`, of the final commit with 
 | Allowed | Refused |
 |---|---|
 | Read, Glob and Grep inside the workspace and the Odoo source | Every other path: `/run/secrets`, the GitHub App key, the job store, other runs' workspaces, `/tmp`, `/etc`, home |
-| Edit and Write inside `repo/` (not `repo/.git`) | Writing anywhere else |
+| Edit and Write inside `repo/` (not `repo/.git`); in the tests step only the module's `tests/`, `__manifest__.py` and `__init__.py` | Writing anywhere else |
 | `git -C repo status / diff / log / show` (also with the repository's full path), and the Gate 2 checks; one command per call | Every other command (no commit, push, curl, python), web fetch and search, sub-agents |
 
 Checked against the real Claude Code: reads and searches outside the workspace, writes outside `repo/`, and other
@@ -181,7 +181,7 @@ the repository and similar are refused, since Claude Code allows a command by it
 lint (what Odoo can read, and OCA's rules: below), install in a fresh database, the module's own
 tests, coverage of the module's code of 80% or more, no file changed outside the module, no secret in the change (below), and a test for every AC-n of
 the approved spec: a `test_…` function that names it in its name or docstring (AC-10 does not count for AC-1, nor does a
-comment) and that ran (not skipped, and imported in `tests/__init__.py`).
+comment) and that ran (not skipped, and imported in `tests/__init__.py`). The runner adds one more check, `test_first` (below).
 
 Installing a module runs code the agent wrote, so the checks run in the **Gate 2 sandbox** of the client's Odoo version
 (service `odoo-check`, same image, for 20.0; `odoo-check-16`, the official 16.0 image, for 16.0). Each has no secret but
@@ -192,6 +192,37 @@ left is ended and every folder it could write to is emptied, so nothing passes f
 What changed outside the module, and whether it holds a secret, is judged with Git in the runner, never by the sandbox. The self-test fails when a
 sandbox is not isolated like this. The agent and the runner call it through the same script (`ODOO_CHECK_URL`, or `ODOO_CHECK_URL_16` for a 16.0 client). Gate 2 reports which Odoo it ran on
 (`details.odoo`); the runner refuses a result from the wrong version.
+
+**Tests first** (`tests_step` and `judge_proof` in `stages.py`; `check.py --before <commit>`). A test written after the code can be
+made to fit the code. So every acceptance criterion, and every change request of Gate 3 and 4 (numbered CR-1, CR-2 … in the
+order they were made), needs a test that failed before its code was written.
+
+1. The agent writes the tests. **The runner checks with Git** that only the module's `tests/`, `__manifest__.py` and
+   `__init__.py` changed, whatever the agent was allowed to do. Any other file is put back, and the agent has to correct its work.
+2. The runner installs the module *without the change* with the new tests, in the sandbox of the client's Odoo version: an empty
+   module, or the client's current version of it. For a change request: the code as it was when the request was made.
+3. When the proof holds, the tests are scanned for secrets, committed on their own ("tests first …") and pushed. Then the agent
+   writes the code.
+
+| A test without the change | Counts as |
+|---|---|
+| Fails on its own assert; on a model, field, method, view or record that does not exist; or on a message of Odoo to the user | Proof |
+| Fails on an import, an unknown name, a wrong call or another mistake; is skipped; does not run; has no assert; was there before | No proof. An import or name that is wrong stops the judging of all tests |
+| Passes already | No proof. The agent repairs it, or gives the reason (`explained`): the system does this today. The reviewer judges the reason. A change request that no test can check (a label, a comment) may be explained without a test |
+
+- **The proof fails:** the agent gets one round to correct the tests. After that no code is written, and the build fails Gate 2 with the
+  check `test_first`: a person decides (try again with a note, or stop). The tests stay in the workspace for the next try.
+- **Every criterion is met already:** the submitter is asked once whether there is something to build.
+- **Tests that change later,** by the build or the reviewer: when a proven test or code the tests share changed, the runner runs the
+  tests without the change again. A proven test that is gone or did not run fails the check. Comments and layout do not count.
+- **A build that is interrupted after the tests step** goes on with the code. The proof is kept in `run.json` just before the push;
+  if the push did not happen, the next build does it. The tests step is not repeated and not paid twice.
+- **No proof, no pass.** "Not recorded" is accepted only for a run with a build that passed Gate 2 before this check existed. The runner's
+  own job files say so (30 days), and it is then kept in `run.json` (`built_before`). Change requests of such a run do need their tests.
+- **Limits:** both steps share the stage's time limit and its spending cap. The result has the cost of both.
+- **Where to see it:** the check `test_first` in the emails, gate pages and run report; the table "Tests written first" in the pull request
+  (criterion, test, how it failed, whether it changed later); the logs `report/check-tests-<build>.log` and `check-…-first-<n>.log`.
+- **What it does not prove:** that a test is a good one. The reviewer is told to judge that.
 
 **Lint** (`adapters/odoo/lint/lint.py`). OCA's own tools with the rules OCA makes mandatory for the client's Odoo version
 ([oca-addons-repo-template](https://github.com/OCA/oca-addons-repo-template)): pylint-odoo, odoo-pre-commit-hooks for XML, CSV and
@@ -225,7 +256,7 @@ before the push. The scanner is Betterleaks, the successor of gitleaks by the sa
 
 | What goes to GitHub | When a secret is found |
 |---|---|
-| The module's code: as the Gate 2 check `secrets`, which the agent sees and can repair, and again on exactly the files of the commit before every push | The push does not happen. The build fails Gate 2 and names file, line and rule; no branch or commit is reported. The files stay in the run's workspace, and the next build of the run goes on from them (unless the run branch on GitHub has moved since). A reviewer's fix with a secret is dropped like one that breaks Gate 2 |
+| The module's code: as the Gate 2 check `secrets`, which the agent sees and can repair, and again on exactly the files of the commit before every push | The push does not happen. The build fails Gate 2 and names file, line and rule; no branch or commit is reported. The files stay in the run's workspace, and the next build of the run goes on from them (unless the run branch on GitHub has moved since). Tests that were pushed before stay on GitHub. A reviewer's fix with a secret is dropped like one that breaks Gate 2 |
 | The pull request's title and text (they quote the spec), commit messages, the lessons for the memory repository | The value is replaced by `[removed by the secret scan]`; the rest is sent |
 
 - **Stops a push:** a credential of a known kind anywhere; a password, key or token that looks real outside tests and
@@ -326,7 +357,8 @@ The secret scan, with the real scanner and secrets made up while it runs (second
 The stages (a scripted stand-in for Claude, local git remotes, a fake OCA library and a stand-in Odoo Enterprise made of local
 git repositories, never the real ones; the Gate 2 checks are real, in the sandbox of each version: an Odoo 16.0 client
 is installed and tested on real Odoo 16; the sandboxes are probed from inside, by a module's own tests; lost connections
-are played by a stand-in for git; 20 to 30 minutes, as each sandbox checks one build at a time):
+are played by a stand-in for git; one to two hours when run one after another (estimated), as each sandbox checks one build at a time. Each test can also run alone, by its
+name, for example `TestFirst.test_i_change_requests`; with several sandbox pairs they can run side by side):
 
     docker cp runner/tests/test_stages.py code-automation-runner-1:/tmp/test_stages.py
     docker exec -e RUNNER_DIR=/runner code-automation-runner-1 python3 /tmp/test_stages.py
@@ -336,6 +368,6 @@ are played by a stand-in for git; 20 to 30 minutes, as each sandbox checks one b
 One JSON line per event: `docker compose logs runner`. Events: `started`, `job_accepted`, `job_started`,
 `job_finished`, `callback_sent`, `callback_retry`, `callback_gave_up`, `job_interrupted`, `job_requeued`,
 `stopping`, `stopped`, `selftest`, `client_checked`, `github_retry` (a lost connection, tried again), `agent_started`,
-`agent_finished` (cost, turns),
+`agent_finished` (cost, turns), `tests_proven` and `tests_not_proven` (the tests step of a build),
 `workspace_deleted`, `secret_found` (where; nothing was pushed), `secret_removed` (from a text). Secret values are never logged. The sandbox logs `check_started`, `check_finished` and
 `check_refused`: `docker compose logs odoo-check`.

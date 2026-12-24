@@ -4,7 +4,7 @@ Fast tests of Gate 2 and of what keeps the code it runs away from everything els
     docker cp runner/tests/test_gate2.py code-automation-runner-1:/tmp/test_gate2.py
     docker exec -e RUNNER_DIR=/runner code-automation-runner-1 python3 /tmp/test_gate2.py
 
-Covered: which tests count for an acceptance criterion; the copy of a run's files that the sandbox gets and how it is
+Covered: which tests count for an acceptance criterion; the test-first proof (which test shows that the change is missing); the copy of a run's files that the sandbox gets and how it is
 unpacked; the check that needs Git; the agent's git (git_guard.py) and the runner's own Git settings
 (stages.clean_git_settings). The checks on real Odoo, and the running sandboxes, are in test_stages.py.
 """
@@ -128,6 +128,146 @@ class AcceptanceCriteria(Folder):
         self.assertIn("lists no acceptance criteria", self.judge([], self.class_with("test_ac1_x"))["summary"])
 
 
+class TestFirst(Folder):
+    """What a test did without the change, and what that proves."""
+    HEAD = "from odoo.tests import TransactionCase\n\n\nclass TestX(TransactionCase):\n"
+
+    def files(self, body, head=None):
+        return check.TestFiles([("tests/test_x.py", ((self.HEAD if head is None else head) + body).encode())])
+
+    def judge(self, body, errors=None, before="", want="AC-1", started=True, skipped=(), classes=None, head=None):
+        now = self.files(body, head)
+        seen = {"started": set(now.all()) if started else set(), "skipped": set(skipped), "errors": errors or {}, "classes": classes or {}}
+        return check.judge_tests(now, self.files(before, head) if before else check.TestFiles([]), seen, [want])[want]
+
+    TEST = "    def test_ac1_x(self):\n        self.assertTrue(self.env['x.y'])\n"
+
+    def test_reasons(self):
+        right = ["AssertionError: 1 != 2", "AssertionError", "KeyError: 'x.bank'", "odoo.exceptions.UserError: No.",
+                 "AttributeError: 'res.partner' object has no attribute 'x_limit'", "ValueError: Invalid field 'x' on model 'res.partner'",
+                 "ValueError: External ID not found in the system: x.y", "psycopg2.errors.UndefinedColumn: column x does not exist",
+                 "TypeError: ResPartner.check() got an unexpected keyword argument 'x'"]
+        wrong = {"ImportError: cannot import name 'x'": "import", "ModuleNotFoundError: No module named 'x'": "import",
+                 "NameError: name 'x' is not defined": "does not know", "AttributeError: 'TestX' object has no attribute 'asertTrue'": "mistake",
+                 "AttributeError: 'NoneType' object has no attribute 'name'": "mistake", "IndexError: list index out of range": "mistake",
+                 "KeyError: 1": "mistake", "ZeroDivisionError: division by zero": "mistake", "": "mistake",
+                 "TypeError: 'NoneType' object is not iterable": "mistake"}
+        for error in right:
+            with self.subTest(error):
+                self.assertEqual(check.wrong_reason(error), "")
+        for error, why in wrong.items():
+            with self.subTest(error):
+                self.assertIn(why, check.wrong_reason(error))
+                r = self.judge(self.TEST, {"TestX.test_ac1_x": [error]})
+                self.assertEqual((r["ok"], r["tests"][0]["result"]), (False, "wrong"))
+        self.assertIn("helper", check.wrong_reason("TypeError: TestX.make() takes 1 positional argument but 2 were given", {"make": []}))
+
+    def test_results(self):
+        bad = {"TestX.test_ac1_x": ["KeyError: 'x.y'"]}
+        r = self.judge(self.TEST, bad)
+        self.assertEqual(r, {"ok": True, "problem": "", "tests": [{"test": "TestX.test_ac1_x", "result": "failed", "how": "KeyError: 'x.y'"}]})
+        for name, (out, result) in {
+                "passes": (self.judge(self.TEST), "passed"),
+                "skipped": (self.judge(self.TEST, skipped=["TestX.test_ac1_x"]), "skipped"),
+                "not imported": (self.judge(self.TEST, started=False), "not run"),
+                "no assert": (self.judge("    def test_ac1_x(self):\n        self.env['x.y']\n", bad), "empty")}.items():
+            with self.subTest(name):
+                self.assertEqual((out["ok"], out["tests"][0]["result"]), (False, result))
+        with self.subTest("the class could not start"):
+            self.assertTrue(self.judge(self.TEST, started=False, classes={"TestX": ["KeyError: 'x.y'"]})["ok"])
+            self.assertFalse(self.judge(self.TEST, started=False, classes={"TestX": ["NameError: name 'q' is not defined"]})["ok"])
+        with self.subTest("one good test is enough"):
+            self.assertTrue(self.judge(self.TEST + self.TEST.replace("ac1_x", "ac1_other"), bad)["ok"])
+
+    def test_only_new_or_changed_tests_count(self):
+        bad = {"TestX.test_ac1_x": ["AssertionError"]}
+        r = self.judge(self.TEST, bad, before=self.TEST)
+        self.assertFalse(r["ok"])
+        self.assertIn("(TestX.test_ac1_x was there before)", r["problem"])
+        self.assertFalse(self.judge(self.TEST.replace("\n        self", "\n        # a comment\n        self"), bad, before=self.TEST)["ok"],
+                         "a comment is no change")
+        self.assertTrue(self.judge(self.TEST.replace("x.y", "x.z"), bad, before=self.TEST)["ok"])
+        renamed = self.HEAD.replace("TestX", "TestRenamed")
+        now, old = self.files(self.TEST, renamed), self.files(self.TEST)
+        seen = {"started": set(), "skipped": set(), "errors": {"TestRenamed.test_ac1_x": ["AssertionError"]}, "classes": {}}
+        self.assertFalse(check.judge_tests(now, old, seen, ["AC-1"])["AC-1"]["ok"], "nor is another class name")
+
+    def test_criteria_and_change_requests_are_apart(self):
+        node = lambda name: self.files(f"    def {name}(self):\n        pass\n").all()[f"TestX.{name}"]        # noqa: E731
+        for name, found in {"test_ac1_x": {"AC-1"}, "test_cr1_x": {"CR-1"}, "test_cr_12_ac3": {"CR-12", "AC-3"},
+                            "test_acr1_x": set(), "test_x": set()}.items():
+            with self.subTest(name):
+                self.assertEqual(check.names_criteria(f"TestX.{name}", node(name)), found)
+
+    def test_asserts_through_helpers(self):
+        for name, (body, found) in {
+                "assert": ("assert self.x", True), "assertRaises": ("with self.assertRaises(KeyError):\n            self.x()", True),
+                "helper with one": ("self.verify()", True), "helper without": ("self.prepare()", False),
+                "helper that calls itself": ("self.around()", False), "nothing": ("pass", False), "fail": ("self.fail()", True)}.items():
+            with self.subTest(name):
+                files = self.files(f"    def test_x(self):\n        {body}\n\n    def verify(self):\n        self.assertTrue(1)\n\n"
+                                   "    def prepare(self):\n        return 1\n\n    def around(self):\n        self.around()\n")
+                self.assertEqual(files.checks_something(files.all()["TestX.test_x"]), found)
+
+    def test_fingerprints(self):
+        two = self.TEST + "\n    def test_ac2_x(self):\n        self.assertTrue(1)\n"
+        first = self.files(two).index()
+        self.assertEqual(self.files(two.replace("\n    def test_ac2", "\n    # layout\n\n    def test_ac2")).index(), first)
+        other = self.files(two.replace("assertTrue(1)", "assertTrue(2)")).index()
+        self.assertEqual([n for n in first["tests"] if first["tests"][n] != other["tests"][n]], ["TestX.test_ac2_x"])
+        self.assertEqual(other["shared"], first["shared"], "a test is not shared code")
+        for name, changed in {"setUp": self.files(two + "\n    def setUp(self):\n        self.x = 1\n"),
+                              "import": self.files(two, "import os\n" + self.HEAD),
+                              "data file": check.TestFiles([("tests/test_x.py", (self.HEAD + two).encode()), ("tests/a.csv", b"1")])}.items():
+            with self.subTest(name):
+                self.assertNotEqual(changed.index()["shared"], first["shared"])
+        inherits = "\n\nclass TestY(TestX):\n    pass\n"
+        self.assertEqual(set(self.files(two + inherits).all()), {"TestX.test_ac1_x", "TestX.test_ac2_x", "TestY.test_ac1_x", "TestY.test_ac2_x"})
+        check.TestFiles([("tests/broken.py", b"def ("), ("tests/x.bin", b"\xff\x00")]).index()
+
+    def test_log(self):
+        at = "2026-12-24 10:00:00,000 1 "
+        log = "\n".join((
+            at + "INFO db odoo.addons.x_mod.tests.test_x: Starting TestX.test_ac1_x ... ",
+            at + "ERROR db odoo.addons.x_mod.tests.test_x: ERROR: TestX.test_ac1_x",
+            "Traceback (most recent call last):", '  File "a.py", line 1, in x', "    self.env['x.y']", "KeyError: 'x.y'", "",
+            "During handling of the above exception, another exception occurred:", "",
+            "Traceback (most recent call last):", '  File "a.py", line 1, in x', "ValueError: Invalid field 'q'", " more of it",
+            at + "ERROR db odoo.addons.other.tests.test_x: ERROR: TestO.test_ac1_x", "Traceback (most recent call last):", "KeyError: 'no'",
+            at + "ERROR db odoo.tests.suite: ERROR: setUpClass (odoo.addons.x_mod.tests.test_x.TestShared)",
+            "Traceback (most recent call last):", '  File "a.py", line 1, in x', "KeyError: 'x.shared'",
+            at + "ERROR db odoo.tests.suite: ERROR: setUpClass (odoo.addons.x_mod_two.tests.test_x.TestNotOurs)", "KeyError: 'no'"))
+        seen = check.read_log(log, "x_mod")
+        self.assertEqual(seen["errors"], {"TestX.test_ac1_x": ["ValueError: Invalid field 'q'"]}, "the last error, of this module")
+        self.assertEqual(seen["classes"], {"TestShared": ["KeyError: 'x.shared'"]})
+        self.assertEqual(seen["started"], {"TestX.test_ac1_x"})
+
+    def test_the_module_without_the_change(self):
+        repo = self.path("repo")
+        manifest = {"name": "X", "version": "20.0.1.0.0", "license": "LGPL-3", "depends": ["base"], "data": ["old.xml"]}
+        for name, text in {"__init__.py": "OLD = 1\n", "__manifest__.py": repr(manifest), "old.xml": "<odoo/>", "tests/__init__.py": "",
+                           "tests/test_old.py": "OLD = 1\n"}.items():
+            write(os.path.join(repo, "x_mod", name), text)
+        git(self.dir, "init", "-q", "-b", "main", repo)
+        git(repo, "add", "-A")
+        git(repo, "commit", "-q", "-m", "s")
+        commit = git(repo, "rev-parse", "HEAD")
+        write(os.path.join(repo, "x_mod", "__manifest__.py"), repr({**manifest, "depends": ["base", "sale"], "data": ["old.xml", "new.xml"]}))
+        write(os.path.join(repo, "x_mod", "__init__.py"), "NEW = 1\n")
+        write(os.path.join(repo, "x_mod", "models.py"), "NEW = 1\n")
+        write(os.path.join(repo, "x_mod", "tests", "test_new.py"), "NEW = 1\n")
+        os.remove(os.path.join(repo, "x_mod", "tests", "test_old.py"))
+        got = dict(check.without_change(repo, "x_mod", commit))
+        self.assertEqual(sorted(got), sorted(f"x_mod/{n}" for n in ("__init__.py", "__manifest__.py", "old.xml", "tests/__init__.py", "tests/test_new.py")))
+        self.assertEqual(got["x_mod/__init__.py"], b"OLD = 1\n")
+        self.assertEqual(eval(got["x_mod/__manifest__.py"]), {**manifest, "depends": ["base", "sale"]}, "new dependencies, not new data files")
+        write(os.path.join(repo, "x_new", "__manifest__.py"), repr({**manifest, "data": ["new.xml"]}))
+        write(os.path.join(repo, "x_new", "models.py"), "NEW = 1\n")
+        got = dict(check.without_change(repo, "x_new", commit))
+        self.assertEqual(sorted(got), ["x_new/__init__.py", "x_new/__manifest__.py"], "an empty module")
+        self.assertNotIn("data", eval(got["x_new/__manifest__.py"]))
+
+
 class LeftRunning(unittest.TestCase):
     """A process that the module's code leaves running does not hold up the check."""
 
@@ -193,7 +333,10 @@ class Arguments(Folder):
                                (("--ts", "link.md"), "--ts must stay"), (("--report", "../x.log"), "--report must stay"),
                                (("--report", "CLAUDE.md"), "must be a .log file"),
                                (("--report", "repo/x.log"), "must be a .log file"),
-                               (("--base=--output=/tmp/x",), "--base must be"), (("--repo", "/etc"), "--repo must stay")):
+                               (("--base=--output=/tmp/x",), "--base must be"),
+                               (("--before=--output=/tmp/x",), "--before must be"), (("--before", "main"), "--before must be"),
+                               (("--before", "0" * 40, "--criteria", "CR-1;x"), "--criteria must be"),
+                               (("--before", "0" * 40), "needs the Gate 2 sandbox"), (("--repo", "/etc"), "--repo must stay")):
             with self.subTest(extra):
                 p = self.run_check(*good, *extra)
                 self.assertEqual(p.returncode, 2, p.stdout)
@@ -381,6 +524,39 @@ class ThroughTheServer(Folder):
                     out = json.loads(p.stdout)
                     self.assertFalse(out["ok"])
                     self.assertFalse([n for n, c in out["checks"].items() if n not in check.GIT_CHECKS and c["ok"]])
+
+    def test_proof_is_judged_here(self):
+        """The sandbox only says what each test did. A wrong or strange answer proves nothing."""
+        commit = git(self.path("repo"), "rev-parse", "HEAD")
+        fine = {"started": ["TestX.test_ac1_x"], "skipped": [], "errors": {"TestX.test_ac1_x": ["AssertionError: no"]}, "classes": {}, "unknown_names": []}
+
+        def ask(answer, *extra, before=commit):
+            sent = {}
+
+            def run(archive):
+                with tarfile.open(fileobj=archive, mode="r|gz") as tar:
+                    sent.update({m.name: tar.extractfile(m).read() for m in tar if m.isfile()})
+                return {"code": 0, "stdout": json.dumps(answer), "stderr": "", "log": None}
+            with mock.patch.object(check_server, "run_check", side_effect=run):
+                p = self.ask("--before", before, *extra)
+            return p, sent
+        write(self.path("repo", "x_mod", "tests", "test_x.py"),
+              "class TestX(C):\n    def test_ac1_x(self):\n        self.assertTrue(0)\n")
+        write(self.path("repo", "x_mod", "models.py"), "NEW = 1\n")
+        p, sent = ask({"before_code": fine})
+        self.assertTrue(json.loads(p.stdout)["checks"]["test_first"]["ok"], p.stdout)
+        self.assertNotIn("tests_index", p.stdout, "facts for the runner only")
+        self.assertIs(json.loads(sent["request.json"])["before_code"], True)
+        self.assertNotIn("repo/x_mod/models.py", sent, "the change itself is not sent")
+        self.assertIn("tests_index", ask({"before_code": fine}, "--facts")[0].stdout)
+        self.assertIn("CR-1: no new or changed test names CR-1", ask({"before_code": fine}, "--criteria", "CR-1")[0].stdout)
+        self.assertIn("Git does not know the commit", ask({"before_code": fine}, before="0" * 40)[0].stdout)
+        for name, answer in {"a problem": {"problem": "broken"}, "a name nobody knows": {**fine, "unknown_names": [["tests/test_x.py", "q"]]},
+                             "nothing": None, "a list": [], "only claims": {"ok": True}, "wrong types": {**fine, "errors": 5},
+                             "error is no list": {**fine, "errors": {"TestX.test_ac1_x": "AssertionError"}}}.items():
+            with self.subTest(name):
+                p, _ = ask({"before_code": answer, "checks": {"test_first": {"ok": True, "summary": "trust me"}}})
+                self.assertFalse(json.loads(p.stdout)["checks"]["test_first"]["ok"], p.stdout)
 
     def test_refusals(self):
         def post(path, data, headers=None):
