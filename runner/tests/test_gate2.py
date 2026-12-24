@@ -78,7 +78,7 @@ class AcceptanceCriteria(Folder):
 
     @staticmethod
     def class_with(*names, cls="TestIt"):
-        return f"class {cls}(TransactionCase):\n" + "".join(f"    def {n}(self):\n        pass\n" for n in names)
+        return f"from odoo.tests import TransactionCase\n\n\nclass {cls}(TransactionCase):\n" + "".join(f"    def {n}(self):\n        pass\n" for n in names)
 
     def test_ten_does_not_cover_one(self):
         r = self.judge(range(1, 11), self.class_with(*(f"test_ac{n}_x" for n in range(2, 11))))
@@ -321,6 +321,47 @@ class ThroughTheServer(Folder):
         self.assertEqual([n for n, c in out["checks"].items() if not c["ok"]], ["secrets"])
         self.assertIn("x_mod/api.py line 1", out["checks"]["secrets"]["summary"])
         self.assertNotIn(token, p.stdout + p.stderr)
+
+    def test_lint_counts_what_the_change_adds(self):
+        """The sandbox gets the module as it is on the base branch, and judges only what the change brings in."""
+        repo, old = self.path("repo"), "def f(name):\n    print(name)\n"
+        write(os.path.join(repo, "x_mod", "old.py"), old)
+        out = json.loads(self.ask().stdout)
+        self.assertEqual([n for n, c in out["checks"].items() if not c["ok"]], ["lint"])
+        self.assertIn("old.py line 2: Print used", out["checks"]["lint"]["summary"])
+        self.assertEqual(len(out["lint"]["problems"]), 1, out["lint"])
+        git(repo, "add", "-A")
+        git(repo, "commit", "-q", "-m", "the module, as it is at the client")
+        git(repo, "checkout", "-q", "-b", "run/x")
+        write(os.path.join(repo, "x_mod", "old.py"), "A = 1\n\n\n" + old)            # the same problem, three lines lower
+        out = json.loads(self.ask().stdout)
+        self.assertTrue(out["checks"]["lint"]["ok"], out)
+        self.assertIn("1 older problem(s)", out["checks"]["lint"]["summary"])
+        write(os.path.join(repo, "x_mod", "new.py"), old)
+        out = json.loads(self.ask().stdout)
+        self.assertEqual(out["lint"]["problems"], ["new.py line 2: Print used. Use `logger` instead (print-used)"])
+
+    def test_old_files_are_read_from_git_itself(self):
+        """Any name and content, no link, and no program that a setting of the repository names."""
+        repo = self.path("repo")
+        with open(os.path.join(repo, "x_mod", "sp ace \u00e9.bin"), "wb") as f:
+            f.write(b"\x00\n\xff" * 100)
+        write(os.path.join(repo, "x_mod", "empty.txt"), "")
+        write(os.path.join(repo, "x_mod", ".gitattributes"), "* filter=bad diff=bad\n")
+        os.symlink("__init__.py", os.path.join(repo, "x_mod", "link.py"))
+        write(os.path.join(repo, "x_other", "a.py"), "a = 1\n")
+        git(repo, "add", "-A")
+        git(repo, "commit", "-q", "-m", "x")
+        git(repo, "config", "filter.bad.smudge", f"touch {self.path('ran')}")
+        git(repo, "config", "diff.bad.textconv", f"touch {self.path('ran')}")
+        got = dict(check.base_files(repo, "x_mod", "main"))
+        self.assertEqual(sorted(got), sorted(f"x_mod/{n}" for n in (
+            ".gitattributes", "__init__.py", "__manifest__.py", "empty.txt", "sp ace \u00e9.bin", "tests/test_x.py")))
+        self.assertEqual(got["x_mod/sp ace \u00e9.bin"], b"\x00\n\xff" * 100)
+        self.assertEqual(got["x_mod/empty.txt"], b"")
+        self.assertFalse(os.path.exists(self.path("ran")))
+        for module, base in (("x_mod", "nowhere"), ("x_new", "main"), ("x_mod", "")):
+            self.assertEqual(check.base_files(repo, module, base), [])
 
     def test_no_scanner_is_no_pass(self):
         with mock.patch.dict(os.environ, {"SECRET_SCANNER": "/nowhere"}):

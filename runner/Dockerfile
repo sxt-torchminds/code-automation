@@ -38,15 +38,16 @@ RUN apt-get update \
 
 # Gate 2 tools, each in its own virtual environment, so the system Python that Odoo runs on is never changed
 # (pip into the system Python would replace packages Odoo depends on):
-#  - pre-commit: fully isolated; it only runs the lint hooks
 #  - coverage: sees the system packages (--system-site-packages) so it can run Odoo; it has no dependencies
 #    of its own, so nothing Odoo uses is shadowed
-RUN python3 -m venv /opt/venvs/pre-commit \
- && /opt/venvs/pre-commit/bin/pip install --no-cache-dir pre-commit==4.7.0 \
- && python3 -m venv --system-site-packages /opt/venvs/coverage \
+#  - the lint: OCA's tools in a folder only adapters/odoo/lint/lint.py uses, every package pinned with its checksum
+RUN python3 -m venv --system-site-packages /opt/venvs/coverage \
  && /opt/venvs/coverage/bin/pip install --no-cache-dir coverage==7.18.0 \
- && ln -s /opt/venvs/pre-commit/bin/pre-commit /usr/local/bin/pre-commit \
  && ln -s /opt/venvs/coverage/bin/coverage /usr/local/bin/coverage
+
+COPY adapters/odoo/lint/requirements-20.0.txt /tmp/
+RUN /opt/venvs/coverage/bin/pip install --no-cache-dir --no-deps --require-hashes --target /opt/lint -r /tmp/requirements-20.0.txt \
+ && rm /tmp/requirements-20.0.txt
 
 # The Odoo 16.0 source the agent reads for Odoo 16 clients (never run here: Odoo 16 builds run in odoo-check-16)
 COPY --from=odoo16 /usr/lib/python3/dist-packages/odoo /opt/odoo/16.0/odoo

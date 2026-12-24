@@ -928,12 +928,16 @@ def check_sandbox():
             with opener.open(url.rstrip("/") + "/health", timeout=10) as resp:
                 health = json.loads(resp.read())
             ok, isolated = health.get("ok") is True, health.get("isolated") is True
-            result[series] = url if ok and isolated else f"{url} ({'not isolated' if ok else 'not healthy'})"
+            lint = str(health.get("lint") or "")
+            result[series] = f"{url} ({lint or 'no lint tools'})" if ok and isolated else f"{url} ({'not isolated' if ok else 'not healthy'})"
             if not ok:
                 problems.append(f"the Odoo {series} sandbox ({url}) is not healthy")
             elif not isolated:
                 problems.append(f"the Odoo {series} sandbox ({url}) is not isolated: it must run as docker-compose.yml "
                                 "defines it (CHECK_DEDICATED_CONTAINER set, the work volume not mounted). Update the "
+                                "stack: docker compose up -d --build")
+            elif not lint:
+                problems.append(f"the Odoo {series} sandbox ({url}) has no lint tools, so no build can pass Gate 2. Update the "
                                 "stack: docker compose up -d --build")
         except Exception as e:
             result[series] = f"{url} (unreachable)"

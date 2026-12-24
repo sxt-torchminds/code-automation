@@ -139,7 +139,7 @@ elif stage == "build":
     message = ("_('The amount is over the credit limit.')" if SERIES == "16.0"            # no self.env._ in Odoo 16
                else "self.env._('The amount is over the credit limit.')")
     write(M + "/models/res_partner.py", (
-        "from odoo import _, fields, models\nfrom odoo.exceptions import UserError\n\n\n"
+        "from odoo import " + ("_, " if SERIES == "16.0" else "") + "fields, models\nfrom odoo.exceptions import UserError\n\n\n"
         "class ResPartner(models.Model):\n    _inherit = 'res.partner'\n\n"
         "    x_credit_limit = fields.Float(string='Credit limit'" + (", help='" + mode + "'" if mode.startswith("uat") else "") + ")\n\n"
         "    def x_check_credit(self, amount):\n        self.ensure_one()\n"
@@ -148,7 +148,7 @@ elif stage == "build":
     over = "UserError" if mode != "bad" else "ValueError"     # bad: the AC-2 test expects the wrong exception
     write(M + "/tests/__init__.py", "from . import test_credit_limit\n")
     write(M + "/tests/test_credit_limit.py", (
-        "from odoo.exceptions import UserError\nfrom odoo.tests import TransactionCase\n\n\n"
+        ("from odoo.exceptions import UserError\n" if mode != "bad" else "") + "from odoo.tests import TransactionCase\n\n\n"
         "class TestCreditLimit(TransactionCase):\n"
         "    def test_ac1_under_limit(self):\n        \"\"\"AC-1\"\"\"\n"
         + ("        self.assertIn('x_oca_nickname', self.env['res.partner']._fields)  # the OCA module is installed\n"
@@ -1314,7 +1314,9 @@ class Sandbox(unittest.TestCase):
 
     def test_isolated(self):
         for series in self.SANDBOXES:
-            self.assertEqual(self.get(series), (200, {"ok": True, "series": series, "isolated": True}))
+            status, health = self.get(series)
+            self.assertRegex(health.pop("lint"), r"^pylint-odoo \d.*, ruff \d.*, oca-odoo-pre-commit-hooks \d")
+            self.assertEqual((status, health), (200, {"ok": True, "series": series, "isolated": True}))
             self.assertEqual(self.get(series, "/check", b"not a copy of a run")[0], 400)
             self.assertEqual(self.get(series, "/check", json.dumps({"cwd": "/work", "argv": []}).encode())[0], 400,
                              "the earlier way to call it, with a path, is gone")
@@ -1383,6 +1385,17 @@ class Sandbox(unittest.TestCase):
             for series, results in zip(self.SANDBOXES, pool.map(both, self.SANDBOXES)):
                 for checks, log in results:
                     self.assertTrue(checks["tests"]["ok"], (series, checks["tests"], log[-3000:]))
+
+    def test_lint_and_tests_in_one_go(self):
+        """On both Odoo versions: a broken rule fails the lint, and the same run still shows whether the tests pass."""
+        tests = ("from odoo.tests import TransactionCase\n\n\nclass TestIt(TransactionCase):\n    def test_ac1_x(self):\n"
+                 "        print(self.env.user.name)\n        self.assertTrue(self.env.user)\n")
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            for series, (checks, _) in zip(self.SANDBOXES, pool.map(lambda s: self.check(tests, series=s), self.SANDBOXES)):
+                with self.subTest(series):
+                    self.assertEqual([n for n, c in checks.items() if not c["ok"]], ["lint"], checks)
+                    self.assertIn("tests/test_it.py line 6: Print used", checks["lint"]["summary"])
+                    self.assertIn("1 of 1 passed", checks["tests"]["summary"])
 
     def test_a_criterion_needs_a_test_that_ran(self):
         """On both Odoo versions: a skipped test, or a test file nobody imports, does not cover its criterion."""

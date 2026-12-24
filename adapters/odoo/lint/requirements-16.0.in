@@ -1,0 +1,6 @@
+# The lint tools of Gate 2 for Odoo 16.0, at the versions OCA pins for 16.0 (oca-addons-repo-template), except ruff: OCA's
+# 0.1.3 is from 2023, one version for both series keeps the rules alike. The .txt next to this file is made from it, with
+# every dependency and checksum:  see runner/README.md, Lint tools
+pylint-odoo==8.0.19
+ruff==0.16.8
+oca-odoo-pre-commit-hooks @ https://github.com/OCA/odoo-pre-commit-hooks/archive/2ac83c224e9e8bfb98df9b692762d6cdbb6762fa.tar.gz

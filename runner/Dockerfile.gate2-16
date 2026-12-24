@@ -21,6 +21,11 @@ RUN pip3 install --no-cache-dir --target /opt/coverage coverage==7.10.7 \
  && chmod 755 /usr/local/bin/coverage \
  && coverage --version
 
+# The lint: OCA's tools for Odoo 16, in a folder only adapters/odoo/lint/lint.py uses, every package pinned with its checksum
+COPY adapters/odoo/lint/requirements-16.0.txt /tmp/
+RUN pip3 install --no-cache-dir --no-deps --require-hashes --target /opt/lint -r /tmp/requirements-16.0.txt \
+ && rm /tmp/requirements-16.0.txt
+
 # The same user id as the Odoo 20 sandbox (100, group 101), so both read the shared OCA library alike. In this image
 # uid 100 is apt's download user: it moves to 199.
 RUN usermod -u 199 _apt \
@@ -28,9 +33,10 @@ RUN usermod -u 199 _apt \
  && chown -R odoo /var/lib/odoo /mnt/extra-addons /etc/odoo/odoo.conf /var/log/odoo \
  && id odoo
 
-RUN mkdir -p /refs /runner/adapters/odoo
+RUN mkdir -p /refs /runner/adapters/odoo/lint
 COPY runner/check_server.py /runner/
 COPY adapters/odoo/check.py /runner/adapters/odoo/
+COPY adapters/odoo/lint/lint.py /runner/adapters/odoo/lint/
 
 ARG FRAMEWORK_VERSION=dev
 LABEL org.opencontainers.image.title="code-automation Gate 2 sandbox, Odoo 16.0" \

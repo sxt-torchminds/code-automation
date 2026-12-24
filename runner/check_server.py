@@ -22,6 +22,7 @@ The runner and the agent call it through check.py itself (ODOO_CHECK_URL). Reach
 """
 import ctypes
 import json
+import importlib.util
 import os
 import shutil
 import signal
@@ -77,6 +78,18 @@ def not_inspectable():
 
 def isolated():
     return DEDICATED and not os.path.exists(WORK_VOLUME)
+
+
+def lint_versions():
+    """The lint tools of this sandbox, or "" when they are missing (the lint check then fails every build)."""
+    spec = importlib.util.spec_from_file_location("lint", os.path.join(os.path.dirname(CHECK_SCRIPT), "lint", "lint.py"))
+    try:
+        lint = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(lint)
+        return lint.versions()
+    except Exception as e:
+        log("lint_tools_missing", error=str(e)[:200])
+        return ""
 
 
 def empty(folder):
@@ -262,7 +275,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/health":
-            return self.reply(200, {"ok": True, "series": os.environ.get("ODOO_SERIES", "20.0"), "isolated": isolated()})
+            return self.reply(200, {"ok": True, "series": os.environ.get("ODOO_SERIES", "20.0"), "isolated": isolated(),
+                                    "lint": lint_versions()})
         self.reply(404, {"error": "not found"})
 
     def do_POST(self):

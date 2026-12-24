@@ -10,7 +10,9 @@ agent has finished, and that run is the one Gate 2 judges.
 
 Checks (framework, "Gate 2 checks for Odoo"):
   manifest        the module folder has a valid __manifest__.py for this Odoo version (version, license, depends)
-  lint            every Python file compiles; every XML and CSV data file parses
+  lint            every Python file compiles, every XML and CSV data file parses, and the change breaks none of the rules
+                  OCA makes mandatory for this Odoo version (pylint-odoo, odoo-pre-commit-hooks, ruff: lint/lint.py). A
+                  problem the module already had on the base branch does not count; a rule switched off by a comment is shown
   dependencies    every module it depends on (and theirs, all the way down) is a standard Odoo module, a module of the
                   client's repository, or a module of one of the client's OCA repositories, installable on this
                   series, with the Python packages it needs installed
@@ -22,13 +24,13 @@ Checks (framework, "Gate 2 checks for Odoo"):
   ac_tests        every acceptance criterion ID (AC-n) in the technical spec is named by at least one test function (in its
                   name or docstring) that really ran; a comment, or AC-10 for AC-1, does not count
 
-This is the stand-in shipped with the runner until the Odoo adapter (pre-commit with pylint-odoo, etc.) replaces
-it; the output shape stays the same. The database server is the odoo-test-db service; its password comes from
-the environment (PGPASSWORD), never from the command line.
+The output also has "lint": every problem in full (the summary holds the first few), the rules switched off and the number of
+style suggestions. The database server is the odoo-test-db service; its password comes from the environment (PGPASSWORD),
+never from the command line.
 
 Where it runs: installing the module executes code the agent wrote, so with ODOO_CHECK_URL set (the runner), this
-script sends a copy of what the checks need (the repository's files without .git, the spec, oca.json) to the Gate 2
-sandbox (runner/check_server.py: no secrets, no internet, no access to any run's workspace), which runs the checks on
+script sends a copy of what the checks need (the repository's files without .git, the module as it is on the base branch,
+the spec, oca.json) to the Gate 2 sandbox (runner/check_server.py: no secrets, no internet, no access to any run's workspace), which runs the checks on
 that copy. The answer and the Odoo log come back over HTTP; this script writes the log and prints the answer. Nothing the
 sandbox does can reach the workspace. outside_module and secrets need Git, so they are always judged here, never in the
 sandbox.
@@ -81,6 +83,8 @@ LICENSES = {"LGPL-3", "AGPL-3", "GPL-2", "GPL-2 or later", "GPL-3", "GPL-3 or la
 # and which is therefore sent along.
 LIBRARY_ROOT = os.path.realpath(os.environ["CHECK_LIBRARY_ROOT"]) if os.environ.get("CHECK_LIBRARY_ROOT") else ""
 OCA_ROOTS = ("/refs/", *([LIBRARY_ROOT + "/"] if LIBRARY_ROOT else []))
+SENT_BASE = "base"                       # the folder of the bundle with the module as it is on the base branch
+MAX_LINT_LINES = 60                      # problems in the output; the agent repairs them and runs the check again
 SENT_LIBRARIES = "libraries"             # the folder of the bundle that holds them
 MODULE_NAME = re.compile(r"[a-z][a-z0-9_]{1,62}")
 BASE_REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,199}")
@@ -137,7 +141,40 @@ def manifest_check(path):
     return (check(not problems, "; ".join(problems) or f"{data['name']} {data['version']}, {data['license']}"), data)
 
 
-def lint_check(path, manifest):
+def lint_tools():
+    """lint/lint.py, next to this script."""
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "lint"))
+    try:
+        import lint
+    finally:
+        del sys.path[0]
+    return lint
+
+
+def lint_check(path, manifest, base_root=""):
+    """Returns (check, whether the module can be installed, facts). A broken rule fails the check, but the install and the
+    tests still run, so that one run shows everything there is to repair."""
+    problems, files = readable(path, manifest)
+    if problems:
+        return check(False, f"{len(problems)} problem(s): " + "; ".join(problems[:8])), False, {"problems": problems[:MAX_LINT_LINES]}
+    lint = lint_tools()
+    try:
+        found = lint.judge(os.path.dirname(os.path.abspath(path)), os.path.basename(path), ODOO_SERIES, base_root)
+    except lint.LintFailed as e:
+        return check(False, f"the lint could not run: {e}"), True, {}
+    problems, off = found["problems"], found["switched_off"]
+    notes = [f"switched off by a comment: {', '.join(off[:8])}" + (f" and {len(off) - 8} more" if len(off) > 8 else "")] if off else []
+    notes += [f"{found['older']} older problem(s) of the module left as they are"] if found["older"] else []
+    notes += [f"{len(found['suggestions'])} style suggestion(s)"] if found["suggestions"] else []
+    first = f"{len(problems)} problem(s): " + "; ".join(p[:200] for p in problems[:4]) + (
+        f" and {len(problems) - 4} more" if len(problems) > 4 else "") if problems else f"{files} files, no rule of OCA for Odoo {ODOO_SERIES} broken"
+    return check(not problems, "; ".join([first, *notes])), True, {
+        "problems": problems[:MAX_LINT_LINES], "more_problems": max(0, len(problems) - MAX_LINT_LINES), "switched_off": off[:MAX_LINT_LINES],
+        "style_suggestions": len(found["suggestions"])}
+
+
+def readable(path, manifest):
+    """What Odoo cannot even read: (problems, number of files looked at)."""
     problems, files = [], 0
     for root, _, names in os.walk(path):
         for name in names:
@@ -161,12 +198,12 @@ def lint_check(path, manifest):
                 problems.append(f"{rel} line {e.lineno}: {e.msg}")
             except (ET.ParseError, ValueError, UnicodeDecodeError) as e:
                 problems.append(f"{rel}: {str(e).splitlines()[-1][:200]}")
+            except OSError as e:
+                problems.append(f"{rel}: cannot be read ({e.strerror})")
     for listed in [*manifest.get("data", []), *manifest.get("demo", [])]:
         if not os.path.isfile(os.path.join(path, listed)):
             problems.append(f"{listed}: listed in the manifest but missing")
-    if problems:
-        return check(False, f"{len(problems)} problem(s): " + "; ".join(problems[:8]))
-    return check(True, f"{files} files: Python compiles, XML and CSV parse, every manifest data file exists")
+    return problems, files
 
 
 def read_manifest_dict(path):
@@ -619,6 +656,30 @@ def ac_check(path, ts_path, ran=None):
     return check(True, f"{listed(ids[:1])} to {listed(ids[-1:])} each have {what}" if len(ids) > 1 else f"{listed(ids)} has {what}")
 
 
+def base_files(repo, module, base):
+    """The module's files as they were where the run branch left the base branch: [(path, content)], empty for a new
+    module. Read from Git's own store, so no filter that a setting names is started."""
+    fork = (git(repo, "merge-base", base, "HEAD") or "").strip() if base else ""
+    listed = (git(repo, "ls-tree", "-r", "-z", fork, "--", module + "/") or "") if fork else ""
+    files = [(name, meta.split()[2]) for meta, name in (x.split("\t", 1) for x in listed.split("\0") if x)
+             if meta.startswith("100")]                                                     # no links, no submodules
+    if not files:
+        return []
+    p = subprocess.run(["git", "-C", repo, "cat-file", "--batch"], input="".join(sha + "\n" for _, sha in files).encode(),
+                       capture_output=True, env={**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"})
+    out, at = [], 0
+    for name, _ in files:
+        head, _, _ = p.stdout[at:at + 200].partition(b"\n")
+        try:
+            size = int(head.split()[2])
+        except (IndexError, ValueError):
+            return []                                    # an incomplete old version would hide nothing: everything counts
+        start = at + len(head) + 1
+        out.append((name, p.stdout[start:start + size]))
+        at = start + size + 1
+    return out
+
+
 class BundleProblem(Exception):
     """What the checks need cannot be sent to the sandbox."""
 
@@ -640,7 +701,9 @@ class Bundle:
         self.tar.addfile(info, data)
 
     def text(self, name, text):
-        data = text.encode()
+        self.data(name, text.encode())
+
+    def data(self, name, data):
         info = tarfile.TarInfo(name)
         info.size, info.mode = len(data), 0o644
         self._add(info, io.BytesIO(data))
@@ -706,6 +769,8 @@ def forward(url, o):
                     bundle.text("ts.md", f.read())
             add_libraries(bundle, cwd)
             bundle.tree(o.repo, "repo")
+            for name, data in base_files(o.repo, o.module, o.base):
+                bundle.data(f"{SENT_BASE}/{name}", data)
             bundle.close()
         except BundleProblem as e:
             print(f"the Gate 2 checks cannot start: {e}", file=sys.stderr)
@@ -742,7 +807,7 @@ def forward(url, o):
         c = reported.get(name)
         checks[name] = check(c.get("ok") is True, c.get("summary", "")) if isinstance(c, dict) else check(
             False, "the sandbox did not report this check")
-    return finish(o, checks, {k: data[k] for k in ("oca", "odoo", "enterprise") if k in data})
+    return finish(o, checks, {k: data[k] for k in ("oca", "odoo", "enterprise", "lint") if k in data})
 
 
 def finish(o, checks, facts):
@@ -795,12 +860,17 @@ def arguments():
     return o
 
 
-def run_here(o):
-    """The checks themselves, except the one that needs Git. Returns (checks, facts)."""
+def run_here(o, base_root):
+    """The checks themselves, except those that need Git. base_root: a folder with the module as it is on the base
+    branch, if it is there. Returns (checks, facts)."""
     path = os.path.join(o.repo, o.module)
     checks, ran = {}, None
     checks["manifest"], manifest = manifest_check(path)
-    checks["lint"] = lint_check(path, manifest) if os.path.isdir(path) else check(False, "no module folder")
+    installable, lint_facts = False, {}
+    if os.path.isdir(path):
+        checks["lint"], installable, lint_facts = lint_check(path, manifest, base_root)
+    else:
+        checks["lint"] = check(False, "no module folder")
     oca = oca_setup(os.getcwd())
     oca_facts, oca_paths = {"repos": dict(oca["commits"]), "dependencies": []}, []
     enterprise = oca["enterprise"] if oca["edition"] == "enterprise" else ""
@@ -810,16 +880,16 @@ def run_here(o):
         checks["dependencies"] = check(False, "not run: fix the manifest first")
     if o.skip_install:
         pass
-    elif checks["manifest"]["ok"] and checks["lint"]["ok"] and checks["dependencies"]["ok"]:
+    elif checks["manifest"]["ok"] and installable and checks["dependencies"]["ok"]:
         checks["install"], checks["tests"], checks["coverage"], ran = install_and_test(
             o.repo, o.module, os.path.dirname(os.path.abspath(o.report)) if o.report else os.getcwd(), o.report,
             oca_paths, oca["library"], enterprise)
     else:
-        first = "the dependencies" if checks["manifest"]["ok"] and checks["lint"]["ok"] else "the manifest and lint problems"
+        first = "the dependencies" if checks["manifest"]["ok"] and installable else "the manifest and lint problems"
         for name in INSTALL_CHECKS:
             checks[name] = check(False, f"not run: fix {first} first")
     checks["ac_tests"] = ac_check(path, o.ts, ran)
-    facts = {"oca": oca_facts, "odoo": odoo_release()}
+    facts = {"oca": oca_facts, "odoo": odoo_release(), "lint": lint_facts}
     if enterprise:
         facts["enterprise"] = {"commit": oca["enterprise_commit"],
                                "dependencies": sorted(oca.get("enterprise_used", {}).values(),
@@ -833,11 +903,17 @@ def main():
         return report({"module": o.module, "checks": {
             "manifest": check(False, f"{o.module!r} is not a valid Odoo module name (lower case, digits, _)")}})
     if o.in_sandbox:
-        checks, facts = run_here(o)
+        checks, facts = run_here(o, SENT_BASE)
         return report({"module": o.module, "checks": checks, **facts})
     if os.environ.get("ODOO_CHECK_URL"):
         return forward(os.environ["ODOO_CHECK_URL"], o)
-    return finish(o, *run_here(o))
+    with tempfile.TemporaryDirectory(prefix="base-") as folder:
+        for name, data in base_files(o.repo, o.module, o.base):
+            path = os.path.join(folder, name)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as f:
+                f.write(data)
+        return finish(o, *run_here(o, folder))
 
 
 if __name__ == "__main__":

@@ -426,7 +426,8 @@ class LostConnections(unittest.TestCase):
         app.TOKENS.clear()
         FAKE.trouble, FAKE.calls = [], []
         self.waits = []
-        patch = mock.patch.object(app.time, "sleep", self.waits.append)      # the same module object in stages.py
+        real = app.time.sleep                    # Python itself waits with it too, a few milliseconds, for a program to end
+        patch = mock.patch.object(app.time, "sleep", lambda s: self.waits.append(s) if s >= 1 else real(s))      # also in stages.py
         patch.start()
         self.addCleanup(patch.stop)
         self.addCleanup(FAKE.trouble.clear)

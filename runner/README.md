@@ -5,8 +5,8 @@ n8n calls it over HTTP inside Docker (`http://runner:8000`); no port is publishe
 
 | File | Purpose |
 |---|---|
-| `Dockerfile` | Builds the image: Odoo 20 base, the Odoo 16 source (read-only, at `/opt/odoo/16.0/odoo`, from the pinned `odoo:16.0` image), Claude Code, git, GitHub CLI, pandoc, pre-commit, coverage, the secret scanner, plus the contract files, the stage prompts, `playbooks/` and `adapters/` |
-| `Dockerfile.gate2-16` | The Odoo 16.0 Gate 2 sandbox (service `odoo-check-16`): the pinned official `odoo:16.0` image with coverage and the same two check scripts |
+| `Dockerfile` | Builds the image: Odoo 20 base, the Odoo 16 source (read-only, at `/opt/odoo/16.0/odoo`, from the pinned `odoo:16.0` image), Claude Code, git, GitHub CLI, pandoc, coverage, the lint tools, the secret scanner, plus the contract files, the stage prompts, `playbooks/` and `adapters/` |
+| `Dockerfile.gate2-16` | The Odoo 16.0 Gate 2 sandbox (service `odoo-check-16`): the pinned official `odoo:16.0` image with coverage, OCA's lint tools for 16.0 and the same check scripts |
 | `app.py` | Small web service, Python standard library only (endpoints below) |
 | `stages.py` | The real stages: analyse, build, review, retro (Claude Code, headless) and remember |
 | `prompts/` | Built-in instructions for each stage, used where `playbooks/<category>/` has none ([prompts/README.md](prompts/README.md)) |
@@ -177,8 +177,8 @@ reads no settings of the machine or a home folder, and runs with hooks and file 
 cloned afresh for every stage. The agent's own `git` goes through `git_guard.py`: `--output`, `--no-index`, files outside
 the repository and similar are refused, since Claude Code allows a command by its beginning only.
 
-**Gate 2** (`adapters/odoo/check.py`, a stand-in for the adapter owner's checks with the same output): manifest,
-lint (Python compiles; XML and CSV parse; manifest data files exist), install in a fresh database, the module's own
+**Gate 2** (`adapters/odoo/check.py`): manifest,
+lint (what Odoo can read, and OCA's rules: below), install in a fresh database, the module's own
 tests, coverage of the module's code of 80% or more, no file changed outside the module, no secret in the change (below), and a test for every AC-n of
 the approved spec: a `test_…` function that names it in its name or docstring (AC-10 does not count for AC-1, nor does a
 comment) and that ran (not skipped, and imported in `tests/__init__.py`).
@@ -186,12 +186,38 @@ comment) and that ran (not skipped, and imported in `tests/__init__.py`).
 Installing a module runs code the agent wrote, so the checks run in the **Gate 2 sandbox** of the client's Odoo version
 (service `odoo-check`, same image, for 20.0; `odoo-check-16`, the official 16.0 image, for 16.0). Each has no secret but
 the test database's password, no internet, a read-only file system and **no access to any run's workspace**: `check.py`
-sends it a copy of the client's repository (without `.git` and without links that lead out of it), the spec and the OCA
-list, and gets the results and the log back. A sandbox checks one build at a time; afterwards every process that is
+sends it a copy of the client's repository (without `.git` and without links that lead out of it), the module as it is on
+the base branch, the spec and the OCA list, and gets the results and the log back. A sandbox checks one build at a time; afterwards every process that is
 left is ended and every folder it could write to is emptied, so nothing passes from one client's check to the next.
 What changed outside the module, and whether it holds a secret, is judged with Git in the runner, never by the sandbox. The self-test fails when a
 sandbox is not isolated like this. The agent and the runner call it through the same script (`ODOO_CHECK_URL`, or `ODOO_CHECK_URL_16` for a 16.0 client). Gate 2 reports which Odoo it ran on
 (`details.odoo`); the runner refuses a result from the wrong version.
+
+**Lint** (`adapters/odoo/lint/lint.py`). OCA's own tools with the rules OCA makes mandatory for the client's Odoo version
+([oca-addons-repo-template](https://github.com/OCA/oca-addons-repo-template)): pylint-odoo, odoo-pre-commit-hooks for XML, CSV and
+translations, and ruff for undefined or unused names, common mistakes and too complex functions.
+
+| Result | What | Effect |
+|---|---|---|
+| Problem | A mandatory rule is broken, for example an SQL injection, an undefined name, a text that cannot be translated; or one of a few security rules added to OCA's (text run as code or as a shell command, unsafe loading, no certificate check) | The build fails Gate 2, with file, line and rule. The agent sees it while it builds and repairs it |
+| Style suggestion | Line length, import order, newer syntax, XML and PO layout: what OCA's tools repair by themselves | Counted, never fails. Nothing here rewrites a file |
+| Rule switched off by a comment | `# pylint: disable=<rule>`, `# noqa: <rule>`, `<!-- oca-hooks:disable=<rule> -->` | Allowed, and named in the check's result for the approver and in the pull request. A comment that switches off all rules, or a whole group, is a problem |
+
+- **Only what the change adds counts.** A problem the module already had on the base branch is counted as older and left as it
+  is, so an old client module can be extended without repairing it first.
+- **Left out of OCA's list:** the rules about publishing at OCA (its name as author, its README, its categories and licence
+  list; the manifest check judges the licence). For 16.0, two rules that OCA's 16.0 tools do not have are suggestions only.
+- **No setting in a client's repository counts** (`.pylintrc`, `ruff.toml`, `.oca_hooks.cfg` …): one could switch rules off, or start a program.
+- **A broken rule does not stop the install and the tests,** so one run shows everything there is to repair. Only what Odoo
+  cannot read at all does.
+- **When a tool is missing or fails,** the check fails. The self-test names the tools of each sandbox.
+- It runs in the sandbox: a file of the module could be started while it is read.
+
+*Lint tools.* `adapters/odoo/lint/requirements-<version>.in` names the tools at the versions OCA pins; the `.txt` next to it
+adds every package they need with its checksum, and the images install exactly that. To renew one: change the `.in`, install it
+in the sandbox image of that version, put the versions `pip freeze` shows into one list, run `pip-compile --generate-hashes
+--strip-extras --allow-unsafe` on it with that image's Python, compare the rules in `lint.py` with OCA's template, rebuild both
+images and run `test_lint.py`.
 
 **Secret scan** (`secret_scan.py`). A secret that reached GitHub once stays in every clone's history, so it is stopped
 before the push. The scanner is Betterleaks, the successor of gitleaks by the same author, pinned by digest in the
@@ -286,6 +312,11 @@ The cleanup of old client data, in a temporary folder (under a second):
 
     docker cp runner/tests/test_cleanup.py code-automation-runner-1:/tmp/test_cleanup.py
     docker exec -e RUNNER_DIR=/runner code-automation-runner-1 python3 /tmp/test_cleanup.py
+
+The lint, with the real tools, once per Odoo version (under a minute each; no running stack needed):
+
+    docker run --rm --network none --entrypoint python3 -e RUNNER_DIR=/runner -v "$PWD/runner/tests:/t:ro" code-automation/runner:dev /t/test_lint.py
+    docker run --rm --network none --entrypoint python3 -e RUNNER_DIR=/runner -v "$PWD/runner/tests:/t:ro" code-automation/odoo-check-16:dev /t/test_lint.py
 
 The secret scan, with the real scanner and secrets made up while it runs (seconds):
 

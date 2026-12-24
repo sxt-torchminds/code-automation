@@ -17,6 +17,11 @@ the approver added at Gate 1, below). Reuse an OCA module by depending on it and
 and never change the OCA folders. When the spec relies on an OCA repository the approver did not add, build the
 spec's fallback instead. The Gate 2 "dependencies" check fails any other dependency.
 
+The Gate 2 "lint" check applies the rules OCA makes mandatory for this Odoo version. Its problems are listed in full under
+"lint" in the output, with file, line and rule: repair the code. Switch a rule off only when following it would make the code
+wrong, on that one line, naming that one rule and the reason (# pylint: disable=<rule>, or # noqa: <rule>); the approver sees
+every one, and a comment that turns off all rules fails the check. Style suggestions never fail it: leave them.
+
 Never write a password, token or key into a file, not even one the spec or a document shows: read it from a system
 parameter or a settings field the user fills in, and let a test create the keys it needs while it runs. The Gate 2
 "secrets" check fails such a value, and nothing is pushed to GitHub until it is gone. Never repeat the value in your
