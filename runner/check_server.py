@@ -19,12 +19,19 @@ One check at a time, each from a clean slate. A check gets a new folder and home
 left behind is killed and every folder it could write to is emptied, before the answer goes out: the code of one client
 can neither read the next client's code nor wait for it. The container's own files are read-only (docker-compose.yml).
 
+A check belongs to the connection that asked for it. When the caller is gone (its run was stopped, or its stage reached its
+time limit), a waiting check gives up its turn and a running one is ended within seconds, with the same clean slate and its
+test database dropped. So nobody can end the check of another run, and no run waits behind a check nobody waits for.
+
 The runner and the agent call it through check.py itself (ODOO_CHECK_URL). Reached only on the runner-db network.
 """
+import collections
 import ctypes
 import json
 import importlib.util
 import os
+import re
+import select
 import shutil
 import signal
 import stat
@@ -50,7 +57,7 @@ MAX_LOG_BYTES = 20_000_000
 READ_TIMEOUT = 60                                # seconds without a byte of the upload
 KEEP_ENV = ("PATH", "LANG", "LC_ALL", "TZ", "ODOO_SERIES", "ODOO_ADDONS", "ODOO_TEST_DB_HOST", "ODOO_TEST_DB_USER",
             "COVERAGE_NEEDED", "CHECK_INSTALL_TIMEOUT")
-ONE_AT_A_TIME = threading.Lock()
+QUEUE, TURN = collections.deque(), threading.Condition()     # one check at a time, in the order they came
 
 
 def log(event, **fields):
@@ -59,6 +66,45 @@ def log(event, **fields):
 
 class BadRequest(Exception):
     """The upload is not a check request."""
+
+
+class CallerGone(Exception):
+    """Nobody waits for this check any more."""
+
+
+def hung_up(connection):
+    """Whether the caller closed its connection. It never does before it has its answer, unless it was ended."""
+    poll = select.poll()
+    poll.register(connection, select.POLLRDHUP)
+    return bool(poll.poll(0))
+
+
+class Turn:
+    """with Turn(gone): this check's turn. Raises CallerGone, and leaves the queue, when gone() says so first."""
+
+    def __init__(self, gone):
+        self.gone = gone
+
+    def __enter__(self):
+        with TURN:
+            QUEUE.append(self)
+            try:
+                while QUEUE[0] is not self:
+                    TURN.wait(1)
+                    if self.gone():
+                        raise CallerGone()
+            except BaseException:
+                self.leave()
+                raise
+        return self
+
+    def __exit__(self, *exc):
+        with TURN:
+            self.leave()
+
+    def leave(self):
+        QUEUE.remove(self)
+        TURN.notify_all()
 
 
 def password():
@@ -194,8 +240,25 @@ def read_log(path):
     return data.decode("utf-8", "replace")
 
 
-def run_check(archive):
-    """One check in a folder of its own."""
+def drop_databases(prefix):
+    """Drops the test database of a check that was ended before it could do so itself."""
+    try:
+        import psycopg2
+        conn = psycopg2.connect(dbname="postgres", host=os.environ.get("ODOO_TEST_DB_HOST"), user=os.environ.get("ODOO_TEST_DB_USER"),
+                                password=password(), connect_timeout=10)
+        conn.autocommit = True
+        with conn.cursor() as cur:
+            cur.execute("SELECT datname FROM pg_database WHERE starts_with(datname, %s)", (prefix,))
+            for (name,) in cur.fetchall():
+                cur.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
+                log("database_dropped", name=name)
+        conn.close()
+    except Exception as e:                       # a leftover test database is untidy, not a reason to hold up the next check
+        log("database_not_dropped", prefix=prefix, error=str(e)[:200])
+
+
+def run_check(archive, gone=lambda: False):
+    """One check in a folder of its own. gone(): whether the caller still waits; CallerGone when it does not."""
     folder = os.path.realpath(tempfile.mkdtemp(prefix="check-"))
     try:
         ws, home = os.path.join(folder, "workspace"), os.path.join(folder, "home")
@@ -216,20 +279,37 @@ def run_check(archive):
                 *(["--ts", "ts.md"] if os.path.isfile(os.path.join(ws, "ts.md")) else []),
                 *(["--skip-install"] if quick else []), *(["--before-code"] if before else [])]
         env = {k: os.environ[k] for k in KEEP_ENV if k in os.environ}
-        env.update(HOME=home, PGPASSWORD=password())
+        db_prefix = f"ca_{re.sub(r'[^a-z0-9]', '_', module.lower())[:30]}_{os.urandom(4).hex()}"
+        env.update(HOME=home, PGPASSWORD=password(), CHECK_DB_PREFIX=db_prefix)
+        if gone():
+            raise CallerGone()
         log("check_started", module=module, quick=quick, before_code=before)
         started = time.monotonic()
         # files, not pipes: a process that the module's code left running would keep a pipe open, and this check waiting
         with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
             p = subprocess.Popen(["python3", "-I", CHECK_SCRIPT, *argv], cwd=ws, env=env, stdin=subprocess.DEVNULL,
                                  stdout=stdout, stderr=stderr, start_new_session=True)
-            try:
-                p.wait(TIMEOUT)
-                out = {"code": p.returncode, "stdout": tail(stdout, 2_000_000), "stderr": tail(stderr, 20_000)}
-            except subprocess.TimeoutExpired:
-                out = {"code": -1, "stdout": "", "stderr": f"the checks ran past {TIMEOUT} seconds and were stopped"}
-                os.killpg(p.pid, signal.SIGKILL)
+            left = None
+            while p.poll() is None and not left:
+                left = "caller" if gone() else "time" if time.monotonic() - started > TIMEOUT else None
+                if not left:
+                    try:
+                        p.wait(1)
+                    except subprocess.TimeoutExpired:
+                        pass
+            if left:
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
                 p.wait()
+                drop_databases(db_prefix)
+                if left == "caller":
+                    log("check_ended", module=module, reason="the caller is gone", seconds=round(time.monotonic() - started))
+                    raise CallerGone()
+                out = {"code": -1, "stdout": "", "stderr": f"the checks ran past {TIMEOUT} seconds and were stopped"}
+            else:
+                out = {"code": p.returncode, "stdout": tail(stdout, 2_000_000), "stderr": tail(stderr, 20_000)}
         out["log"] = None if quick else read_log(os.path.join(ws, "report", "check.log"))
         log("check_finished", module=module, code=out["code"], seconds=round(time.monotonic() - started))
         return out
@@ -292,22 +372,33 @@ class Handler(BaseHTTPRequestHandler):
         if not 0 < length <= MAX_UPLOAD_BYTES:
             return self.reply(413 if length > 0 else 400, {"error": f"the upload must have 1 to {MAX_UPLOAD_BYTES} bytes"})
         # The upload is read only when it is this check's turn: before that, its files must not be on this disk.
-        with ONE_AT_A_TIME:
-            upload = Upload(self.rfile, length)
-            try:
-                status, answer = 200, run_check(upload)
-            except BadRequest as e:
-                log("check_refused", reason=str(e))
-                status, answer = 400, {"error": str(e)}
-            upload.finish()
-            clean = clean_slate()
+        gone = lambda: hung_up(self.connection)
+        try:
+            with Turn(gone):
+                self.check(length, gone)
+        except CallerGone:
+            log("check_dropped", reason="the caller left while the check waited for its turn")
+
+    def check(self, length, gone):
+        upload = Upload(self.rfile, length)
+        status = answer = None
+        try:
+            status, answer = 200, run_check(upload, gone)
+        except BadRequest as e:
+            log("check_refused", reason=str(e))
+            status, answer = 400, {"error": str(e)}
+        except CallerGone:
+            pass                                         # nobody to answer; the clean slate below all the same
+        upload.finish()
+        clean = clean_slate()
+        if status:
             try:
                 self.reply(status, answer)
-            except OSError as e:                         # the caller is gone (its stage was stopped)
+            except OSError as e:                         # the caller left just now
                 log("answer_not_sent", error=str(e)[:200])
-            if not clean:                                # never the next check on what this one left: a new container
-                log("restarting", reason="the sandbox could not be cleaned")
-                os._exit(1)
+        if not clean:                                    # never the next check on what this one left: a new container
+            log("restarting", reason="the sandbox could not be cleaned")
+            os._exit(1)
 
     def log_message(self, *args):
         pass

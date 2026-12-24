@@ -505,7 +505,9 @@ def run_logged(cmd, timeout, env):
 def run_odoo(repo, module, workdir, log_path, oca_paths, library, enterprise, measure=True):
     """Installs the module with its tests in a fresh database. Returns (log, exit code, seconds, percent of the module's code
     that ran, or None). measure: count that, with coverage."""
-    db = f"ca_{re.sub(r'[^a-z0-9]', '_', module.lower())[:30]}_{uuid.uuid4().hex[:8]}"
+    # the sandbox gives the prefix, so that it can drop the database of a check it had to end (runner/check_server.py)
+    prefix = os.environ.get("CHECK_DB_PREFIX") or f"ca_{re.sub(r'[^a-z0-9]', '_', module.lower())[:30]}"
+    db = f"{prefix}_{uuid.uuid4().hex[:8]}"
     data_dir = os.path.join(workdir, f".odoo-data-{db}")
     cov_file = os.path.join(workdir, f".coverage-{db}")
     module_path = os.path.join(os.path.abspath(repo), module)

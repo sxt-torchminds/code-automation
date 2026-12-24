@@ -941,17 +941,172 @@ def t_cost_limit():
     check(mail and "USD 3.21" in strip(mail_html(mail[-1])), "no cost limit email with the amount")
 
 
+def close_run(run_id, **body):
+    """Asks CA – scheduler to check one run with n8n now, as a gate link does. Returns (HTTP status, its answer)."""
+    code, text = http("POST", f"{N8N}/webhook/{P}/admin/close-run", {"run_id": run_id, **body}, {"X-CA-Admin-Token": ADMIN_TOKEN}, timeout=120)
+    return code, json.loads(text or "{}")
+
+
+def look_for_stops(**body):
+    """The check of every 5 minutes, now."""
+    code, _ = http("POST", f"{N8N}/webhook/{P}/admin/stopped-runs", body, {"X-CA-Token": CA_TOKEN})
+    check(code == 200, f"the stopped runs webhook answered {code}")
+
+
+def stop_in_n8n(run_id):
+    api("POST", f"/executions/{run_row(run_id)['execution_id']}/stop")
+
+
+def one_closing(run_id, title="The run was stopped in n8n", status="stopped"):
+    """The run is closed with exactly one email to the submitter, one copy to the admins and one report. Returns its text."""
+    row = wait_for(run_id, status, timeout=90)
+    check(row["finished_at"] and not row["gate_token"] and not row["pending_gate"], f"{run_id}: the closed run still has an open gate")
+    mail_waiting(run_id, title, timeout=90)
+    mail_waiting(run_id, title, copies=True)
+    end = time.time() + 60
+    while run_row(run_id).get("closing"):
+        check(time.time() < end, f"{run_id}: the closing email was never marked as sent")
+        time.sleep(1)
+    time.sleep(3)                                                 # a second email would come now
+    mine, copies = mails(run_id, title), mails(run_id, title, copies=True)
+    check(len(mine) == 1 and len(copies) == 1, f"{run_id}: {len(mine)} closing emails and {len(copies)} copies")
+    check(to_of(mine[0]) == [f"requester@{TEST_DOMAIN}"] and to_of(copies[0]) == sorted(admins()), f"went to {to_of(mine[0])} and {to_of(copies[0])}")
+    check("<a " not in mail_html(copies[0]) and "http" not in strip(mail_html(copies[0])).replace("https://github.com", ""), "the admins' copy has a link")
+    name = f"{run_id} run report.html"
+    check([a["FileName"] for a in attachments(mine[0])] == [name] == [a["FileName"] for a in attachments(copies[0])], "not exactly one report")
+    check(sum(k[0] == "run finished" for k in kinds(run_id)) == 1, f"{run_id}: the end is logged more than once: {kinds(run_id)}")
+    text, report = strip(mail_html(mine[0])), strip(attachment_text(mine[0], name))
+    for part in (text, report):
+        check("undefined" not in part and "NaN" not in part and "[object" not in part, f"a value is missing in: {part[:600]}")
+    return text, report
+
+
 def t_stopped():
-    """A run stopped by hand in n8n: the next answer finds it, marks it stopped and logs it."""
-    run = start("sim-pass", "Stopped by hand")
-    row = wait_for(run, "waiting: Gate 1")
-    api("POST", f"/executions/{row['execution_id']}/stop")
+    """Stopped at a gate: the check finds it without anybody answering; the submitter gets one email with the report, the old
+    link says why, and no reminder goes out. A run that waits, however long, is left alone."""
+    run, waits = start("sim-pass", "Stopped at a gate"), start("sim-pass", "Slow but not stopped")
+    for r in (run, waits):
+        wait_for(r, "waiting: Gate 1")
+        decide(r, "gate1", {"decision": "Approve", "comment": "Go on."})
+        row = wait_for(r, "waiting: Gate 3")
+    _, link = decision_link(run, "gate3")
+    code, body = close_run(run)
+    check(code == 409 and body["state"] == "open", f"a waiting run: {code} {body}")
+    since = datetime.fromisoformat(run_row(run)["pending_since"].replace("Z", "+00:00"))
+    stop_in_n8n(run)
+    # a reminder is due for both; only the run that still waits gets one
+    http("POST", f"{N8N}/webhook/{P}/admin/reminders", {"as_of": (since + timedelta(hours=60)).isoformat()}, {"X-CA-Token": CA_TOKEN})
+    decision_link(waits, "gate3", reminder=True)
     time.sleep(3)
-    _, page = decide(run, "gate1", {"decision": "Approve", "comment": ""}, expect=409)
-    check("stopped in n8n" in page, strip(page)[:200])
-    row = wait_for(run, "stopped", timeout=60)
-    check(row["finished_at"] and not row["gate_token"], "stopped run still has an open gate")
-    check(any(k[0] == "run finished" and k[3] == "stopped" for k in kinds(run)), "stop not logged")
+    check(not mails(run, "] Reminder ·"), "a reminder for a stopped run")
+    look_for_stops()
+    text, report = one_closing(run)
+    check("stopped in n8n while it waited at Gate 3" in text and "somebody" not in text and "by hand" not in text, text[:600])
+    check("Nobody has to answer an earlier email" in text and "stay on GitHub as they are" in text, text[:900])
+    row = run_row(run)
+    check(row["branch"] == f"run/{run}" and row["branch"] in text and row["pr_url"] in text and row["pr_url"] in report, "branch or pull request missing")
+    check("USD 3.82" in text and "at least" not in text and row["cost_usd"] == 3.82, f"cost: {row['cost_usd']} / {text[:900]}")
+    check("Approved" in report and "Go on." in report and "Gate 2: automated checks" in report and "Stopped in n8n" in report, report[:900])
+    for method in ("GET", "POST"):
+        q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(link).query))
+        code, page = http(method, link if method == "GET" else link.split("?")[0], form=None if method == "GET" else {**q, "outcome": "Merged"})
+        check(code == 410 and "no longer waiting" in page and "stopped in n8n" in page and "<form" not in page, f"old link, {method}: {code} {strip(page)[:300]}")
+    # asked again and again: closed stays closed
+    check(close_run(run)[1]["state"] == "closed", "asked again")
+    look_for_stops()
+    time.sleep(8)
+    one_closing(run)
+    row = run_row(waits)
+    check(row["status"] == "waiting: Gate 3" and not row.get("closing") and not mails(waits, "stopped in n8n"), f"a waiting run was touched: {row['status']}")
+    close(waits)
+
+
+def t_stopped_answer():
+    """Opening the old link, answering it, and several checks at the same moment: one email, one copy, one report."""
+    opened, answered = start("sim-pass", "Stopped, link opened"), start("sim-pass", "Stopped, everybody at once")
+    for r in (opened, answered):
+        wait_for(r, "waiting: Gate 1")
+    links = {r: decision_link(r, "gate1")[1] for r in (opened, answered)}
+    stop_in_n8n(opened)
+    code, page = http("GET", links[opened])
+    check(code == 410 and "no longer waiting" in page and "stopped in n8n" in page, f"{code}: {strip(page)[:300]}")
+    one_closing(opened)
+    q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(links[answered]).query))
+    stop_in_n8n(answered)
+    with cf.ThreadPoolExecutor(8) as pool:
+        jobs = [pool.submit(http, "POST", links[answered].split("?")[0], form={**q, "decision": "Approve", "category": "Enhancement", "comment": ""}) for _ in range(2)]
+        jobs += [pool.submit(close_run, answered) for _ in range(4)] + [pool.submit(look_for_stops) for _ in range(2)]
+        got = [j.result() for j in jobs]
+    check(all(c == 410 and "no longer waiting" in page for c, page in got[:2]), f"answers: {[(c, strip(p)[:200]) for c, p in got[:2]]}")
+    check(all(c == 200 and b["state"] == "closed" for c, b in got[2:6]), f"checks: {got[2:6]}")
+    one_closing(answered)
+    check(not any(k[0] == "gate decided" for k in kinds(answered)), "the late answer was recorded")
+
+
+def t_stopped_stage():
+    """Stopped while a stage works, while one waits in the queue, and just after one ended: the runner ends its work, the
+    record gets what it cost, and a later stage of the run is refused."""
+    busy = start("sim-slow", "Stopped at work")
+    end = time.time() + 120
+    while runner_job(f"{busy}-analyse-1")["state"] != "running":
+        check(time.time() < end, "the stage never started")
+        time.sleep(1)
+    queued = start("sim-pass", "Stopped in the queue")
+    check(runner_job(f"{queued}-analyse-1")["state"] == "queued", "the second stage did not wait")
+    check(close_run(busy)[1]["state"] == "open", "a run at work was closed")
+    check(run_row(busy)["status"] == "analysing" and runner_job(f"{busy}-analyse-1")["state"] == "running", "a stage at work was stopped")
+    stop_in_n8n(queued)
+    look_for_stops()
+    text, _ = one_closing(queued)
+    check("still in the queue" in text and "cost nothing" in text and "USD 0.00" in text and "Nothing of this run is on GitHub" in text, text[:900])
+    check(runner_job(f"{queued}-analyse-1")["state"] == "stopped", "the queued stage was not removed")
+    check(runner_job(f"{busy}-analyse-1")["state"] == "running", "the stage of another run was stopped")
+    stop_in_n8n(busy)
+    t0 = time.time()
+    look_for_stops()
+    text, _ = one_closing(busy)
+    job = runner_job(f"{busy}-analyse-1")
+    check(job["state"] == "stopped" and time.time() - t0 < 60, f"the stage goes on: {job['state']}")
+    check("during the analyse stage" in text and "was at work and was stopped" in text, text[:900])
+    check(("stage result", "analyse", "", "stopped") in kinds(busy), f"not in the history: {kinds(busy)}")
+    refused = {**job["request"], "request_id": f"{busy}-analyse-2", "documents": [spec_doc()[0]]}
+    code = f"""import json, sys, urllib.request, urllib.error
+req = urllib.request.Request('http://127.0.0.1:8000/stage', data=sys.stdin.buffer.read(), headers={{'X-Runner-Token': open('/run/secrets/runner_token').read().strip(), 'Content-Type': 'application/json'}})
+try: print(urllib.request.urlopen(req).status)
+except urllib.error.HTTPError as e: print(e.code, e.read().decode())"""
+    out = subprocess.run(["docker", "exec", "-i", RUNNER_CONTAINER, "python3", "-c", code], input=json.dumps(refused), capture_output=True, text=True).stdout
+    check(out.startswith("409") and "was stopped in n8n" in out, f"a later stage: {out[:300]}")
+
+
+def t_stopped_not():
+    """What must stay open: a run started again with n8n's Retry, and a run n8n deleted. The deleted one is closed by an
+    admin, with the same single closing email; until then it is in the one daily email."""
+    lost, crashed = start("sim-pass", "Deleted in n8n"), start("sim-pass", "Deleted in n8n, too")
+    for r in (lost, crashed):
+        wait_for(r, "waiting: Gate 1")
+    _, link = decision_link(lost, "gate1")
+    check(close_run(lost, closed_by="admin@code-automation.test")[1]["state"] == "open", "an admin could close a waiting run")
+    for r in (lost, crashed):
+        stop_in_n8n(r)
+        api("DELETE", f"/executions/{run_row(r)['execution_id']}")
+    code, body = close_run(lost)
+    check(code == 409 and body["state"] == "lost" and "deleted" in body["message"], f"{code} {body}")
+    look_for_stops()
+    time.sleep(8)
+    check(run_row(lost)["status"] == "waiting: Gate 1", "a deleted execution was taken for a stopped one")
+    code, page = http("GET", link)
+    check(code == 410 and "no longer waiting" in page and "an admin closes the run" in page, f"{code} {strip(page)[:300]}")
+    code, body = close_run(lost, closed_by="admin@code-automation.test")
+    check(code == 200 and body["state"] == "closed", f"{code} {body}")
+    text, report = one_closing(lost, "The run was closed: n8n lost it", "closed by an admin")
+    check("n8n no longer has this run's execution (deleted)" in text and "admin@code-automation.test closed the run" in text, text[:700])
+    check("stopped in n8n" not in text and "Closed by an admin" in report, text[:700])
+    with cf.ThreadPoolExecutor(4) as pool:
+        states = [b["state"] for _, b in pool.map(lambda _: close_run(crashed, closed_by="admin@code-automation.test"), range(4))]
+    check(states == ["closed"] * 4, f"four admins at once: {states}")
+    one_closing(crashed, "The run was closed: n8n lost it", "closed by an admin")
+    check(close_run("R-20200101-1")[0] == 404, "an unknown run")
+    check(http("POST", f"{N8N}/webhook/{P}/admin/close-run", {"run_id": lost}, {"X-CA-Token": CA_TOKEN})[0] in (401, 403), "closed without the admin token")
 
 
 def t_large_spec():
@@ -1462,11 +1617,11 @@ def t_priority():
 SCENARIOS = {f.__name__[2:]: f for f in [t_form, t_clients, t_category, t_happy, t_questions_reject, t_gate1_reject,
                                          t_notes, t_build_loops, t_round_limit, t_gate2_fail, t_gate2_retry,
                                          t_secret_stop,
-                                         t_retry, t_slow, t_live_preflight, t_security, t_github, t_stopped,
+                                         t_retry, t_slow, t_live_preflight, t_security, t_github, t_stopped, t_stopped_answer, t_stopped_not, t_stopped_stage,
                                          t_github_missed, t_large_spec, t_reminders, t_priority, t_expiry, t_drive,
                                          t_cost_limit, t_oca_client, t_oca_gate1, t_oca_sync, t_odoo16]}
-ALONE = {"priority", "expiry", "clients", "drive", "cost_limit", "oca_client", "oca_gate1", "oca_sync", "odoo16"}
-# priority needs the runner to itself; expiry and drive change settings; clients and the OCA scenarios add clients,
+ALONE = {"stopped", "stopped_stage", "priority", "expiry", "clients", "drive", "cost_limit", "oca_client", "oca_gate1", "oca_sync", "odoo16"}
+# stopped counts reminders, which the reminders scenario sends to every open run; priority and stopped_stage need the runner to themselves; expiry and drive change settings; clients and the OCA scenarios add clients,
 # which republishes the intake workflow (webhooks blink), and oca_sync adds a client row the intake form does not list
 
 

@@ -30,7 +30,9 @@ The document also missed 13 points (section 2). Four of them matter more than mo
 
 **Update, 2026-12-24:** D and E are fixed too, with the two findings of the live test (`docs/test-report-2026-12-24.md`):
 the review and the retro now get the change requests of Gates 3 and 4, and Gate 3 shows the checks of the final commit. Improvement 1, the OCA lint, is built and
-tested on the laptop (section 3). So is improvement 4: the runner proves that the tests fail before the code is written. The rest is open.
+tested on the laptop (section 3). So is improvement 4: the runner proves that the tests fail before the code is written. A run stopped by hand in n8n,
+which the live test showed to end without an email or a report, now gets both, and its stage at work is ended (`n8n/README.md`, Stopping a run
+by hand); tested on the laptop with simulated runs and a scripted stand-in for Claude. The rest is open.
 
 ## 1. The order I recommend
 

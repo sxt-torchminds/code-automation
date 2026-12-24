@@ -10,8 +10,8 @@ end to end by a script. The n8n instance itself is the existing `n8n-compose` st
 | **CA – decision** | gate forms | The decision pages behind the gate emails; checks each answer and wakes the run |
 | **CA – GitHub events** | Workflow B | Gate 3 from GitHub: the GitHub App reports every client repo's pull request events to one signed address; merged, changes requested or closed wakes the run by itself |
 | **CA – clients** | client register | The Add a client and Change OCA repositories forms (admins) and the clients API: checks the GitHub App can reach the client's repos and that its OCA repositories exist for its Odoo version, registers the client, puts it on the intake form |
-| **CA – scheduler** | reminders, OCA library | Every 15 minutes: reminds people about gates waiting longer than `reminder_hours`. Every Monday at 03:00: updates the OCA library and emails the admins about any repository that needs attention |
-| **CA – error alert** | alerting | When any CA workflow crashes: closes the affected run in the record and emails the team |
+| **CA – scheduler** | reminders, stopped runs, OCA library | Every 15 minutes: reminds people about gates waiting longer than `reminder_hours`. Every Monday at 03:00: updates the OCA library and emails the admins about any repository that needs attention. Every 5 minutes: closes runs stopped in n8n, with the closing email and report. Every day at 08:00: one email about runs n8n lost. The form Close a lost run (admins) |
+| **CA – error alert** | alerting | When any CA workflow crashes: closes the affected run in the record and emails the team. A run stopped in n8n is closed as stopped, without an alert |
 | CA – ping | connection test | n8n to runner and back, no AI (`workflows/ca-ping.json`, imported by hand) |
 
 All names start with `CA – `, to keep them apart from the SAP UAT workflows on the same n8n.
@@ -22,8 +22,8 @@ The same design is generated in two layouts, which can run side by side on one n
 
 | | `split` (standard) | `single` (for comparison) |
 |---|---|---|
-| Workflows | the six above | **CA – all-in-one**: the same six parts as labelled sections of one canvas (122 nodes) |
-| Web addresses | `/form/ca-new-run`, `/form/ca-add-client`, `/form/ca-client-oca`, `/webhook/ca/...` | `/form/ca-all-new-run`, `/form/ca-all-add-client`, `/form/ca-all-client-oca`, `/webhook/ca-all/...` |
+| Workflows | the six above | **CA – all-in-one**: the same six parts as labelled sections of one canvas (about 300 nodes) |
+| Web addresses | `/form/ca-new-run`, `/form/ca-add-client`, `/form/ca-client-oca`, `/form/ca-close-run`, `/webhook/ca/...` | `/form/ca-all-new-run`, `/form/ca-all-add-client`, `/form/ca-all-client-oca`, `/form/ca-all-close-run`, `/webhook/ca-all/...` |
 | Error alert | a separate workflow, so it still works when a run workflow is broken | an Error Trigger inside the same workflow (n8n runs it when that workflow fails) |
 | Releasing a change | per part: a new reminder text does not touch running runs | everything at once, so not while any run waits at a gate |
 | Execution list | one kind of execution per list | runs, page views, GitHub events, clients added and the 15-minute checks in one list |
@@ -31,7 +31,7 @@ The same design is generated in two layouts, which can run side by side on one n
 | Tests | `python n8n/tests/run_tests.py` | `CA_LAYOUT=single python n8n/tests/run_tests.py` |
 
 Both use the same data tables. Each layout's decision pages and GitHub part work for any run (they act on the run's
-own resume address); each layout's reminders go only to its own runs. Adding a client in either layout puts it on both
+own resume address); each layout's reminders and its check for stopped runs cover only its own runs. Adding a client in either layout puts it on both
 layouts' intake forms. In both, every entry point (a run, a gate link, a GitHub event, a client added, the 15-minute
 check, a failure) starts its own execution: one canvas is not one execution. The GitHub App has one webhook address:
 point it at the split layout's (`/webhook/ca/github`).
@@ -120,8 +120,7 @@ result of an earlier attempt is recognised and ignored.
   problems listed and the person's input kept.
 - Only CA – decision and CA – GitHub events hold the `Gate decision` credential that the run's Wait node checks, so
   neither a forwarded email nor the resume URL alone can wake a run.
-- If a run was stopped by hand in n8n, the next answer finds that out, tells the person, and marks the run
-  `stopped` in the record with an event.
+- If a run was stopped in n8n, its links show "no longer waiting" and close the run ("Stopping a run by hand").
 
 ## Who gets which email
 
@@ -135,6 +134,8 @@ The person who submits a run decides everything about it. The admins (`admin_ema
 | Retry (a stage failed) | **Decides** | Copy |
 | Gate 2 failed: try again or stop | **Decides** | Copy |
 | Reminder | Yes, with the link | Copy |
+| Run stopped in n8n, or closed by an admin (with the run report) | Yes | Copy |
+| Runs n8n lost, or n8n cannot be asked (once a day) | | Yes |
 | Workflow error (the run is closed) | What happened, and to start a new run | Own alert, with the link to the execution |
 | Client added or deactivated, OCA repositories changed | Yes | Yes |
 | Weekly OCA library problems | | Yes |
@@ -164,7 +165,7 @@ The person who submits a run decides everything about it. The admins (`admin_ema
 
 `ca_runs` holds the status, stage, rounds, one column per gate (every decision, oldest first, with who, when and the
 comment, and at Gate 1 the draft version it judged), the Gate 2 checks (of the final commit, with the reviewer's fixes), branch, commit, pull request, files changed, the client's OCA repositories and the OCA modules the change depends on (`oca_repos`, `oca_dependencies`), agent session, cost (total, per stage, the run's limit), agent minutes, the open gate, the run's Google Drive folder, and links to the n8n
-execution. Together with `ca_run_events` it gives the framework's metrics: approvals at first submission, rounds,
+execution. `closing` is filled only while a stopped run is being closed. Together with `ca_run_events` it gives the framework's metrics: approvals at first submission, rounds,
 time to decision, UAT defects, cost per run, lessons kept.
 
 **How long n8n keeps the documents.** A run's execution holds the uploaded documents. n8n deletes finished executions by
@@ -476,16 +477,16 @@ middle of a run.
 ## Testing
 
 ```
-python n8n/tests/run_tests.py                       # all scenarios, about 10 minutes
+python n8n/tests/run_tests.py                       # all scenarios, about 35 minutes
 python n8n/tests/run_tests.py happy github           # some of them
 ```
 
 Each scenario starts a real run through the Intake API, reads the real emails in Mailpit, opens and submits the real
 decision pages, sends GitHub webhook deliveries signed with the app's webhook secret (as GitHub does) and checks the
-record through the n8n API. `python n8n/tests/run_tests_extra.py` (about 20 minutes) covers the rarer paths: a merge that is not
+record through the n8n API. `python n8n/tests/run_tests_extra.py` (about 55 minutes) covers the rarer paths: a merge that is not
 verified, by all three ways it is learned (record, log, Gate 4 page, admin email), and one that cannot be checked at that moment; who
 gets which email, every expiry, results the simulation cannot give, size limits, a stage waiting in the runner's queue,
-and n8n waking a run too early (below). Run one suite at a time. The runner has its own tests (runner README, Tests).
+n8n waking a run too early (below), and stopped runs: n8n's Retry, a stage that had just ended, a runner that does not answer, a mail server that is away, the daily email about lost runs and a refused API key. Run one suite at a time. The runner has its own tests (runner README, Tests).
 
 The agent's Markdown (spec drafts, findings, release notes) is turned into HTML by one file, `n8n/markdown.js`, which
 `build_workflows.py` puts into the nodes that need it: one parser, with one style for pages and emails and one for
@@ -517,7 +518,10 @@ node n8n/tests/test_markdown.js [file.md ...]
 | `github_missed` | Missed deliveries (the merge check of the extra scenario `merge_not_verified` covers unapproved merges): a gate opened moments ago and an open pull request are left alone; a change request found on GitHub (with its line comment) decides Gate 3, recorded as found by the check and logged as caught up; the merge is then found at once with Check GitHub now |
 | `cost_limit` | The limit reached before review opens the Cost limit gate (review not sent); a limit at or below the amount spent, or none, is refused; Continue goes on with the new limit (logged, the comment reaches the agent); Stop ends as `failed: cost limit` with an email; reached when a person asks for another build after a failed Gate 2, Continue sends that build with what failed |
 | `github` | The Gate 3 page offers no hand-made outcome, and a Merged posted to it anyway is refused while the pull request is open; GitHub's ping answered; unsigned, wrongly signed and malformed deliveries refused (401); events from other repos, other branches, unknown runs and approvals ignored and logged; changes requested (with the review's line comments, simulated) and merge wake the run; a late event is ignored |
-| `stopped` | A run stopped in n8n is detected by the next answer and marked stopped |
+| `stopped` | Stopped at Gate 3: closed by the check with nobody answering; one email, one copy, one report with cost, branch and pull request; no reminder; old links show "no longer waiting"; a run that waits is left alone |
+| `stopped_answer` | The old link opened, and two answers with six checks at the same moment: still one email, one copy, one report |
+| `stopped_not` | Runs whose execution was deleted stay open until an admin closes them, four at once included; a waiting run cannot be closed that way; the admin token is required |
+| `stopped_stage` | Stopped while a stage works and while one waits in the queue: the runner ends them, not the stage of another run; a later stage is refused. Needs the runner to itself |
 | `large_spec` | A 240 KB technical spec draft renders in the email and on the page |
 | `reminders` | One reminder after `reminder_hours`, at most one a day, logged, link works |
 | `priority` | With the runner busy, a high-priority stage that arrived later starts before a waiting low-priority one |
@@ -538,8 +542,46 @@ CA – error alert after a real crash.
 
 ## Stopping a run by hand
 
-Stop it in n8n (Executions > Stop). The record is corrected the next time someone uses the run's link; to correct it
-at once, set `status` to `stopped`, `finished_at`, and clear `pending_gate` and `gate_token` in `ca_runs`.
+Stop it in n8n: Executions > the run's execution > **Stop**. Nothing else is needed, at a gate or while a stage works.
+Nobody has to answer an old email first. Within 5 minutes CA – scheduler finds it and closes the run; opening or
+answering an old gate link does the same at once.
+
+| What | After the stop |
+|---|---|
+| The run | Status `stopped`. One email to the submitter with the run report, one link-free copy to the admins |
+| Reminders | None: before each reminder n8n is asked whether the run still waits |
+| Old gate links | "This run is no longer waiting for a decision" (HTTP 410); an answer changes nothing |
+| A stage at work or in the queue | The runner ends it, with its Claude process and its Gate 2 check, and refuses every later stage of the run |
+| Cost | Finished stages count in full. The cost of a call that was cut off is not known: the email says "at least USD x" and that the stopped stage is not included |
+| Branch and pull request | Stay as they are, linked in the email. Close the pull request on GitHub if it is not needed |
+
+**When a run is closed.** Only when n8n itself reports the execution as `canceled`. A run that is waiting, working or slow
+is never closed, however long it takes. The email and the record say "stopped in n8n", not that a person did it, because
+n8n does not tell: it reports `canceled` also for an execution that hit n8n's own time limit (`EXECUTIONS_TIMEOUT`, or the
+workflow's *Timeout* setting; measured on 2.48.4) and for one that was at work while n8n shut down. The CA workflows set no time limit.
+Look for `EXECUTIONS_TIMEOUT` on the server: it counts from the start of the run, days at the gates included.
+
+**Do not use Retry on a stopped run; start a new one.** A Retry made before the check has closed the run goes on
+in a new execution, and the run stays open. After the closing, the runner refuses its stages.
+
+**The runner does not answer.** The run stays open and the check tries again every 5 minutes. After an hour it closes the run and
+the email says that the stage could not be stopped.
+
+**The mail server does not answer.** The run is closed; the next check sends the email. If n8n crashes between sending the
+email and noting that it was sent, it can go out a second time.
+
+### A run n8n lost
+
+When the execution was deleted, or crashed without an error alert, n8n cannot confirm a stop, so the run is not closed by itself. Once a day, at
+08:00, the admins get **one** email that lists all such runs, each with a link to the form **Close a lost run**
+(`/form/ca-close-run`; n8n login of an admin, company email). The form asks n8n once more. It closes only a run whose execution is
+really gone, never one that waits or works. The closing is the same: one email, one copy, one report, status `closed by an admin`.
+
+If n8n does not answer or refuses the API key, the daily email says that and what to do, instead of listing every run.
+
+For scripts: `POST /webhook/ca/admin/close-run` with `X-CA-Admin-Token` and `{"run_id": "...", "closed_by": "..."}`
+(without `closed_by`: the check of one run, now). The answer has `state`: `closed`, `open`, `lost`, `stopping`,
+`unknown`, `not found` or `other layout`.
 
 ## Changing a workflow
 

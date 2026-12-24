@@ -1994,6 +1994,16 @@
               "keyName": "run_id",
               "condition": "eq",
               "keyValue": "={{ $('New run').first().json.run_id }}"
+            },
+            {
+              "keyName": "status",
+              "condition": "neq",
+              "keyValue": "stopped"
+            },
+            {
+              "keyName": "status",
+              "condition": "neq",
+              "keyValue": "closed by an admin"
             }
           ]
         },
@@ -3403,6 +3413,16 @@
               "keyName": "run_id",
               "condition": "eq",
               "keyValue": "={{ $('New run').first().json.run_id }}"
+            },
+            {
+              "keyName": "status",
+              "condition": "neq",
+              "keyValue": "stopped"
+            },
+            {
+              "keyName": "status",
+              "condition": "neq",
+              "keyValue": "closed by an admin"
             }
           ]
         },

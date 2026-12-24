@@ -18,7 +18,7 @@ import subprocess
 import sys
 import time
 import urllib.parse
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import run_tests as t
 from run_tests import Fail, check, close, decide, decision_link, github, http, kinds, mail_html, mails, pr_payload, \
@@ -569,10 +569,201 @@ def t_early_timer():
     check(sum(held) and sum(passed), f"n8n woke no run early (gates {held}, stages {passed}), so nothing was tested")
 
 
+def docker(*args):
+    r = subprocess.run(["docker", *args], capture_output=True, text=True)
+    check(r.returncode == 0, f"docker {args[0]}: {r.stderr.strip()[:200]}")
+    return r.stdout.strip()
+
+
+def set_run(run_id, **values):
+    t.api("PATCH", f"/data-tables/{t.table_id('ca_runs')}/rows/update", {
+        "filter": {"type": "and", "filters": [{"columnName": "run_id", "condition": "eq", "value": run_id}]}, "data": values})
+
+
+def later(minutes):
+    return (datetime.now(timezone.utc) + timedelta(minutes=minutes)).isoformat()
+
+
+def t_stop_retry():
+    """n8n's Retry goes on with a stopped run in a new execution: it stays open. When that one is stopped too, it closes."""
+    run = start("sim-pass", "Stopped, then Retry")
+    wait_for(run, "waiting: Gate 1")
+    first = run_row(run)["execution_id"]
+    t.stop_in_n8n(run)
+    t.api("POST", f"/executions/{first}/retry", {})
+    again = lambda: [e["id"] for e in t.api("GET", "/executions", query={"workflowId": t.CODE_RUN_WF, "status": "waiting", "limit": 250})["data"]
+                     if str(e.get("retryOf") or "") == str(first)]
+    wait_until(again, "n8n's Retry did not wait at the gate again")
+    code, body = t.close_run(run)
+    check(code == 409 and body["state"] == "open" and "Retry" in body["message"], f"{code} {body}")
+    t.look_for_stops()
+    time.sleep(10)
+    check(run_row(run)["status"] == "waiting: Gate 1" and not mails(run, "stopped in n8n"), "a run started again with Retry was closed")
+    for e in again():
+        t.api("POST", f"/executions/{e}/stop")
+    t.look_for_stops()
+    t.one_closing(run)
+
+
+def t_stop_just_ended():
+    """The stage ended after n8n stopped the run: nobody took its result, so its cost is added from the runner."""
+    front = start("sim-slow", "In front")                     # keeps the runner busy until the run behind it is stopped in n8n
+    wait_until(lambda: t.runner_job(f"{front}-analyse-1")["state"] == "running", "the stage in front never started",
+               timeout=360)                                    # an earlier scenario may have left slow stages in the queue
+    run = start("sim-pass", "Stopped as the stage ended")
+    check(t.runner_job(f"{run}-analyse-1")["state"] == "queued", "the stage did not wait")
+    t.stop_in_n8n(run)
+    t.stop_in_n8n(front)
+    check(t.close_run(front)[1]["state"] == "closed", "the run in front was not closed")
+    wait_until(lambda: t.runner_job(f"{run}-analyse-1")["state"] == "undeliverable", "n8n took the result of a stopped run")
+    check(run_row(run)["cost_usd"] == 0, "the cost was there already")
+    t.look_for_stops()
+    text, report = t.one_closing(run)
+    check("analyse stage had just ended (done)" in text and "USD 0.84" in text and "at least" not in text, text[:900])
+    row = run_row(run)
+    check(row["cost_usd"] == 0.84 and row["cost_by_stage"] == "analyse 0.84" and "USD 0.84" in report, f"{row['cost_usd']} {row['cost_by_stage']}")
+    t.one_closing(front)
+
+
+def t_stop_silent_runner():
+    """Stopped while n8n is talking to a runner that does not answer. It is no workflow error, so no alert goes out. The run
+    closes once the runner has ended its stage, or after an hour without an answer, saying so."""
+    alerts = lambda: [m for m in json.loads(http("GET", f"{t.MAILPIT}/api/v1/search?" + urllib.parse.urlencode(
+        {"query": 'subject:"Workflow failed"', "limit": 200}))[1])["messages"]]
+    before = len(alerts())
+    waits = start("sim-pass", "Silent runner for an hour")
+    wait_for(waits, "waiting: Gate 1")
+    _, link = decision_link(waits, "gate1")
+    docker("pause", t.RUNNER_CONTAINER)
+    try:
+        run = start("sim-slow", "Stopped while sending")
+        wait_until(lambda: run_row(run) and t.api("GET", f"/executions/{run_row(run)['execution_id']}")["status"] == "running", "not sending")
+        time.sleep(3)
+        t.stop_in_n8n(run)
+        t.stop_in_n8n(waits)
+        code, body = t.close_run(waits)
+        check(code == 202 and body["state"] == "stopping", f"{code} {body}")
+        row = run_row(waits)
+        check(not row["finished_at"] and not mails(waits, "stopped in n8n"), "closed before the runner confirmed it")
+        code, page = http("GET", link, timeout=120)
+        check(code == 410 and "no longer waiting" in page, f"the link meanwhile: {code} {strip(page)[:200]}")
+        code, body = t.close_run(waits, as_of=later(61))
+        check(code == 200 and body["state"] == "closed", f"after an hour: {code} {body}")
+        text, _ = t.one_closing(waits)
+        check("did not answer for an hour" in text and "admin should look at the runner" in text and "may still cost" not in text, text[:900])
+    finally:
+        docker("unpause", t.RUNNER_CONTAINER)
+    time.sleep(5)                                              # the request n8n was sending may still arrive at the runner
+    t.look_for_stops()
+    t.one_closing(run)
+    wait_until(lambda: not any(j["state"] in ("queued", "running") for j in jobs_of(run)), "the runner still works for a stopped run")
+    new = [m["Subject"] for m in alerts()[:len(alerts()) - before] if run in m["Subject"] or waits in m["Subject"]]
+    check(not new, f"a stopped run was reported as a workflow error: {new}")
+    check(sum(k[0] == "run finished" for k in kinds(run)) == 1, f"closed twice: {kinds(run)}")
+
+
+def jobs_of(run_id):
+    out = docker("exec", t.RUNNER_CONTAINER, "sh", "-c", f"cat /work/jobs/{run_id}-*.json 2>/dev/null | python3 -c \"import json,sys; d=json.JSONDecoder(); s=sys.stdin.read(); r=[]; i=0\nwhile i<len(s):\n o,i=d.raw_decode(s,i); r.append({{'state':o['state']}})\nprint(json.dumps(r))\"")
+    return json.loads(out)
+
+
+def t_stop_mail_fails():
+    """The mail server is away: the run is closed, and the next check sends the email, once. A check that died while sending is
+    taken over after 15 minutes, not before."""
+    run, died = start("sim-pass", "Mail server away"), start("sim-pass", "Check died while sending")
+    for r in (run, died):
+        wait_for(r, "waiting: Gate 1")
+        t.stop_in_n8n(r)
+    network = "code-runner"
+    docker("network", "disconnect", network, "code-automation-mailpit-1")
+    try:
+        check(t.close_run(run)[1]["state"] == "closed", "not closed")
+        wait_until(lambda: json.loads(run_row(run)["closing"] or "{}").get("tried"), "the failed email was not noted", timeout=150)
+    finally:
+        docker("network", "connect", "--alias", "mailpit", network, "code-automation-mailpit-1")
+    check(run_row(run)["status"] == "stopped" and not mails(run, "stopped in n8n"), "the mail server was not away")
+    t.look_for_stops()
+    t.one_closing(run)
+    check(t.close_run(died)[1]["state"] == "closed", "not closed")
+    t.one_closing(died)
+    state = {"state": "sending", "kind": "stopped", "where": "while it waited at Gate 1", "was": "waiting: Gate 1", "notes": [], "at": later(0),
+             "cost_open": True}                                 # as when Claude was cut off: what that call cost is not known
+    set_run(died, closing=json.dumps(state))
+    check("being sent" in t.close_run(died)[1]["message"], "a check took over an email that is being sent")
+    time.sleep(8)
+    check(len(mails(died, "stopped in n8n")) == 1, "sent although another check was sending")
+    set_run(died, closing=json.dumps({**state, "at": later(-20)}))
+    t.look_for_stops()
+    wait_until(lambda: len(mails(died, "stopped in n8n")) == 2 and not run_row(died)["closing"], "nobody took over")
+    text = strip(mail_html(mails(died, "stopped in n8n")[-1]))
+    check(text.count("at least USD 0.84") == 2 and "what the stopped stage still cost is not included" in text, f"an unknown cost: {text[:1200]}")
+
+
+def t_stop_daily_email():
+    """Once a day one email for all runs n8n lost, however many; when n8n refuses the API key it says that instead."""
+    found = lambda: [m for m in json.loads(http("GET", f"{t.MAILPIT}/api/v1/search?" + urllib.parse.urlencode(
+        {"query": 'subject:"[Open runs]"', "limit": 200}))[1])["messages"]]
+
+    def summary():
+        seen = {m["ID"] for m in found()}
+        t.look_for_stops(summary=True)
+        end = time.time() + 40
+        while time.time() < end and not [m for m in found() if m["ID"] not in seen]:
+            time.sleep(2)
+        time.sleep(4)
+        new = [m for m in found() if m["ID"] not in seen]
+        check(len(new) == 1 and t.to_of(new[0]) == sorted(t.admins()), f"{len(new)} emails")
+        return mail_html(new[0])
+
+    one, two = start("sim-pass", "Lost: one"), start("sim-pass", "Lost: two")
+    for r in (one, two):
+        wait_for(r, "waiting: Gate 1")
+        t.stop_in_n8n(r)
+        t.api("DELETE", f"/executions/{run_row(r)['execution_id']}")
+    print("       stop_daily_email: waits 5 minutes (a run that just changed is not listed yet)", flush=True)
+    time.sleep(310)
+    seen = len(found())
+    t.look_for_stops()                                         # every 5 minutes: no email
+    time.sleep(10)
+    check(len(found()) == seen, "the check of every 5 minutes sent the daily email")
+    body = summary()
+    text = strip(body)
+    form = {"split": "ca-close-run", "single": "ca-all-close-run"}[t.LAYOUT]
+    for r in (one, two):
+        check(r in text and f"/form/{form}?run_id={r}" in body, f"{r} is not in the email with its form: {text[:600]}")
+    check("deleted" in text and "Close a lost run" in text, text[:600])
+    # the form itself is for people signed in to n8n
+    code, page = http("GET", f"{t.N8N}/form/{form}?run_id={one}")
+    check(one not in page or "signin" in page.lower() or code in (401, 403), f"the form is open to anyone: {code}")
+    try:
+        set_api_key("wrong-key")
+        text = strip(summary())
+        check("n8n refuses the API key (HTTP 401)" in text and one not in text and two not in text and "What to do" in text, text[:700])
+        code, body = t.close_run(one, closed_by="admin@code-automation.test")
+        check(code == 503 and body["state"] == "unknown" and "refuses the API key" in body["message"], f"{code} {body}")
+        check(run_row(one)["status"] == "waiting: Gate 1", "a run was closed although n8n could not be asked")
+        # gate links and reminders work as before while n8n cannot be asked
+        ok = start("sim-pass", "Gate while the key is refused")
+        wait_for(ok, "waiting: Gate 1")
+        close(ok)
+    finally:
+        set_api_key(t.API_KEY)
+    for r in (one, two):
+        check(t.close_run(r, closed_by="admin@code-automation.test")[1]["state"] == "closed", "not closed")
+        t.one_closing(r, "The run was closed: n8n lost it", "closed by an admin")
+
+
+def set_api_key(value):
+    """The key in n8n's credential "n8n API" (deploy.py writes it from secrets/n8n_api_key)."""
+    t.api("PATCH", "/credentials/caN8nApiKey00001", {"data": {"name": "X-N8N-API-KEY", "value": value}})
+
+
 SCENARIOS = {f.__name__[2:]: f for f in [t_recipients, t_queue, t_early_timer, t_build_round_limit, t_github_closed, t_merge_not_verified,
                                          t_intake_checks, t_double_click,
-                                         t_gate4_off_no_limit, t_expiries, t_contract_refused, t_delivered]}
-ALONE = {"queue", "early_timer", "gate4_off_no_limit", "expiries", "contract_refused", "delivered"}   # change settings or clients, or fill the runner
+                                         t_gate4_off_no_limit, t_expiries, t_contract_refused, t_delivered,
+                                         t_stop_retry, t_stop_just_ended, t_stop_silent_runner, t_stop_mail_fails, t_stop_daily_email]}
+ALONE = {"queue", "early_timer", "gate4_off_no_limit", "expiries", "contract_refused", "delivered", "stop_just_ended", "stop_silent_runner", "stop_mail_fails",
+         "stop_daily_email"}   # change settings or clients, or fill the runner
 
 
 def main():

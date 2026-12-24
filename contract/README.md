@@ -19,6 +19,8 @@ that would break it is replaced by `failed` / `invalid_output`.
   repositories the app is installed on, with a token limited to the repositories a stage needs.
 - `request_id` is unique per attempt of a stage. Sending it again never starts a second job, so n8n may retry safely.
   A new attempt of the same stage (after `failed` or `needs_input`) gets a new `request_id`, same `run_id`.
+- A run can be stopped for good (`POST /runs/<run_id>/stop`, `runner/README.md`). Its work ends without a result to n8n, and every later
+  stage of it is refused (`409`).
 - `contract_version` changes only for a breaking change. Adding an optional field is not breaking.
 
 ## Stages and what n8n puts in `input`

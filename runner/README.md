@@ -24,6 +24,7 @@ n8n calls it over HTTP inside Docker (`http://runner:8000`); no port is publishe
 | `POST /selftest` | yes | Checks Claude, the GitHub App (accepted by GitHub, where it is installed), the egress allowlist, each version's Gate 2 sandbox (`gate2_sandbox`: healthy and isolated) and Odoo source (`odoo_versions`), the test database, the stage settings, the secret scanner (`secret_scan`: it must find a made-up token), and the library per version (`oca_refs`, with Enterprise: held, not configured, or its problem) |
 | `POST /stage` | yes | Starts a stage job (`contract/request.schema.json`). Answers `202` at once |
 | `GET /jobs/<request_id>` | yes | State and result of one job, for troubleshooting |
+| `POST /runs/<run_id>/stop` | yes | Stops a run for good: its queued stages never start, its running stage ends with everything it started (Claude, git, the Gate 2 check), and every later stage is refused (`409`). Waits up to 30 s for the stage to end. `200 {run_id, stopped_at, working, jobs}`: which stages were at work, and per job state, cost (`cost_complete: false` when the cost of a cut-off call is unknown), branch and pull request. Safe to repeat. `400` bad ID; `500` the stop could not be saved. Used by CA – scheduler |
 | `POST /clients/check` | yes | `{code_repo, memory_repo, default_branch, oca_repos?, version?, edition?}`: can the app reach both repos with the permissions runs need, is the branch there, does each OCA repository exist with a branch for the client's version (default `20.0`)? For an Enterprise client also `enterprise: {present, commit, problem}` (information, never a refusal). `200 {ok, problems, …, oca_repos}`; `503` when the app is not set up. Used by CA – clients |
 | `POST /refs/check` | yes | `{repos, version?, simulate?}`: does each OCA repository exist on GitHub with a branch for that Odoo version (default `20.0`; `400` for one the runner does not support)? `200 {ok, problems, repos}`. Used by CA – clients (Change OCA repositories) |
 | `POST /refs/sync` | yes | `{repos, version?, all?, wait?, prune?, enterprise?, simulate?}`: that version's OCA library (default `20.0`) fetches or updates these repositories, and with `enterprise: true` that version's Odoo Enterprise (`all`: and every one it holds; `prune`: the list is complete, forget problems of others). `wait: false` answers `202` at once. `200` the report `{synced: {repo: {commit, changed, modules}}, problems: {repo: reason}, python_packages}`; `503` when the library service cannot be reached. Used by CA – clients, CA – code run (Gate 1) and CA – scheduler (weekly) |
@@ -36,7 +37,7 @@ Token = header `X-Runner-Token` with the value of `secrets/runner_token`.
 
 The body may be up to 40 MB (specification documents travel base64 in `analyse` requests, at most 10 MB each).
 Answers of `POST /stage`: `202` accepted (also for a repeated `request_id`, with `"duplicate": true`, and no second job),
-`400` the request breaks the contract (the reasons are listed), `401` wrong token, `501` unknown stage,
+`400` the request breaks the contract (the reasons are listed), `401` wrong token, `409` the run was stopped, `501` unknown stage,
 `503` queue full or runner stopping (try again later).
 
 ## A stage job, start to end
@@ -77,6 +78,7 @@ pretend GitHub (Tests, below).
 | Jobs still waiting in the queue during a restart | Started again after the restart | the normal result |
 | n8n unreachable when the result is ready | Retried after 5 s, 15 s, 1 min and 5 min; at the next start-up if the runner restarted meanwhile | the result, late |
 | n8n refuses the result (execution stopped, or its wait limit passed) | Not retried; logged as `callback_gave_up`; the result stays readable at `GET /jobs/<id>` | nothing |
+| The run is stopped in n8n | The stop is saved in `/work/jobs/stopped/<run_id>.json` before anything else, so it also counts after a restart. It is checked before every program a stage starts, every push, every call to GitHub and every new try. What was already on GitHub stays | nothing; the answer of `POST /runs/<run_id>/stop` |
 | The connection to GitHub is lost during a stage, or GitHub answers with a server error (5xx) | The call, or the git command, is tried again after 2, 10 and 30 seconds (`GITHUB_RETRY_DELAYS`; git also gives up on a connection that is silent for 2 minutes). A refusal (no permission, no such branch) is never tried again, and a pull request is never opened twice | nothing, when a further try works; else `failed`, `retryable: true`, with the agent's cost if it had finished |
 | The same request is sent twice (n8n retry) | Only one job runs | one result |
 
@@ -189,7 +191,8 @@ Installing a module runs code the agent wrote, so the checks run in the **Gate 2
 (service `odoo-check`, same image, for 20.0; `odoo-check-16`, the official 16.0 image, for 16.0). Each has no secret but
 the test database's password, no internet, a read-only file system and **no access to any run's workspace**: `check.py`
 sends it a copy of the client's repository (without `.git` and without links that lead out of it), the module as it is on
-the base branch, the spec and the OCA list, and gets the results and the log back. A sandbox checks one build at a time; afterwards every process that is
+the base branch, the spec and the OCA list, and gets the results and the log back. A sandbox checks one build at a time. When the caller leaves (its run was stopped, or its time was up), a waiting check gives up its turn and a running
+one ends within seconds, its test database included; another run's check is never touched. After every check, every process that is
 left is ended and every folder it could write to is emptied, so nothing passes from one client's check to the next.
 What changed outside the module, and whether it holds a secret, is judged with Git in the runner, never by the sandbox. The self-test fails when a
 sandbox is not isolated like this. The agent and the runner call it through the same script (`ODOO_CHECK_URL`, or `ODOO_CHECK_URL_16` for a 16.0 client). Gate 2 reports which Odoo it ran on
@@ -351,6 +354,11 @@ The cleanup of old client data, in a temporary folder (under a second):
     docker cp runner/tests/test_cleanup.py code-automation-runner-1:/tmp/test_cleanup.py
     docker exec -e RUNNER_DIR=/runner code-automation-runner-1 python3 /tmp/test_cleanup.py
 
+Stopping a run, with real processes and the runner's own web service, in a throwaway container (under a minute). What a stop does between
+the steps of a real stage and to a Gate 2 check is in the stages' tests (`StopRun`, `Sandbox.test_a_check_nobody_waits_for_is_ended`):
+
+    docker run --rm --init --network none --entrypoint python3 -e RUNNER_DIR=/runner -v "$PWD/runner/tests:/t:ro" code-automation/runner:dev /t/test_stop.py
+
 The lint, with the real tools, once per Odoo version (under a minute each; no running stack needed):
 
     docker run --rm --network none --entrypoint python3 -e RUNNER_DIR=/runner -v "$PWD/runner/tests:/t:ro" code-automation/runner:dev /t/test_lint.py
@@ -376,5 +384,6 @@ One JSON line per event: `docker compose logs runner`. Events: `started`, `job_a
 `job_finished`, `callback_sent`, `callback_retry`, `callback_gave_up`, `job_interrupted`, `job_requeued`,
 `stopping`, `stopped`, `selftest`, `client_checked`, `github_retry` (a lost connection, tried again), `agent_started`,
 `agent_finished` (cost, turns), `tests_proven` and `tests_not_proven` (the tests step of a build),
-`workspace_deleted`, `secret_found` (where; nothing was pushed), `secret_removed` (from a text). Secret values are never logged. The sandbox logs `check_started`, `check_finished` and
-`check_refused`: `docker compose logs odoo-check`.
+`run_stopped`, `job_stopped`, `stage_refused` (a stage of a stopped run), `stop_not_saved`, `stop_file_unreadable`,
+`workspace_deleted`, `secret_found` (where; nothing was pushed), `secret_removed` (from a text). Secret values are never logged. The sandbox logs `check_started`, `check_finished`,
+`check_refused`, and for a caller that left `check_dropped` (it was waiting), `check_ended` (it was running) and `database_dropped`: `docker compose logs odoo-check`.

@@ -12,6 +12,7 @@ the job file keeps only their metadata.
   POST /selftest        checks Claude, the GitHub App and the egress allowlist
   POST /stage           starts a stage job (contract/request.schema.json); answers 202 at once
   GET  /jobs/<id>       state and result of one job (for troubleshooting)
+  POST /runs/<id>/stop  the run was stopped in n8n: end its work here, for good (CA – scheduler, closing a stopped run)
   POST /clients/check   can the GitHub App reach a new client's code and memory repos? (CA – clients)
   POST /github/verify   is a GitHub webhook delivery signed with the app's webhook secret? (CA – GitHub events)
   POST /github/review-comments, /github/pr-status   read a pull request's review comments / state (CA – GitHub events)
@@ -34,6 +35,9 @@ Safety nets:
   - Restart or crash: a stage that was running is reported as failed/interrupted (on shutdown, or at
     the next start after a crash); queued jobs are started again; undelivered results are sent again.
   - Sending the same request_id twice never starts a second job.
+  - A stopped run stays stopped: the stop is a file of its own (/work/jobs/stopped/<run_id>.json), so it survives a restart.
+    Its queued stage never starts, its running one is ended (its processes and its Gate 2 check too) and asks before every
+    step, push and pull request call; later stages of the run are refused.
 
 Self-test from the command line (inside the container, so no token is needed):
   docker compose exec runner python3 /runner/app.py selftest
@@ -94,6 +98,7 @@ JOB_RETENTION_DAYS = int(os.environ.get("JOB_RETENTION_DAYS", "30"))   # job fil
 CLAUDE_SESSIONS = os.path.join(os.path.expanduser("~"), ".claude", "projects")
 DELETED = ".deleted-"                                                       # a folder on its way out (see prune)
 RUN_FOLDER = re.compile(r"^R-\d{8}-\d{1,6}$")
+RUN_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\Z")                  # as in contract/request.schema.json
 
 CONTRACT_VERSION = "1"
 MAX_BODY_BYTES = 60_000_000                    # 4 spec documents of 10 MB, base64-encoded (a third more), with room to spare
@@ -289,13 +294,16 @@ def app_jwt():
     return f"{head}.{body}.{b64url(signature)}"
 
 
-def github(method, path, auth, body=None, timeout=30, delays=()):
+def github(method, path, auth, body=None, timeout=30, delays=(), before=None):
     """One GitHub REST call. Returns (status, parsed JSON). Network trouble raises GitHubError.
 
     delays: seconds to wait before each further try after a lost connection or a GitHub server error (HTTP 5xx); when
     the last try fails too, GitHubError. GitHub's refusals (4xx) are answers, never tried again. The stages pass
-    GITHUB_RETRY_DELAYS; the endpoints n8n waits for ask once, to answer within its time limit (30 seconds)."""
+    GITHUB_RETRY_DELAYS; the endpoints n8n waits for ask once, to answer within its time limit (30 seconds).
+    before: called before every try (the stages: raises StageStopped once the run was stopped)."""
     for tried, delay in enumerate((*delays, None), start=1):
+        if before:
+            before()
         try:
             status, data = github_once(method, path, auth, body, timeout)
             if status < 500 or not delays:
@@ -1034,6 +1042,7 @@ def selftest():
 # Job file /work/jobs/<request_id>.json:  {"request": {...}, "state": ..., "result": {...} or null, ...}
 # state:  queued -> running -> finished -> delivered
 #                                       -> undeliverable   (n8n refused it, or stayed unreachable)
+#         stopped: the run was stopped in n8n; the result (if any) is kept, and nobody is called back
 
 LOCK = threading.RLock()        # guards JOBS, RUNNING and every job file write
 JOBS = {}                       # request_id -> job (all jobs not yet delivered, plus recent ones)
@@ -1041,7 +1050,10 @@ RUNNING = {}                    # request_id -> subprocess.Popen of the stage's 
 WAITING = []                    # request_ids of queued jobs; a worker takes the best one (see next_job)
 WAITING_CHANGED = threading.Condition()
 STOPPING = threading.Event()
-
+STOPPED = {}                    # run_id -> {"run_id", "stopped_at"}: runs stopped in n8n (files in stops_dir(), kept for good)
+ENDED = ("delivered", "undeliverable", "stopped")               # job states nothing follows
+STOP_WAIT_SECONDS = 30          # how long POST /runs/<id>/stop waits for a running stage to end
+PROCESS_MARK = "CA_STAGE_REQUEST"                               # in the environment of everything a stage starts
 
 class StageError(Exception):
     """The stage itself failed; the message goes to the human at the gate."""
@@ -1049,6 +1061,10 @@ class StageError(Exception):
 
 class StageTimeout(Exception):
     """The watchdog stopped the stage at its time limit."""
+
+
+class StageStopped(Exception):
+    """The run was stopped in n8n: the stage ends here."""
 
 
 def job_path(request_id):
@@ -1070,6 +1086,115 @@ def set_state(job, state, **fields):
     with LOCK:
         job.update(state=state, updated_at=now_iso(), **fields)
         save_job(job)
+
+
+def stops_dir():
+    return os.path.join(JOBS_DIR, "stopped")
+
+
+def is_stopped(run_id):
+    with LOCK:
+        return run_id in STOPPED
+
+
+def not_stopped(job):
+    """Raises StageStopped when the job's run was stopped. Every step of a stage starts with it."""
+    if is_stopped(job["request"]["run_id"]):
+        raise StageStopped()
+
+
+def pause(job, seconds):
+    """time.sleep for a stage: ends at once when the run is stopped."""
+    end = time.monotonic() + seconds
+    while True:
+        not_stopped(job)
+        left = end - time.monotonic()
+        if left <= 0:
+            return
+        time.sleep(min(left, 0.5))
+
+
+def load_stops():
+    """At start-up, before any job is queued. The file's name says which run, so a damaged file still counts."""
+    os.makedirs(stops_dir(), exist_ok=True)
+    for name in os.listdir(stops_dir()):
+        if not name.endswith(".json"):
+            continue
+        stop = {}
+        try:
+            with open(os.path.join(stops_dir(), name), encoding="utf-8") as f:
+                stop = json.load(f)
+        except (OSError, ValueError) as e:
+            log("stop_file_unreadable", file=name, error=str(e)[:200])
+        STOPPED[name[:-5]] = {"run_id": name[:-5], "stopped_at": stop.get("stopped_at") if isinstance(stop, dict) else None}
+
+
+def save_stop(run_id):
+    """Remembers the stop, on disk first: what is not saved would be forgotten at the next restart."""
+    if run_id in STOPPED:
+        return
+    stop = {"run_id": run_id, "stopped_at": now_iso()}
+    os.makedirs(stops_dir(), exist_ok=True)
+    path = os.path.join(stops_dir(), f"{run_id}.json")
+    with open(path + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(stop, f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(path + ".tmp", path)
+    STOPPED[run_id] = stop
+
+
+def stopped_result(job):
+    """The result of a stage that was stopped: what it had already put on GitHub, and whether its cost is complete (Claude
+    Code reports what a call cost only when the call ends)."""
+    reached = job.get("reached") or {}
+    details = {"stopped": True, "cost_complete": not job.get("agent_running"), "push_unsure": bool(reached.get("push_unsure"))}
+    return {**failure("stopped", "The run was stopped in n8n, so this stage was ended.", False), "details": details,
+            **{k: reached[k] for k in ("branch", "commit", "pull_request") if reached.get(k)}}
+
+
+def stop_run(run_id):
+    """Ends the run's work for good. Returns (HTTP status, what each of its stages came to). Safe to repeat."""
+    with WAITING_CHANGED:
+        with LOCK:
+            known = run_id in STOPPED
+            save_stop(run_id)
+            jobs = [j for j in JOBS.values() if j["request"]["run_id"] == run_id]
+            for job in jobs:
+                request_id = job["request"]["request_id"]
+                if job["state"] == "queued":
+                    if request_id in WAITING:
+                        WAITING.remove(request_id)
+                    set_state(job, "stopped", result=make_result(job, stopped_result(job)))
+                    log("job_stopped", request_id=request_id, found="in the queue")
+            running = [j for j in jobs if j["state"] == "running"]
+            procs = [(k, RUNNING[k]) for k in (j["request"]["request_id"] for j in running) if k in RUNNING]
+    if not known:
+        log("run_stopped", run_id=run_id, running=[j["request"]["request_id"] for j in running])
+    for request_id, proc in procs:
+        stop_process_group(proc)
+        end_leftovers(request_id)
+    end = time.monotonic() + STOP_WAIT_SECONDS
+    while any(j["state"] == "running" for j in running) and time.monotonic() < end:
+        time.sleep(0.2)
+    with LOCK:
+        jobs = sorted((j for j in JOBS.values() if j["request"]["run_id"] == run_id), key=lambda j: j["accepted_at"])
+        return 200, {"run_id": run_id, "stopped_at": STOPPED[run_id]["stopped_at"],
+                     "working": [j["request"]["request_id"] for j in jobs if j["state"] == "running"],
+                     "jobs": [job_summary(j) for j in jobs]}
+
+
+def job_summary(job):
+    """One stage for the run's record in n8n (which knows from its own events which results it has already)."""
+    result = job.get("result") or {}
+    details = result.get("details") or {}
+    return {"request_id": job["request"]["request_id"], "stage": job["request"]["stage"], "state": job["state"],
+            "started_at": job.get("started_at"), "status": result.get("status"),
+            "stopped": details.get("stopped") is True, "summary": str(result.get("summary") or "")[:1000],
+            "cost_usd": result.get("cost_usd"), "cost_complete": details.get("cost_complete") is not False,
+            "duration_seconds": result.get("duration_seconds"), "branch": result.get("branch"), "commit": result.get("commit"),
+            "push_unsure": details.get("push_unsure") is True, "pull_request": (result.get("pull_request") or {}).get("url"),
+            "session_id": result.get("session_id")}
 
 
 def active_count():
@@ -1095,32 +1220,65 @@ def run_process(job, argv, env, timeout_seconds, cwd=None):
     """Runs one process of a stage under the watchdog. The process gets its own process group, so a
     stop also reaches everything it started (Claude Code starts git, python, pre-commit...)."""
     request_id = job["request"]["request_id"]
-    proc = subprocess.Popen(argv, env=env, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            text=True, start_new_session=True)
-    with LOCK:
+    with LOCK:                                               # a stop comes either before the start or finds the process
+        not_stopped(job)
+        proc = subprocess.Popen(argv, env={**env, PROCESS_MARK: request_id}, cwd=cwd, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True, start_new_session=True)
         RUNNING[request_id] = proc
     try:
         out, err = proc.communicate(timeout=timeout_seconds)
     except subprocess.TimeoutExpired:
         stop_process_group(proc)
+        end_leftovers(request_id)
+        proc.communicate()
         raise StageTimeout(f"stopped by the watchdog after {timeout_seconds // 60} minute(s)")
     finally:
         with LOCK:
             RUNNING.pop(request_id, None)
+    if is_stopped(job["request"]["run_id"]):
+        end_leftovers(request_id)
+        if proc.returncode != 0:
+            raise StageStopped()                             # ended by the stop; what finished by itself still counts
     return proc.returncode, out, err
 
 
 def stop_process_group(proc):
+    """SIGTERM, then SIGKILL. Looks whether the process has ended without collecting it: another thread may be waiting for it, and
+    a child that left the group can keep its output open long after it is gone (end_leftovers)."""
+    def ended():
+        try:
+            return os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+        except ChildProcessError:
+            return True                                      # collected already
     for sig, wait in ((signal.SIGTERM, KILL_GRACE_SECONDS), (signal.SIGKILL, 5)):
+        if ended():
+            break
         try:
             os.killpg(proc.pid, sig)
         except ProcessLookupError:
             break
-        try:
-            proc.communicate(timeout=wait)
-            break
-        except subprocess.TimeoutExpired:
-            continue
+        end = time.monotonic() + wait
+        while not ended() and time.monotonic() < end:
+            time.sleep(0.05)
+
+
+def end_leftovers(request_id):
+    """Kills what a stopped stage started outside its process group (Claude Code gives its commands a group of their own, for
+    example a Gate 2 check): everything that carries the stage's mark in its environment."""
+    mark = f"{PROCESS_MARK}={request_id}".encode()
+    for _ in range(20):
+        left = []
+        for pid in (p for p in os.listdir("/proc") if p.isdigit() and int(p) != os.getpid()) if os.path.isdir("/proc") else ():
+            try:
+                with open(f"/proc/{pid}/environ", "rb") as f:
+                    if mark in f.read().split(b"\0"):
+                        os.kill(int(pid), signal.SIGKILL)
+                        left.append(pid)
+            except OSError:
+                continue                                     # gone already, or not ours
+        if not left:
+            return
+        time.sleep(0.1)
 
 
 # ---------------------------------------------------------------- stages
@@ -1148,7 +1306,7 @@ def run_simulated(job):
     """Test runs: a sample result from simulate.py after a short pause, through the same job machinery
     (queue, job file, call-back) as a real stage. No Claude call, no repository access, no cost."""
     request = job["request"]
-    time.sleep(SIMULATED_SLOW_SECONDS if request["simulate"] == "slow" else SIMULATED_SECONDS)
+    pause(job, SIMULATED_SLOW_SECONDS if request["simulate"] == "slow" else SIMULATED_SECONDS)
     if request["stage"] in stages.STAGE_DEFAULTS:       # what a live run would use, so the report shows it
         job["agent"] = {"model": stages.STAGE_MODEL[request["stage"]], "effort": stages.STAGE_EFFORT[request["stage"]]}
     return simulate.run(request, request["client_profile"]["code_repo"])
@@ -1233,11 +1391,13 @@ def finish(job, fields):
         if job["state"] != "running":
             return
         result = make_result(job, fields)
-        set_state(job, "finished", result=result)
+        stopped = is_stopped(job["request"]["run_id"])       # n8n waits for no result of a stopped run
+        set_state(job, "stopped" if stopped else "finished", result=result)
     log("job_finished", request_id=job["request"]["request_id"], stage=job["request"]["stage"],
         status=result["status"], error=(result.get("error") or {}).get("code"),
         seconds=result["duration_seconds"])
-    threading.Thread(target=deliver, args=(job,), daemon=True).start()
+    if not stopped:
+        threading.Thread(target=deliver, args=(job,), daemon=True).start()
 
 
 def run_job(job):
@@ -1247,7 +1407,10 @@ def run_job(job):
     log("job_started", request_id=request["request_id"], run_id=request["run_id"], stage=request["stage"],
         client=request["client"], timeout_minutes=stage_timeout_seconds(request) // 60, simulated=simulated)
     try:
+        not_stopped(job)
         fields = run_simulated(job) if simulated else STAGES[request["stage"]][1](job)
+    except StageStopped:
+        fields = stopped_result(job)
     except StageTimeout as e:
         fields = failure("timeout", f"The stage ran past its time limit and was stopped: {e}.", True)
     except StageError as e:
@@ -1310,6 +1473,9 @@ def deliver(job, retry_delays=CALLBACK_RETRY_DELAYS, timeout=30):
     for attempt, delay in enumerate(retry_delays, start=1):
         if delay:
             time.sleep(delay)
+        if is_stopped(request["run_id"]):
+            last_error = "the run was stopped in n8n"
+            break
         req = urllib.request.Request(url, data=body, method="POST", headers={
             "Content-Type": "application/json", "X-Runner-Token": read_secret("runner_token")})
         try:
@@ -1339,7 +1505,7 @@ def delete_old_folder(path, files, cutoff, run_id, event):
         last = max(os.path.getmtime(p) for p in (path, *files) if os.path.exists(p))
         if datetime.fromtimestamp(last, timezone.utc) >= cutoff:
             return
-        if any(j["request"]["run_id"] == run_id and j["state"] not in ("delivered", "undeliverable") for j in JOBS.values()):
+        if any(j["request"]["run_id"] == run_id and j["state"] not in ENDED for j in JOBS.values()):
             return
         gone = os.path.join(os.path.dirname(path), DELETED + os.path.basename(path))
         os.rename(path, gone)
@@ -1370,7 +1536,7 @@ def prune(cutoff=None):
                 log("cleanup_failed", folder=path, error=str(e)[:200])
     with LOCK:
         for request_id, job in list(JOBS.items()):
-            if job["state"] in ("delivered", "undeliverable") and datetime.fromisoformat(job["updated_at"]) < cutoff:
+            if job["state"] in ENDED and datetime.fromisoformat(job["updated_at"]) < cutoff:
                 del JOBS[request_id]
                 if os.path.exists(job_path(request_id)):
                     os.remove(job_path(request_id))
@@ -1387,6 +1553,7 @@ def daily_cleanup(every=24 * 3600):
 def recover():
     """At start-up, finish what the previous runner process left behind (restart, crash or power loss)."""
     os.makedirs(JOBS_DIR, exist_ok=True)
+    load_stops()
     to_deliver, to_queue = [], []
     for name in sorted(os.listdir(JOBS_DIR)):
         path = os.path.join(JOBS_DIR, name)
@@ -1404,7 +1571,11 @@ def recover():
             continue
         state = job["state"]
         JOBS[request_id] = job
-        if state == "queued":
+        if state in ("queued", "running") and is_stopped(job["request"]["run_id"]):
+            job["result"] = make_result(job, stopped_result(job))
+            set_state(job, "stopped")
+            log("job_stopped", request_id=request_id, found="at start-up")
+        elif state == "queued":
             to_queue.append(job)
         elif state == "running":
             # the runner stopped without reporting this job (crash or power loss)
@@ -1430,10 +1601,11 @@ def shutdown(signum, frame):
         running = [j for j in JOBS.values() if j["state"] == "running"]
         procs = list(RUNNING.values())
         for job in running:
-            job["result"] = make_result(job, failure(
+            stopped = is_stopped(job["request"]["run_id"])
+            job["result"] = make_result(job, stopped_result(job) if stopped else failure(
                 "interrupted", "The runner was stopped or restarted while this stage was running. "
                                "Send the stage again.", True))
-            set_state(job, "finished")
+            set_state(job, "stopped" if stopped else "finished")
     for proc in procs:
         try:
             os.killpg(proc.pid, signal.SIGKILL)
@@ -1441,7 +1613,8 @@ def shutdown(signum, frame):
             pass
     for job in running:
         log("job_interrupted", request_id=job["request"]["request_id"], found="at shutdown")
-        deliver(job, retry_delays=(0,), timeout=5)           # one quick try; otherwise retried at next start
+        if job["state"] == "finished":
+            deliver(job, retry_delays=(0,), timeout=5)       # one quick try; otherwise retried at next start
     log("stopped")
     os._exit(0)
 
@@ -1494,6 +1667,15 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, selftest())
         if path == "/stage":
             return self.post_stage()
+        if path.startswith("/runs/") and path.endswith("/stop"):
+            run_id = path[len("/runs/"):-len("/stop")]
+            if not RUN_ID.match(run_id):
+                return self.reply(400, {"error": "not a run number"})
+            try:
+                return self.reply(*stop_run(run_id))
+            except OSError as e:
+                log("stop_not_saved", run_id=run_id, error=str(e)[:200])
+                return self.reply(500, {"error": f"the stop could not be saved: {str(e)[:200]}"})
         handlers = {"/clients/check": check_client, "/github/verify": verify_webhook,
                     "/github/review-comments": review_comments,
                     "/github/pr-status": pr_status, "/refs/sync": refs_sync_request, "/refs/status": refs_status,
@@ -1526,6 +1708,8 @@ class Handler(BaseHTTPRequestHandler):
         errors = schema_errors(request, REQUEST_SCHEMA)
         if errors:
             return self.reply(400, {"error": "request breaks the contract", "details": errors})
+        if is_stopped(request["run_id"]):
+            return self.refuse_stopped(request)
         stage = request["stage"]
         simulated = bool(request.get("simulate")) and stage in SIMULATED_STAGES
         if stage not in STAGES and not simulated:
@@ -1545,6 +1729,8 @@ class Handler(BaseHTTPRequestHandler):
             if existing:                                     # a retry of a request already taken: no second job
                 return self.reply(202, {"accepted": True, "duplicate": True, "request_id": request_id,
                                         "state": existing["state"]})
+            if is_stopped(request["run_id"]):                # stopped while its documents were stored
+                return self.refuse_stopped(request)
             if active_count() >= MAX_QUEUED_JOBS:
                 return self.reply(503, {"error": "runner queue is full; try again later"},
                                   headers={"Retry-After": "60"})
@@ -1559,6 +1745,10 @@ class Handler(BaseHTTPRequestHandler):
         log("job_accepted", request_id=request_id, run_id=request["run_id"], stage=stage,
             client=request["client"], position=position)
         self.reply(202, {"accepted": True, "duplicate": False, "request_id": request_id, "position": position})
+
+    def refuse_stopped(self, request):
+        log("stage_refused", request_id=request["request_id"], run_id=request["run_id"], reason="the run was stopped")
+        return self.reply(409, {"error": f"run {request['run_id']} was stopped in n8n, so no stage of it runs any more; start a new run"})
 
     def log_message(self, fmt, *args):
         if self.path.rstrip("/") != "/health":            # the healthcheck runs every 30 s: keep logs readable
@@ -1599,7 +1789,7 @@ STAGES.update(stages.make(type("RunnerHelpers", (), {k: staticmethod(v) if calla
                  "github": functools.partial(github, delays=GITHUB_RETRY_DELAYS),
                  "installation_for": functools.partial(installation_for, delays=GITHUB_RETRY_DELAYS),
                  "installation_token": functools.partial(installation_token, delays=GITHUB_RETRY_DELAYS),
-                 "repo_name": repo_name, "run_process": run_process, "base_env": base_env, "claude_auth": claude_auth,
+                 "repo_name": repo_name, "run_process": run_process, "not_stopped": not_stopped, "pause": pause, "base_env": base_env, "claude_auth": claude_auth,
                  "secret_values": secret_values,
                  "stage_timeout_seconds": stage_timeout_seconds, "db_password": db_password,
                  "oca_sync": oca_sync}.items()})))

@@ -432,7 +432,13 @@ def make(h):
             if delay is None:
                 raise h.GitHubError(f"{problem} (tried {tried} times)")
             h.log("github_retry", call=f"git {args[0]}", tried=tried, wait_seconds=delay, error=problem)
-            time.sleep(delay)
+            h.pause(job, delay)
+
+    def github(job, method, path, **more):
+        """A GitHub REST call of a stage. A stopped run makes none: it is asked before every try. (The git commands and the
+        agent ask in run_process.)"""
+        h.not_stopped(job)
+        return h.github(method, path, before=lambda: h.not_stopped(job), **more)
 
     def remote(repo):
         return f"{GIT_BASE_URL}/{repo}.git"
@@ -830,7 +836,9 @@ Rules:
         timeout = max(300, round(f["deadline"] - time.monotonic()))
         h.log("agent_started", request_id=r["request_id"], stage=stage, resume=bool(resume),
               budget_usd=budget, model=STAGE_MODEL[stage], effort=STAGE_EFFORT[stage])
+        job["agent_running"] = True                 # stopped now, what this call cost stays unknown
         code, out, err = h.run_process(job, argv, env, timeout, cwd=workspace(r))
+        job["agent_running"] = False
         clean_git_settings(f["repo"], remote(f["code_repo"]))       # before the runner's next Git command
         try:
             reply = json.loads(out[out.index("{"):])
@@ -1229,7 +1237,11 @@ Rules:
         """Pushes the last commit to the run branch. A branch started again after its merge has a new history: its first push
         replaces the merged one, and only that one (the lease)."""
         lease = [f"--force-with-lease=refs/heads/{f['branch']}:{f['replaces']}"] if f.get("replaces") else []
+        reached = {**(job.get("reached") or {}), "branch": f["branch"], "commit": git(job, f["repo"], "rev-parse", "HEAD")}
+        h.not_stopped(job)
+        job["reached"] = {**reached, "push_unsure": True}       # what is on GitHub, should the run be stopped (app.stopped_result)
         git(job, f["repo"], "push", "-q", *lease, "origin", f"HEAD:refs/heads/{f['branch']}", token=f["token"])
+        job["reached"] = {**reached, "push_unsure": False}
         f["replaces"] = None
 
     def commit_and_push(job, f, message):
@@ -1249,8 +1261,8 @@ Rules:
         if is_ancestor(job, f, tip, f"origin/{f['base']}"):
             return True
         owner = f["code_repo"].split("/")[0]
-        status, prs = h.github("GET", f"/repos/{f['code_repo']}/pulls?state=closed&head={owner}:{f['branch']}&per_page=100",
-                               auth=f["token"])
+        status, prs = github(job, "GET", f"/repos/{f['code_repo']}/pulls?state=closed&head={owner}:{f['branch']}&per_page=100",
+                             auth=f["token"])
         if status != 200 or not isinstance(prs, list):
             raise h.GitHubError(f"GitHub did not list the pull requests of {f['branch']} (HTTP {status})")
         return any(pr.get("merged_at") and pr["head"]["sha"] == tip and pr["base"]["ref"] == f["base"] for pr in prs)
@@ -1319,22 +1331,24 @@ Rules:
 
         def update_open_one():
             """Updates the branch's open pull request. None when there is none."""
-            status, prs = h.github("GET", f"/repos/{f['code_repo']}/pulls?state=open&head={owner}:{f['branch']}",
-                                   auth=f["token"])
+            status, prs = github(job, "GET", f"/repos/{f['code_repo']}/pulls?state=open&head={owner}:{f['branch']}",
+                                 auth=f["token"])
             if status != 200 or not prs:
                 return None
-            return h.github("PATCH", f"/repos/{f['code_repo']}/pulls/{prs[0]['number']}", auth=f["token"],
-                            body={"title": title, "body": body})
+            return github(job, "PATCH", f"/repos/{f['code_repo']}/pulls/{prs[0]['number']}", auth=f["token"],
+                          body={"title": title, "body": body})
 
-        status, pr = update_open_one() or h.github(
-            "POST", f"/repos/{f['code_repo']}/pulls", auth=f["token"],
+        status, pr = update_open_one() or github(
+            job, "POST", f"/repos/{f['code_repo']}/pulls", auth=f["token"],
             body={"title": title, "head": f["branch"], "base": f["base"], "body": body})
         if status == 422:               # it exists already: an earlier try opened it, and only GitHub's answer was lost
             status, pr = update_open_one() or (status, pr)
         if status not in (200, 201):
             raise h.StageError(f"GitHub did not open the pull request (HTTP {status}): {pr.get('message', '')} "
                                f"{json.dumps(pr.get('errors', ''))[:300]}")
-        return {"url": pr["html_url"], "number": pr["number"]}
+        opened = {"url": pr["html_url"], "number": pr["number"]}
+        job["reached"] = {**(job.get("reached") or {"branch": f["branch"]}), "pull_request": opened}
+        return opened
 
     # ------------------------------------------------------------ the stages
 
@@ -1342,6 +1356,7 @@ Rules:
         """Turns the stage's own failures into contract results that keep what the agent cost."""
         def run(job):
             try:
+                h.not_stopped(job)
                 return stage_fn(job)
             except AgentFailed as e:
                 result = h.failure("stage_error", str(e), e.retryable)

@@ -552,7 +552,7 @@ class ThroughTheServer(Folder):
         def ask(answer, *extra, before=commit):
             sent = {}
 
-            def run(archive):
+            def run(archive, gone=None):
                 with tarfile.open(fileobj=archive, mode="r|gz") as tar:
                     sent.update({m.name: tar.extractfile(m).read() for m in tar if m.isfile()})
                 return {"code": 0, "stdout": json.dumps(answer), "stderr": "", "log": None}

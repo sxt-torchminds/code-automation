@@ -23,6 +23,7 @@ told plainly that it may not; without Enterprise configured, Enterprise clients 
 """
 import base64
 import concurrent.futures
+import contextlib
 import glob
 import hashlib
 import json
@@ -34,6 +35,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
 import time
 import unittest
 import urllib.parse
@@ -106,6 +108,10 @@ if mode == "budget":
     print(json.dumps({"type": "result", "subtype": "error_max_budget_usd", "is_error": True,
                       "session_id": resumed or "sess-capped", "total_cost_usd": session_total(resumed or "sess-capped", 40.02)}))
     sys.exit(1)
+if mode == "hang":                                            # still at work when the run is stopped
+    import time
+    write("./agent-started", "x")
+    time.sleep(600)
 if mode == "garbage":
     print("Something went wrong before the answer")
     sys.exit(1)
@@ -304,6 +310,7 @@ class FakeGitHub:
     def __init__(self):
         self.installed = {"acme-co/acme-addons", "our-co/memory-acme"}
         self.tokens, self.pulls, self.calls = [], {}, []
+        self.on_call = None             # called after each call was made, before its answer
         self.answer_lost = False        # the next new pull request is opened, but its answer is lost and asked for again
 
     def installation_for(self, repo):
@@ -313,8 +320,12 @@ class FakeGitHub:
         self.tokens.append((tuple(repos), dict(permissions)))
         return "ghs_test_token"
 
-    def github(self, method, path, auth, body=None, timeout=30):
+    def github(self, method, path, auth, body=None, timeout=30, before=None):
+        if before:
+            before()
         self.calls.append((method, path, body))
+        if self.on_call:
+            self.on_call(method, path)
         if method == "GET" and "/pulls?" in path:
             branch = urllib.parse.parse_qs(path.split("?")[1])["head"][0].split(":", 1)[1]        # as GitHub filters
             if "state=closed" in path:
@@ -340,7 +351,7 @@ GH = FakeGitHub()
 
 def helpers():
     names = ("GIT_CREDENTIAL_HELPER", "StageError", "GitHubError", "GitHubNotSetUp", "failure", "repo_name",
-             "run_process", "base_env", "stage_timeout_seconds", "db_password")
+             "run_process", "base_env", "stage_timeout_seconds", "db_password", "not_stopped", "pause")
     h = type("H", (), {n: (staticmethod(getattr(app, n)) if callable(getattr(app, n)) and not isinstance(getattr(app, n), type)
                            else getattr(app, n)) for n in names})
     h.base_env = staticmethod(lambda: {**app.base_env(), "CHECK_LIBRARY_ROOT": REFS_ROOT})
@@ -1737,6 +1748,120 @@ class TestFirst(Stages):
 
 
 @unittest.skipUnless(os.environ.get("ODOO_CHECK_URL"), "no Gate 2 sandbox (ODOO_CHECK_URL)")
+class StopRun(Stages):
+    """A run stopped in n8n while a real stage is at work: no step after the stop, above all no push and no pull request."""
+    REPO = "acme-co/acme-addons"
+    for _name in [n for n in dir(Stages) if n.startswith("test_")]:
+        locals()[_name] = None
+    del _name
+
+    def setUp(self):
+        self.addCleanup(app.STOPPED.clear)
+        self.addCleanup(app.JOBS.clear)
+        self.addCleanup(setattr, GH, "on_call", None)
+
+    def stopped_stage(self, run, stage):
+        """Runs a stage that must be ended by the stop. Returns its result, as app.run_job makes it."""
+        job = {"request": request(run, stage), "state": "running", "accepted_at": app.now_iso(), "started_at": app.now_iso()}
+        app.JOBS[job["request"]["request_id"]] = job
+        try:
+            with self.assertRaises(app.StageStopped):
+                self.table[stage][1](job)
+        finally:
+            job["state"] = "stopped"
+        return app.make_result(job, app.stopped_result(job))
+
+    def stop_after(self, run, *command):
+        """Stops the run as soon as this command of a stage has ended: between two steps, with no process to kill."""
+        real = app.run_process
+
+        def run_process(job, argv, *a, **k):
+            out = real(job, argv, *a, **k)
+            if all(any(c == x or x.endswith(c) for x in argv) for c in command):
+                app.save_stop(run)
+            return out
+        patch = mock.patch.object(type(self).table_helpers, "run_process", staticmethod(run_process))
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    @classmethod
+    def setUpClass(cls):
+        cls.table_helpers = helpers()
+        cls.table = stages.make(cls.table_helpers)
+
+    def branch_on_github(self, run):
+        return sh("git", "--git-dir", os.path.join(REMOTES, self.REPO + ".git"), "for-each-ref", f"refs/heads/run/{run}")
+
+    def test_a_between_the_checks_and_the_push(self):
+        """The tests step has passed its check and is committed; the run is stopped before the push."""
+        run = "R-20261224-0101"
+        self.prepared(run)
+        scenario()
+        with self.without_checks():
+            self.stop_after(run, "commit")
+            r = self.stopped_stage(run, "build")
+        self.assertEqual(self.branch_on_github(run), "", "the branch was pushed after the stop")
+        self.assertEqual((r["error"]["code"], r.get("branch"), r["details"]["push_unsure"]), ("stopped", None, False))
+        self.assertGreater(r["cost_usd"], 0, "what Claude had cost by then is kept")
+        self.assertTrue(r["details"]["cost_complete"])
+
+    def test_b_between_the_push_and_the_pull_request(self):
+        """The reviewer's fixes are pushed; GitHub is asked for an open pull request, then the run is stopped."""
+        run = "R-20261224-0102"
+        self.prepared(run)
+        scenario()
+        with self.without_checks():
+            self.assertEqual(self.run_stage(request(run, "build"))["status"], "done")
+            GH.on_call = lambda method, path: app.save_stop(run) if "state=open" in path else None
+            before = len(GH.pulls)
+            r = self.stopped_stage(run, "review")
+        self.assertEqual(len(GH.pulls), before, "a pull request was opened after the stop")
+        self.assertEqual((r["branch"], r.get("pull_request"), r["details"]["push_unsure"]), (f"run/{run}", None, False))
+        self.assertIn(r["commit"], self.branch_on_github(run), "the branch that is on GitHub is named")
+
+    def test_c_an_open_pull_request_is_not_changed(self):
+        run = "R-20261224-0103"
+        self.prepared(run)
+        scenario()
+        with self.without_checks():
+            self.run_stage(request(run, "build"))
+            number = self.run_stage(request(run, "review"))["pull_request"]["number"]
+            GH.on_call = lambda method, path: app.save_stop(run) if "state=open" in path else None
+            seen = len(GH.calls)
+            self.stopped_stage(run, "review")
+        self.assertEqual([c[0] for c in GH.calls[seen:] if c[0] != "GET"], [])
+        self.assertEqual(GH.pulls[number]["state"], "open", "it stays as it is")
+
+    def test_d_while_claude_works(self):
+        """Claude Code is ended; the cost of its call is unknown, and the result says so."""
+        run = "R-20261224-0104"
+        self.prepared(run)
+        scenario(tests="hang")
+        mark = os.path.join(TMP, "work", run, "agent-started")
+
+        def stop():
+            while not os.path.exists(mark):
+                time.sleep(0.1)
+            app.stop_run(run)
+        thread = threading.Thread(target=stop, daemon=True)
+        thread.start()
+        t0 = time.time()
+        r = self.stopped_stage(run, "build")
+        thread.join(20)
+        self.assertLess(time.time() - t0, 60)
+        self.assertEqual((r["cost_usd"], r["details"]["cost_complete"], self.branch_on_github(run)), (None, False, ""))
+
+    def test_e_the_lessons_are_not_pushed(self):
+        run = "R-20261224-0105"
+        self.stop_after(run, "add")
+        job = {"request": request(run, "remember", entries=[{"id": "M1", "statement": "Never pushed 0105.", "level": "client"}]),
+               "started_at": app.now_iso()}
+        os.makedirs(os.path.join(TMP, "work", run), exist_ok=True)
+        with self.assertRaises(app.StageStopped):
+            self.table["remember"][1](job)
+        self.assertNotIn(run, sh("git", "--git-dir", os.path.join(REMOTES, "our-co/memory-acme.git"), "log", "--format=%s", "main"))
+
+
 class Sandbox(unittest.TestCase):
     """The running sandboxes, with real Odoo: what a check sees, what it leaves, and which tests count."""
     SANDBOXES = {"20.0": "ODOO_CHECK_URL", "16.0": "ODOO_CHECK_URL_16"}
@@ -1792,6 +1917,111 @@ class Sandbox(unittest.TestCase):
             self.assertIn("1 of 1 passed", checks["tests"]["summary"])
             self.assertIn(name, log)
             self.assertNotIn({"x_one": "x_two", "x_two": "x_one"}[name], log, "nothing of the other check")
+
+    @contextlib.contextmanager
+    def ended_after(self, *runs):
+        """A failed test must not leave its slow checks running until their time limit."""
+        try:
+            yield
+        finally:
+            for run in runs:
+                app.stop_run(run)
+
+    def test_a_check_nobody_waits_for_is_ended(self):
+        """The Gate 2 check of a stopped run: ended with everything it started, its database dropped, the sandbox clean, and the
+        next run's check does not wait for it. Checks of other runs, waiting or running, are left alone."""
+        import psycopg2
+        slow = """
+            import subprocess, time
+            from odoo.tests import TransactionCase
+
+            class TestIt(TransactionCase):
+                def test_ac1_slow(self):
+                    open('/tmp/left_behind', 'w').close()
+                    subprocess.Popen(['sleep', '988'], start_new_session=True)
+                    time.sleep(900)
+            """
+        quick = """
+            import glob, os
+            from odoo.tests import TransactionCase
+
+            class TestIt(TransactionCase):
+                def test_ac1_clean(self):
+                    found = [p for p in ['/tmp/left_behind'] if os.path.exists(p)]
+                    for path in glob.glob('/proc/[0-9]*/cmdline'):
+                        try:
+                            with open(path, 'rb') as f:
+                                text = f.read()
+                        except OSError:
+                            continue
+                        if text.startswith(b'sleep') and b'988' in text:
+                            found.append(text)
+                    self.assertEqual(found, [])
+            """
+
+        def databases(name):
+            conn = psycopg2.connect(dbname="postgres", host=os.environ["ODOO_TEST_DB_HOST"], user=os.environ["ODOO_TEST_DB_USER"],
+                                    password=app.db_password())
+            with conn.cursor() as cur:
+                cur.execute("SELECT datname FROM pg_database WHERE starts_with(datname, %s)", (f"ca_{name}_",))
+                return [n for n, in cur.fetchall()]
+
+        def stage(run, name, series, text):
+            """A check as a stage makes it: a process of the run, which POST /runs/<run>/stop ends."""
+            ws = tempfile.mkdtemp(dir=TMP)
+            for rel, body in {"__init__.py": "", "tests/__init__.py": "from . import test_it\n", "tests/test_it.py": textwrap.dedent(text),
+                              "__manifest__.py": repr({"name": name, "version": series + ".1.0.0", "license": "LGPL-3",
+                                                       "depends": ["base"]})}.items():
+                write(os.path.join(ws, "repo", name, rel), body)
+            write(os.path.join(ws, "ts.md"), "- AC-1 it works\n")
+            sh("git", "init", "-q", "-b", "main", os.path.join(ws, "repo"))
+            sh("git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "s", cwd=os.path.join(ws, "repo"))
+            job = {"request": {"request_id": f"{run}-build-1", "run_id": run, "stage": "build"}, "state": "running", "accepted_at": app.now_iso()}
+            app.JOBS[f"{run}-build-1"] = job
+            env = {**app.base_env(), "ODOO_CHECK_URL": os.environ[self.SANDBOXES[series]], "ODOO_SERIES": series}
+            try:
+                _, out, err = app.run_process(job, [sys.executable, stages.CHECK_SCRIPT, "--repo", "repo", "--module", name, "--ts", "ts.md",
+                                                    "--base", "main", "--report", "gate2.log"], env, 900, cwd=ws)
+                return json.loads(out.strip().splitlines()[-1])["checks"]
+            except app.StageStopped:
+                return "stopped"
+            finally:
+                job["state"] = "stopped"
+
+        def one(series):
+            n = series[:2]
+            before = databases(f"x_slow{n}") + databases(f"x_wait{n}")      # of an earlier test run that was killed
+            new = lambda name: [d for d in databases(f"{name}{n}") if d not in before]
+            stopped, waiting, other = (f"R-20261224-{n}{i}" for i in (1, 2, 3))
+            with concurrent.futures.ThreadPoolExecutor(3) as pool, self.ended_after(stopped, waiting):
+                running = pool.submit(stage, stopped, f"x_slow{n}", series, slow)
+                end = time.time() + 300
+                while not new("x_slow"):
+                    self.assertLess(time.time(), end, "the slow check never started")
+                    time.sleep(1)
+                time.sleep(20)                                       # Odoo is installing, or in the slow test
+                queued = pool.submit(stage, waiting, f"x_wait{n}", series, slow)
+                time.sleep(2)
+                last = pool.submit(stage, other, f"x_other{n}", series, quick)
+                time.sleep(2)
+                self.assertFalse(last.done())
+                app.stop_run(waiting)                                # a check that waits for its turn
+                self.assertEqual(queued.result(30), "stopped")
+                self.assertFalse(running.done(), "the check of another run was ended")
+                app.stop_run(stopped)
+                self.assertEqual(running.result(30), "stopped")
+                t0 = time.time()
+                checks = last.result(400)                            # the next run's check: as if it had come first
+                self.assertTrue(checks["tests"]["ok"], checks["tests"])
+                self.assertEqual((new("x_slow"), new("x_wait")), ([], []), "a database was left behind")
+                return time.time() - t0
+        try:
+            with concurrent.futures.ThreadPoolExecutor(2) as pool:
+                for series, seconds in zip(self.SANDBOXES, pool.map(one, self.SANDBOXES)):
+                    self.assertLess(seconds, 300, f"the next check on {series} waited")
+        finally:
+            app.STOPPED.clear()
+            app.JOBS.clear()
 
     def test_what_the_code_under_test_can_reach(self):
         """Code run by a check finds no secret, no run, no internet; what it leaves behind is gone at the next check."""

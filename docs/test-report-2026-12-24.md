@@ -55,7 +55,7 @@ Drive and the real Odoo sandboxes. Emails went to the local test mailbox (Mailpi
 | Reminder | None after 10 hours, one after 49 hours, no second one after 60 hours; its link works (checked with a pretended time) | J | Pass |
 | Stopped in n8n | The next answer is refused (409) and explains why; the run is marked as stopped | J | Pass |
 | Decision links | A used link and a changed link are refused (410) | A | Pass |
-| Closing | Email, run report as Word and in Google Drive. A run stopped by hand (J) gets neither: only the answer page and the run record say so | All but J | Pass |
+| Closing | Email, run report as Word and in Google Drive. A run stopped by hand (J) gets neither: only the answer page and the run record say so. *Changed later on 2026-12-24: it gets both (`n8n/README.md`, Stopping a run by hand)* | All but J | Pass |
 
 ## Findings
 

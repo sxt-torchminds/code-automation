@@ -19,6 +19,7 @@ Standard library only. n8n version this targets: 2.48 (node versions are pinned 
 """
 import json
 import os
+import re
 import uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -71,9 +72,9 @@ WF_ALL_IN_ONE = "caAllInOne000001"
 # Both run side by side on one n8n, so each has its own web addresses; both use the same data tables.
 LAYOUTS = {
     "split": {"prefix": "ca", "intake": "ca-new-run", "add_client": "ca-add-client", "client_oca": "ca-client-oca",
-              "code_run": WF_CODE_RUN},
+              "close_run": "ca-close-run", "code_run": WF_CODE_RUN},
     "single": {"prefix": "ca-all", "intake": "ca-all-new-run", "add_client": "ca-all-add-client",
-               "client_oca": "ca-all-client-oca", "code_run": WF_ALL_IN_ONE},
+               "client_oca": "ca-all-client-oca", "close_run": "ca-all-close-run", "code_run": WF_ALL_IN_ONE},
 }
 
 
@@ -81,6 +82,7 @@ def use_layout(name):
     """Points the path and ID globals the builders read at the given layout."""
     global DECISION_PATH, INTAKE_PATH, INTAKE_API_PATH, GITHUB_PATH, REMINDERS_PATH, CODE_RUN_ID
     global ADD_CLIENT_PATH, CLIENTS_API_PATH, GITHUB_CHECK_PATH, CLIENT_OCA_PATH, OCA_SYNC_PATH
+    global STOPPED_RUNS_PATH, CLOSE_RUN_API, CLOSE_RUN_FORM
     L = LAYOUTS[name]
     DECISION_PATH = f"{L['prefix']}/decision"
     INTAKE_PATH = L["intake"]
@@ -92,6 +94,9 @@ def use_layout(name):
     GITHUB_CHECK_PATH = f"{L['prefix']}/admin/github-check"
     CLIENT_OCA_PATH = L["client_oca"]                       # the form that changes a client's OCA repositories
     OCA_SYNC_PATH = f"{L['prefix']}/admin/oca-sync"         # sync the shared OCA library now (CA – scheduler)
+    STOPPED_RUNS_PATH = f"{L['prefix']}/admin/stopped-runs"   # look for runs stopped in n8n now (CA – scheduler)
+    CLOSE_RUN_API = f"{L['prefix']}/admin/close-run"          # check one run with n8n, and close it when it was stopped
+    CLOSE_RUN_FORM = L["close_run"]                           # the admins' form for a run n8n no longer has
     CODE_RUN_ID = L["code_run"]
 
 
@@ -135,6 +140,9 @@ TABLES = {
         # OCA: the client's OCA repositories for this run (at intake, plus any approved at Gate 1), and the OCA modules
         # the change depends on with the commit Gate 2 installed ("partner_firstname (OCA/partner-contact 9c28e78...)")
         ("oca_repos", "string"), ("oca_dependencies", "string"),
+        # Only while a run whose execution ended in n8n is being closed (JSON: stopping, to send, sending); empty again once
+        # its closing email is sent. Changed only by updates that name the old value, so there is one email.
+        ("closing", "string"),
     ],
     "ca_run_events": [
         ("run_id", "string"), ("at", "date"), ("kind", "string"), ("stage", "string"), ("gate", "string"),
@@ -505,6 +513,9 @@ class WF:
         for n in other.nodes:
             m = copy.deepcopy(n)
             old = n["name"]
+            # a name built at run time cannot follow: it would work in the six workflows and fail here
+            loose = re.findall(r"\$\(\s*[^'\"\s\\][^)]*\)", json.dumps(n["parameters"], ensure_ascii=False))
+            assert not (loose and prefix), f"{other.name}, '{old}': write the node's name out in {loose}"
             m["name"] = ren[old]
             m["parameters"] = rewrite(m["parameters"])
             m["position"] = [n["position"][0] + dx, n["position"][1] + dy]
@@ -524,6 +535,9 @@ class WF:
             for outs in c["main"]:
                 for t in outs:
                     assert t["node"] in names, t["node"]
+        for n in self.nodes:
+            for name in re.findall(r"""\$\((['"])(.*?)\1\)""", json.dumps(n["parameters"], ensure_ascii=False).replace('\\"', '"')):
+                assert name[1] in names, f"{self.name}: '{n['name']}' refers to '{name[1]}', which does not exist"
         # n8n 2.x refuses to open a form whose later nodes include a Respond to Webhook node (every visit fails).
         kinds = {n["name"]: n["type"] for n in self.nodes}
         for form in [n for n in names if kinds[n] == "n8n-nodes-base.formTrigger"]:
@@ -564,10 +578,15 @@ def row_filter(column, value):
     return {"conditions": [{"keyName": column, "condition": "eq", "keyValue": value}]}
 
 
-def runs_update(wf, name, pos, values, run_id=f"={{{{ {RUN}.run_id }}}}", **extra):
+def runs_update(wf, name, pos, values, run_id=f"={{{{ {RUN}.run_id }}}}", only=(), **extra):
+    """only: more conditions the row must meet; when it does not, nothing is changed and the flow ends there."""
     return wf.add(name, "n8n-nodes-base.dataTable", 1.1, {
         "resource": "row", "operation": "update", "dataTableId": table("ca_runs"), "matchType": "allConditions",
-        "filters": row_filter("run_id", run_id), "columns": mapping("ca_runs", values), "options": {}}, pos, **extra)
+        "filters": {"conditions": [*row_filter("run_id", run_id)["conditions"], *only]}, "columns": mapping("ca_runs", values), "options": {}}, pos, **extra)
+
+
+# n8n lets the node that is at work finish when an execution is stopped: that must not reopen a run closed as stopped.
+NOT_STOPPED = tuple({"keyName": "status", "condition": "neq", "keyValue": x} for x in ("stopped", "closed by an admin"))
 
 
 def runs_get(wf, name, pos, column, value):
@@ -734,8 +753,14 @@ function sameToken(a, b) {
 const linkValid = (row, q) => !!(row && row.run_id && row.pending_gate && q.gate === row.pending_gate && sameToken(q.token, row.gate_token));
 // A link of a gate that expired (the run then closed and cleared its token) says so, instead of 'not valid'.
 const expiredRun = (row, q) => !!(row?.status && q?.gate && row.status === `expired: ${GATE_NAMES[q.gate] ?? ''}`);
+// The run's execution ended in n8n: nobody has to answer any more (CA – scheduler closes the run).
+const stoppedRun = (row) => ['__STOPPED__', '__LOST__'].includes(row?.status) || !!(row?.closing && !row.finished_at);
+const stoppedPage = (row, state) => ({ code: 410, html: pageHtml({ kicker: 'No longer waiting', title: 'This run is no longer waiting for a decision',
+  intro: state === 'lost' ? 'The run cannot go on, because n8n no longer has it. Nothing was decided and you do not have to do anything: an admin closes the run, and its closing email then goes to the person who started it.'
+    : row?.status === '__LOST__' ? 'The run could not go on in n8n, so an admin closed it. Nothing was decided and you do not have to do anything. The person who started the run got the closing email. Start a new run if the change is still needed.'
+    : 'The run was stopped in n8n. Nothing was decided and you do not have to do anything. The person who started the run gets a closing email with the run report. Start a new run if the change is still needed.' }) });
 const linkExpired = (row) => { const d = toDT(row?.gate_expires_at); return !!(d && d.toMillis() < Date.now()); };
-"""
+""".replace("__STOPPED__", "stopped").replace("__LOST__", "closed by an admin")
 
 
 # ================================================================ CA – error alert
@@ -746,12 +771,18 @@ def build_error(target):
            notes="The error workflow of every CA workflow (Workflow settings > Error workflow). Must be published.")
     read_settings(wf, "Read settings", (240, 0))
     runs_get(wf, "Find the run", (480, 0), "execution_id", "={{ String($('Workflow failed').first().json.execution?.id ?? 'none') }}")
+    # n8n also runs the error workflow for an execution that was stopped while it was at work.
+    n8n_get(wf, "How n8n ended it", (720, -200), "/executions/{{ String($('Workflow failed').first().json.execution?.id ?? 0) }}")
+    if_true(wf, "Stopped in n8n?", (960, -200), "={{ !!$('Find the run').first().json.run_id && !$('Find the run').first().json.finished_at && "
+            "($json.body?.status === 'canceled' || /^The execution was cancell?ed/.test($('Workflow failed').first().json.execution?.error?.message ?? '')) }}",
+            notes="A run stopped in n8n did not fail: CA – scheduler closes it, with its own email and report.")
+    close_run_call(wf, "Close it as stopped", (1200, -300), "={{ JSON.stringify({ run_id: $('Find the run').first().json.run_id }) }}")
     code(wf, "Compose alert", (720, 0), """
 // An n8n workflow of the framework crashed. If it was running a code run, that run is closed as failed in
 // ca_runs (so the record never says 'analysing' forever) and the alert names it.
 const e = $('Workflow failed').first().json;
 const s = $('Read settings').first().json;
-const row = $input.first().json;
+const row = $('Find the run').first().json;
 const open = !!(row?.run_id && !row.finished_at);
 const body = callout(`<strong>${esc(e.workflow?.name)}</strong> stopped with an error.${open ? ` Run <strong>${esc(row.run_id)}</strong> was closed as failed; start it again once the cause is fixed.` : ''}`, C.bad, C.bad_soft)
   + factsTable([
@@ -792,7 +823,8 @@ return [{ json: {
     a = "$('Compose alert').first().json"
     runs_update(wf, "Close the run as failed", (1440, -80), {
         "status": "failed: workflow error", "summary": f"={{{{ {a}.reason }}}}", "pending_gate": "",
-        "gate_token": "", "gate_page": "", "finished_at": "={{ $now.toISO() }}"}, run_id=f"={{{{ {a}.run_id }}}}")
+        "gate_token": "", "gate_page": "", "finished_at": "={{ $now.toISO() }}"}, run_id=f"={{{{ {a}.run_id }}}}",
+        only=({"keyName": "finished_at", "condition": "isEmpty"},))
     insert(wf, "Log the failure", (1680, -80), "ca_run_events", {
         "run_id": f"={{{{ {a}.run_id }}}}", "at": "={{ $now.toISO() }}", "kind": "run finished",
         "outcome": "failed: workflow error", "actor": "n8n", "detail": f"={{{{ {a}.reason }}}}",
@@ -801,7 +833,10 @@ return [{ json: {
             notes="Not when the submitter is an admin (already told) or the run has no submitter.")
     email(wf, "Email the submitter", (2160, -80), f"={{{{ {a}.submitter.to }}}}", f"={{{{ {a}.submitter.subject }}}}",
           f"={{{{ {a}.submitter.html }}}}", f"={{{{ {a}.from }}}}")
-    wf.chain("Workflow failed", "Read settings", "Find the run", "Compose alert", "Email the alert", "Was a run open?")
+    wf.chain("Workflow failed", "Read settings", "Find the run", "How n8n ended it", "Stopped in n8n?")
+    wf.link("Stopped in n8n?", "Close it as stopped", 0)
+    wf.link("Stopped in n8n?", "Compose alert", 1)
+    wf.chain("Compose alert", "Email the alert", "Was a run open?")
     wf.chain("Was a run open?", "Close the run as failed", "Log the failure", "Tell the submitter?", "Email the submitter")
     return wf.done({})
 
@@ -820,7 +855,9 @@ def build_decision(target):
 
     code(wf, "Show the decision page", (480, 100), onError="continueErrorOutput", lib=True, js=PAGE_JS + r"""
 const q = $('Decision link').first().json.query ?? {};
-const row = $input.first().json;
+const row = $('Find the run').first().json;
+const state = $('Is it still there?').isExecuted ? $('Is it still there?').first().json.state : '';
+if (stoppedRun(row) || ['closed', 'stopping', 'lost'].includes(state)) return [{ json: stoppedPage(row, state) }];
 if (!linkValid(row, q)) return [{ json: expiredRun(row, q) ? expiredPage() : invalidPage() }];
 if (linkExpired(row)) return [{ json: expiredPage() }];
 const gatePage = JSON.parse(row.gate_page);
@@ -829,7 +866,9 @@ return [{ json: { code: 200, html: pageHtml({ kicker: gatePage.kicker, title: ga
 """)
     code(wf, "Check the answer", (480, 380), onError="continueErrorOutput", lib=True, js=PAGE_JS + GITHUB_OUTCOME_JS + r"""
 const b = $('Decision link').first().json.body ?? {};
-const row = $input.first().json;
+const row = $('Find the run again').first().json;
+const state = $('Is it there to answer?').isExecuted ? $('Is it there to answer?').first().json.state : '';
+if (stoppedRun(row) || ['closed', 'stopping', 'lost'].includes(state)) return [{ json: { ok: false, ...stoppedPage(row, state) } }];
 if (!linkValid(row, b)) return [{ json: { ok: false, ...(expiredRun(row, b) ? expiredPage() : invalidPage()) } }];
 if (linkExpired(row)) return [{ json: { ok: false, ...expiredPage() } }];
 const gatePage = JSON.parse(row.gate_page);
@@ -969,43 +1008,51 @@ return [{ json: { code: 500, html: pageHtml({ kicker: 'Something went wrong', ti
         "errorMessage": "={{ 'Decision page failed: ' + ($('What GitHub says').isExecuted ? $('What GitHub says').first().json.error : $('Check the answer').isExecuted ? $('Check the answer').first().json.error : $('Show the decision page').first().json.error) }}"},
         (1200, 700), notes="After the friendly page is sent: fail the execution so CA – error alert emails the team.")
 
-    # The run did not accept the answer. Either it is busy for a moment (a double click), or it was stopped
-    # in n8n. Wait a few seconds, then look again: if the same gate is still open with the same token, the
-    # run was stopped by hand, so the record is corrected (self-healing) and the person is told.
+    # n8n is asked about the run only for a valid link; without an answer from n8n the page works as if it was not asked.
+    ask = "={{ JSON.stringify({ run_id: $json.run_id }) }}"
+    for y, name, find, field in ((100, "Link valid?", "Find the run", "query"), (380, "Link valid to answer?", "Find the run again", "body")):
+        code(wf, name, (360, y - 160), PAGE_JS + f"""
+const row = $('{find}').first().json, q = $('Decision link').first().json.{field} ?? {{}};
+return [{{ json: {{ run_id: row.run_id ?? '', ask: linkValid(row, q) && !linkExpired(row) && !stoppedRun(row) }} }}];
+""", lib=True)
+    if_true(wf, "Ask n8n to show it?", (480, -60), "={{ $json.ask }}")
+    if_true(wf, "Ask n8n to answer it?", (480, 220), "={{ $json.ask }}")
+    close_run_call(wf, "Is it still there?", (600, -120), ask,
+                   notes="CA – scheduler asks n8n about the run. A run stopped in n8n is closed at once and the page says so.")
+    close_run_call(wf, "Is it there to answer?", (600, 160), ask)
+
+    # The run did not accept the answer: a double click, or it was stopped in that very moment. n8n is asked again.
     wf.add("Give the run a moment", "n8n-nodes-base.wait", 1.1, {"resume": "timeInterval", "amount": 5,
                                                                  "unit": "seconds"}, (1200, 400),
            webhookId=nid("ca-decision", "moment/webhook"))
-    runs_get(wf, "Look at the run again", (1440, 400), "run_id", f"={{{{ {a}.run_id }}}}")
-    code(wf, "Was it stopped?", (1680, 400), lib=True, js=PAGE_JS + f"""
-const row = $input.first().json;
-const sent = {a};
-const stopped = !!(row?.run_id && row.pending_gate === sent.gate && sameToken(sent.token, row.gate_token) && !row.finished_at);
-return [{{ json: {{ stopped, run_id: sent.run_id, gate: sent.gate, code: 409, html: pageHtml({{ kicker: 'No longer waiting',
-  title: 'This run is no longer waiting for a decision',
-  intro: stopped
-    ? 'The run was stopped in n8n, so your answer could not be used. The run is now marked as stopped in the run log. Contact the automation team if it should continue.'
-    : 'The decision was already given (for example by a second click). Nothing was changed.' }}) }} }}];
+    close_run_call(wf, "Was it stopped?", (1440, 400), f"={{{{ JSON.stringify({{ run_id: {a}.run_id }}) }}}}")
+    runs_get(wf, "Look at the run again", (1680, 400), "run_id", f"={{{{ {a}.run_id }}}}")
+    code(wf, "Why it was not taken", (1920, 400), lib=True, js=PAGE_JS + f"""
+const row = $input.first().json, sent = {a};
+const state = $('Was it stopped?').first().json.state;
+if (stoppedRun(row) || ['closed', 'stopping', 'lost'].includes(state)) return [{{ json: stoppedPage(row, state) }}];
+const open = !!(row?.run_id && row.pending_gate === sent.gate && sameToken(sent.token, row.gate_token) && !row.finished_at);
+return [{{ json: {{ code: 409, html: pageHtml(open ? {{ kicker: 'Not recorded', title: 'Your answer could not be used just now',
+    intro: 'The run did not take the answer, so nothing was decided. Open the link again in a few minutes. If it keeps failing, contact the automation team and quote the run number from the email.' }}
+  : {{ kicker: 'No longer waiting', title: 'This run is no longer waiting for a decision',
+    intro: 'The decision was already given (for example by a second click). Nothing was changed.' }}) }} }}];
 """)
-    respond(wf, "Send no longer waiting", (1920, 400), "={{ $json.html }}", "={{ $json.code }}")
-    if_true(wf, "Mark it stopped?", (2160, 400), "={{ $('Was it stopped?').first().json.stopped }}")
-    s = "$('Was it stopped?').first().json"
-    runs_update(wf, "Mark the run stopped", (2400, 320), {
-        "status": "stopped", "summary": "Stopped in n8n while waiting for a decision; found when an answer arrived.",
-        "pending_gate": "", "gate_token": "", "gate_page": "", "finished_at": "={{ $now.toISO() }}"},
-        run_id=f"={{{{ {s}.run_id }}}}")
-    insert(wf, "Log the stop", (2640, 320), "ca_run_events", {
-        "run_id": f"={{{{ {s}.run_id }}}}", "at": "={{ $now.toISO() }}", "kind": "run finished",
-        "gate": f"={{{{ {s}.gate }}}}", "outcome": "stopped", "actor": "n8n",
-        "detail": "The execution was stopped by hand; an answer arrived afterwards."})
+    respond(wf, "Send no longer waiting", (2160, 400), "={{ $json.html }}", "={{ $json.code }}")
 
     wf.link("Show the decision page", "Problem page", 1)
     wf.link("Check the answer", "Problem page", 1)
     wf.chain("Problem page", "Send the problem page", "Alert the team")
     wf.link("Decision link", "Find the run", 0)
     wf.link("Decision link", "Find the run again", 1)
-    wf.chain("Find the run", "Show the decision page", "Send the page")
+    wf.chain("Find the run", "Link valid?", "Ask n8n to show it?")
+    wf.link("Ask n8n to show it?", "Is it still there?", 0)
+    wf.link("Ask n8n to show it?", "Show the decision page", 1)
+    wf.chain("Is it still there?", "Show the decision page", "Send the page")
     wf.link("What GitHub says", "Problem page", 1)
-    wf.chain("Find the run again", "Check the answer", "Ask GitHub first?")
+    wf.chain("Find the run again", "Link valid to answer?", "Ask n8n to answer it?")
+    wf.link("Ask n8n to answer it?", "Is it there to answer?", 0)
+    wf.link("Ask n8n to answer it?", "Check the answer", 1)
+    wf.chain("Is it there to answer?", "Check the answer", "Ask GitHub first?")
     wf.link("Ask GitHub first?", "Ask GitHub", 0)
     wf.link("Ask GitHub first?", "Answer valid?", 1)
     wf.chain("Ask GitHub", "What GitHub says", "Answer valid?")
@@ -1013,9 +1060,7 @@ return [{{ json: {{ stopped, run_id: sent.run_id, gate: sent.gate, code: 409, ht
     wf.link("Answer valid?", "Send the problem", 1)
     wf.link("Resume the run", "Send the confirmation", 0)
     wf.link("Resume the run", "Give the run a moment", 1)
-    wf.chain("Give the run a moment", "Look at the run again", "Was it stopped?", "Send no longer waiting",
-             "Mark it stopped?")
-    wf.chain("Mark it stopped?", "Mark the run stopped", "Log the stop")
+    wf.chain("Give the run a moment", "Was it stopped?", "Look at the run again", "Why it was not taken", "Send no longer waiting")
     return wf.done({"errorWorkflow": WF_ERROR})
 
 
@@ -2092,7 +2137,7 @@ return [{ json: { to, subject: copySubject(n.json.subject), html: to ? adminCopy
     code(wf, "Next step", (220, Y), NEXT_STEP_JS, lib=True, history=True,
          notes="The state machine (see the note). Throws on an impossible input, so CA – error alert closes the run.")
     runs_update(wf, "Save the run", (460, Y), {c: f"={{{{ $('Next step').last().json.row.{c} }}}}" for c in STATE_COLUMNS},
-                notes="The run's row, recomputed from its whole history at every step.")
+                only=NOT_STOPPED, notes="The run's row, recomputed from its whole history at every step.")
     code(wf, "Events", (700, Y), "return $('Next step').last().json.events.map((e) => ({ json: e }));")
     insert_events(wf, "Log the events", (940, Y))
     code(wf, "Continue", (1180, Y), """
@@ -2207,7 +2252,7 @@ return [{ json: waits ? { still_working: true, count_from: from } : { ...$('Stag
         "status": f"={{{{ {g}.status }}}}", "pending_gate": f"={{{{ {g}.gate }}}}",
         "gate_token": f"={{{{ {g}.token }}}}", "gate_page": f"={{{{ {g}.gate_page }}}}",
         "resume_url": "={{ $execution.resumeUrl }}", "pending_since": "={{ $now.toISO() }}",
-        "gate_expires_at": f"={{{{ {g}.expires_at }}}}"})
+        "gate_expires_at": f"={{{{ {g}.expires_at }}}}"}, only=NOT_STOPPED)
     code(wf, "Add the attachment", (2860, YG), """
 // The email node attaches files from its input item: the gate, with the Word copy of the draft when there is one.
 const doc = $('Gate with document').last();
@@ -3148,6 +3193,497 @@ return [{{ json: {{ ok: true, action: c.action, client: c.client, message, oca_r
     return wf.done({"errorWorkflow": WF_ERROR, "saveDataSuccessExecution": "none", "saveDataErrorExecution": "all"})
 
 
+# ================================================================ runs whose execution ended in n8n (part of CA – scheduler)
+
+STATUS_STOPPED, STATUS_LOST = "stopped", "closed by an admin"
+
+# n8n's answers about a run, read the same way everywhere. "canceled" is what n8n says of an execution stopped by hand, but
+# also of one that reached n8n's own time limit or was running when n8n shut down, so the texts say "stopped in n8n".
+N8N_SAYS_JS = r"""
+const statusOf = (r) => Number(r?.statusCode) || 0;
+// Why n8n cannot be asked, or '' when it can. r: the answer to GET /workflows/<the code run>. n8n answers 404 for every
+// execution when its key may not see the workflow, so this is asked first: a run is never taken for deleted because of the key.
+function accessProblem(r) {
+  const s = statusOf(r);
+  if (s === 200) return '';
+  if ([401, 403].includes(s)) return `n8n refuses the API key (HTTP ${s}).`;
+  if (s === 404) return "n8n's API does not show the code run workflow to this API key (HTTP 404).";
+  return `n8n's API could not be reached (${s ? `HTTP ${s}` : errText(r?.error ?? 'no answer').slice(0, 200)}).`;
+}
+// The execution that waits at the run's gate: after a Retry in n8n it is another one than the run started with.
+const executionsOf = (row) => [...new Set([String(row.execution_id ?? ''), (String(row.pending_gate ? row.resume_url ?? '' : '').match(/\/webhook-waiting\/(\d+)/) ?? [])[1] ?? ''])].filter((x) => /^\d+$/.test(x));
+// One execution: active | canceled | lost | unknown
+function executionState(r) {
+  const s = statusOf(r), status = String(r?.body?.status ?? '');
+  if (s === 404) return { state: 'lost', why: "n8n no longer has this run's execution (deleted)" };
+  if (s !== 200 || !status) return { state: 'unknown', why: accessProblem(r) || "n8n's answer about the execution was not understood." };
+  if (['running', 'waiting', 'new', 'unknown'].includes(status)) return { state: 'active' };
+  if (status === 'canceled') return { state: 'canceled', at: r.body.stoppedAt ?? '' };
+  return { state: 'lost', why: status === 'success' ? "The run's execution ended in n8n without closing the run" : `The run's execution ended in n8n with status "${status}"` };
+}
+const whereOf = (row) => row.pending_gate ? `while it waited at ${GATE_NAMES[row.pending_gate] ?? row.pending_gate}` : `during the ${row.stage || 'first'} stage`;
+const closingOf = (row) => { try { return JSON.parse(row?.closing || 'null'); } catch (e) { return null; } };
+const nowOf = (body) => { const d = body?.as_of ? toDT(body.as_of) : $now; if (!d) throw new Error(`as_of is not a date: ${body.as_of}`); return d; };
+"""
+
+# Is there a run to ask n8n about at all?
+STOP_FIRST_LOOK_JS = N8N_SAYS_JS + r"""
+const b = $('Close a stopped run').first().json.body ?? {};
+const row = $('Find the stopped run').first().json;
+const now = nowOf(b);
+const answer = (code, state, message) => [{ json: { go: 'answer', code, state, message } }];
+if (!row?.run_id) return answer(404, 'not found', `There is no run ${String(b.run_id ?? '').slice(0, 40)}.`);
+if (!String(row.n8n_execution ?? '').includes('/workflow/__CODE_RUN__/')) return answer(409, 'other layout', `Run ${row.run_id} belongs to the other layout of the workflows.`);
+const c = closingOf(row);
+if (row.finished_at) {
+  if (!c) return answer(200, 'closed', `Run ${row.run_id} is closed already (${row.status}).`);
+  // closed, but its email is not sent yet: the mail server failed, or n8n went down in the middle of it
+  // the check that closed the run writes its history first, so it gets two minutes to send the email itself
+  const busy = c.state === 'sending' ? now.diff(toDT(c.at), 'minutes').minutes < 15 : !c.tried && now.diff(toDT(row.finished_at), 'minutes').minutes < 2;
+  return busy ? answer(200, 'closed', `Run ${row.run_id} is closed; its closing email is being sent.`) : [{ json: { go: 'send', run_id: row.run_id } }];
+}
+const ids = executionsOf(row);
+if (!ids.length) return answer(409, 'unknown', `Run ${row.run_id} has no execution number, so n8n cannot be asked about it.`);
+return [{ json: { go: 'ask', run_id: row.run_id, execution: ids[0], waiting: ids[1] ?? ids[0] } }];
+"""
+
+STOP_VERDICT_JS = N8N_SAYS_JS + r"""
+// Closed only when n8n itself says that the execution was stopped. A slow or waiting run is "waiting" or "running" there,
+// however long it takes. An execution that is gone or crashed is closed only when an admin asks for it (closed_by).
+const b = $('Close a stopped run').first().json.body ?? {};
+const row = $('Find the stopped run').first().json;
+const now = nowOf(b);
+const answer = (code, state, message) => [{ json: { go: 'answer', code, state, message } }];
+const unknown = (why) => answer(503, 'unknown', `${why} Nothing was closed.`);
+const problem = accessProblem($('May n8n be asked?').first().json);
+if (problem) return unknown(problem);
+const states = [$("The run's execution").first().json, $('The execution at the gate').first().json].map(executionState);
+if (states.some((s) => s.state === 'active')) return answer(409, 'open', `n8n still has run ${row.run_id} ${row.pending_gate ? 'waiting' : 'at work'}, so it was not closed. Stop its execution in n8n first; the run then closes by itself within minutes.`);
+const silent = states.find((s) => s.state === 'unknown');
+if (silent) return unknown(silent.why);
+// n8n's Retry goes on with the run in a new execution (retryOf: the one it repeats, which can be a retry itself).
+const lists = [$('Executions at work').first().json, $('Executions waiting').first().json, $('Latest executions').first().json];
+if (lists.some((r) => statusOf(r) !== 200 || !Array.isArray(r.body?.data))) return unknown("n8n's list of executions could not be read.");
+const all = new Map(lists.flatMap((r) => r.body.data).map((e) => [String(e.id), e]));
+const mine = new Set(executionsOf(row));
+for (const e of lists.slice(0, 2).flatMap((r) => r.body.data)) {
+  let x = e;
+  for (let n = 0; x?.retryOf && n < 50; n++) {
+    if (mine.has(String(x.retryOf))) return answer(409, 'open', `Run ${row.run_id} goes on in n8n: its execution was started again with Retry (${e.id}), so it was not closed.`);
+    const before = all.get(String(x.retryOf));
+    if (!before && [...mine].some((id) => Number(id) < Number(x.retryOf))) return unknown(`Execution ${e.id} is a retry of ${x.retryOf}, which n8n did not list, so it could belong to this run.`);
+    x = before;
+  }
+}
+const canceled = states.find((s) => s.state === 'canceled');
+if (canceled) return [{ json: { go: 'close', kind: 'stopped', run_id: row.run_id, now: now.toISO(), stopped_at: canceled.at, by: '', why: '' } }];
+const why = states.find((s) => s.state === 'lost').why, by = String(b.closed_by ?? '').trim();
+if (!by) return answer(409, 'lost', `${why}. An admin closes this run with the Close a lost run form.`);
+return [{ json: { go: 'close', kind: 'lost', run_id: row.run_id, now: now.toISO(), stopped_at: '', by, why } }];
+"""
+
+STOP_RECORD_JS = N8N_SAYS_JS + r"""
+// What the runner did with the run's stages, and the run's last record: status, cost, branch and pull request.
+const v = $('What n8n says').first().json;
+const row = $('Find the stopped run').first().json;
+const r = $('Stop it on the runner').first().json;
+const known = $input.all().map((i) => i.json).filter((e) => e?.run_id);
+const old = closingOf(row), now = toDT(v.now), since = old?.since ?? v.now;
+const answered = statusOf(r) === 200 && Array.isArray(r.body?.jobs), working = answered ? (r.body.working ?? []) : [];
+const waited = now.diff(toDT(since), 'minutes').minutes;
+if ((!answered || working.length) && waited < 60) {
+  // the next check (5 minutes) asks again; nothing is lost meanwhile: reminders stop and the links say why
+  return [{ json: { go: 'wait', run_id: row.run_id, closing: JSON.stringify({ state: 'stopping', since, kind: v.kind, by: v.by }), code: 202, state: 'stopping',
+    message: `Run ${row.run_id} was stopped in n8n. ${answered ? 'The runner is still ending its stage' : 'The runner does not answer yet'}; the run closes when that is done.` } }];
+}
+const n8nHas = new Set(known.filter((e) => e.kind === 'stage result' && e.outcome !== 'no result').map((e) => e.request_id));
+const jobs = (answered ? r.body.jobs : []).filter((j) => !n8nHas.has(j.request_id));
+const sent = known.filter((e) => e.kind === 'stage sent').at(-1);
+const underWay = !!sent && !known.some((e) => e.kind === 'stage result' && e.request_id === sent.request_id);
+const notes = [];
+let cost = Number(row.cost_usd) || 0, minutes = Number(row.agent_minutes) || 0, open = false;
+let { branch, commit, pr_url } = row;
+const byStage = new Map(String(row.cost_by_stage ?? '').split(' · ').map((x) => x.match(/^(\S+) ([\d.]+)$/)).filter(Boolean).map((m) => [m[1], Number(m[2])]));
+for (const j of jobs) {
+  const usd = Number(j.cost_usd) || 0;
+  cost += usd; minutes += (Number(j.duration_seconds) || 0) / 60;
+  if (usd || byStage.has(j.stage)) byStage.set(j.stage, (byStage.get(j.stage) ?? 0) + usd);
+  branch = j.branch || branch; commit = j.commit || commit; pr_url = j.pull_request || pr_url;
+  if (!j.stopped && j.state !== 'running') notes.push(`The ${j.stage} stage had just ended (${j.status === 'done' ? 'done' : j.status === 'needs_input' ? 'with questions' : 'failed'}) when the run was stopped. Its cost, branch and pull request are in this record.`);
+  else if (j.state === 'running') { open = true; notes.push(`The runner could not end the ${j.stage} stage within an hour. An admin should look at the runner: the stage may still cost money.`); }
+  else if (!j.started_at) notes.push(`The ${j.stage} stage was still in the queue. It never started and cost nothing.`);
+  else {
+    open = open || !j.cost_complete;
+    notes.push(`The ${j.stage} stage was at work and was stopped.` + (j.cost_complete ? '' : ' What its last step cost is not known, because Claude reports a cost only when a step ends.')
+      + (j.push_unsure ? ' It was pushing to GitHub at that moment, so the branch may or may not have its last commit.' : ''));
+  }
+}
+if (!answered) {
+  if (underWay) open = true;
+  notes.push(`The runner did not answer for an hour${underWay ? `, so the ${sent.stage} stage could not be stopped and may still cost money` : ''}. An admin should look at the runner.`);
+}
+cost = Math.round(cost * 100) / 100;
+const status = v.kind === 'stopped' ? '__STOPPED__' : '__LOST__';
+const head = v.kind === 'stopped' ? `Stopped in n8n ${whereOf(row)}.` : `${v.why}, ${whereOf(row)}. ${v.by} closed the run.`;
+const summary = [head, ...notes].join(' ').slice(0, 4000);
+const ev = (kind, f) => ({ run_id: row.run_id, at: v.now, kind, stage: '', gate: '', outcome: '', actor: '', detail: '', request_id: '', session_id: '',
+  cost_usd: 0, execution_id: String(row.execution_id ?? ''), ...f });
+const events = [
+  ...jobs.map((j) => ev('stage result', { stage: j.stage, request_id: j.request_id, outcome: j.stopped ? 'stopped' : (j.status ?? j.state), cost_usd: Number(j.cost_usd) || 0,
+    session_id: j.session_id ?? '', detail: String(j.summary || 'Stopped with the run.').slice(0, 4000) })),
+  ev('run finished', { outcome: status, stage: row.stage ?? '', gate: row.pending_gate ?? '', actor: v.kind === 'stopped' ? 'n8n' : v.by, detail: summary }),
+];
+return [{ json: { go: 'close', run_id: row.run_id, events, row: { status, summary, finished_at: v.now, cost_usd: cost,
+  cost_by_stage: [...byStage].map(([k, n]) => `${k} ${n.toFixed(2)}`).join(' · '), agent_minutes: Math.round(minutes * 10) / 10, branch: branch ?? '', commit: commit ?? '',
+  pr_url: pr_url ?? '' },
+  closing: JSON.stringify({ state: 'to send', since, kind: v.kind, by: v.by, why: v.why, stopped_at: v.stopped_at, was: row.status, where: whereOf(row), notes, cost_open: open }) } }];
+"""
+
+STOP_CLAIM_JS = N8N_SAYS_JS + r"""
+// Whoever changes the row's closing text from exactly what it is now sends the email. Everyone else finds it changed.
+const row = $input.first().json, c = closingOf(row);
+const now = nowOf($('Close a stopped run').first().json.body);
+if (!c || !row.finished_at) return [];
+return [{ json: { run_id: row.run_id, before: row.closing, after: JSON.stringify({ ...c, state: 'sending', at: now.toISO(), execution: String($execution.id) }) } }];
+"""
+
+STOP_NOTICE_JS = N8N_SAYS_JS + r"""
+// The closing email and the run report of a run whose execution ended in n8n, from the run's record and its history.
+const s = $('Read the settings').first().json;
+const row = $('Claim the closing email').first().json, c = closingOf(row);
+const client = $('Read the client').first().json;
+const log = $('Read the whole history').all().map((i) => i.json).filter((e) => e?.run_id);
+const admins = adminsOf(s), to = row.approver || admins[0], lost = c.kind === 'lost';
+const costText = `${c.cost_open ? 'at least ' : ''}${usdText(row.cost_usd, row.mode)}${c.cost_open ? '; what the stopped stage still cost is not included' : ''}`;
+const entries = log.filter((e) => ['gate decided', 'gate expired'].includes(e.kind)).map((e) => ({ gate: e.gate, at: e.at,
+  label: e.kind === 'gate expired' ? 'expired' : e.outcome, by: e.gate === 'gate2' && /^n8n/.test(e.actor ?? '') ? 'automatic checks' : e.actor, comment: e.detail ?? '' }));
+const cells = (e, n) => [esc(GATE_NAMES[e.gate] ?? e.gate), esc(cap(e.label)), esc(when(e.at)), esc(e.by), esc(String(e.comment).slice(0, n))];
+const stages = [];
+for (const e of log.filter((x) => x.kind === 'stage result')) {
+  let x = stages.find((y) => y.stage === e.stage);
+  if (!x) stages.push(x = { stage: e.stage, attempts: 0, cost: 0 });
+  x.attempts += 1; x.cost += Number(e.cost_usd) || 0; x.last = e.outcome;
+}
+const LAST = { done: 'Done', needs_input: 'Asked questions', failed: 'Failed', stopped: 'Stopped', 'no result': 'No result', refused: 'Not started' };
+const stageHead = ['Stage', 'Attempts', 'Last result', 'Cost'];
+const stageRows = [...stages.map((x) => [esc(cap(x.stage)), String(x.attempts), esc(LAST[x.last] ?? x.last), `USD ${x.cost.toFixed(2)}`]),
+  ['<strong>Total</strong>', String(stages.reduce((n, x) => n + x.attempts, 0)), '', `<strong>${c.cost_open ? 'at least ' : ''}USD ${(Number(row.cost_usd) || 0).toFixed(2)}</strong>`]];
+const test = row.mode !== 'live';
+const lead = dur(toDT(row.finished_at).diff(toDT(row.started_at), 'seconds').seconds);
+const files = String(row.files_changed ?? '').split('\n').filter(Boolean);
+const title = lost ? 'The run was closed: n8n lost it' : 'The run was stopped in n8n';
+const what = lost ? `${c.why}, ${c.where}. ${c.by} closed the run.` : `The run's execution was stopped in n8n ${c.where}${c.stopped_at ? `, on ${when(c.stopped_at)}` : ''}.`;
+const kept = [row.pr_url ? 'pull request' : '', row.branch ? 'branch' : ''].filter(Boolean);
+const left = kept.length ? `The ${kept.join(' and the ')} stay${kept.length > 1 ? '' : 's'} on GitHub as ${kept.length > 1 ? 'they are' : 'it is'}. ${row.pr_url ? 'Close the pull request and delete the branch there if the change is not needed any more.' : 'Delete the branch there if the change is not needed any more.'}`
+  : 'Nothing of this run is on GitHub.';
+const repo = String(row.code_repo ?? '').replace(/\.git$/, '');
+const branchLink = row.branch ? (/^https:\/\/github\.com\//.test(repo) ? link(`${repo}/tree/${row.branch}`, row.branch) : esc(row.branch)) : 'none';
+const body = callout(esc(what), C.warn, C.warn_soft)
+  + (c.notes ?? []).map((n) => `<p style="margin:0 0 10px">${esc(n)}</p>`).join('') + `<p style="margin:0 0 14px">${esc(left)}</p>`
+  + factsTable([['Was', esc(c.was)], ['Pull request', row.pr_url ? link(row.pr_url) : 'none'], ['Branch', branchLink], ['Lead time', esc(lead)], ['Agent cost', esc(costText)]])
+  + (stages.length ? `<div style="font-weight:600;margin:20px 0 8px">Agent cost by stage</div>` + dataTable(stageHead, stageRows)
+    + (test ? `<div style="font-size:12px;color:${C.muted};margin-top:6px">Test run: sample figures, nothing was charged.</div>` : '') : '')
+  + (entries.length ? `<div style="font-weight:600;margin:20px 0 8px">Decisions</div>` + dataTable(['Gate', 'Decision', 'When', 'By', 'Comment'], entries.map((e) => cells(e, 500))) : '')
+  + (c.report_url ? callout(`<strong>The run report is saved in the client's Google Drive folder.</strong> ${link(c.report_url, 'Open the report')}`, C.accent, C.accent_soft) : '%%REPORT%%')
+  + `<div style="font-size:13px;color:${C.muted};margin-top:16px">The run report (what changed, the checks, every decision, time and cost) is attached.</div>`;
+const clientName = client?.display_name || row.client;
+const report = { html: docHtml({ kicker: 'Run report', title: row.project, rows: [
+    ['Run', esc(row.run_id)], ['Client', esc(`${clientName} (${row.client})`)], ['Category', esc(catLabel(row.category))], ['Outcome', `<b>${lost ? 'Closed by an admin' : 'Stopped in n8n'}</b>`],
+    ['Requested by', esc(row.requested_by || 'not given (API)')], ['Decisions by', esc(row.approver)], ['Started', esc(when(row.started_at))], ['Closed', esc(when(row.finished_at))],
+    ['Lead time', esc(lead)], ['Agent time', `${Number(row.agent_minutes) || 0} min`], ['Agent cost', esc(costText)],
+    ['Pull request', row.pr_url ? `<a href="${esc(row.pr_url)}">${esc(row.pr_url)}</a>` : 'none'], ['Branch', esc(row.branch || 'none')], ['Commit', esc(row.commit || 'none')],
+    ['Rounds', `analyse ${row.rounds_analyse ?? 0}, build ${row.rounds_build ?? 0}`], ...(row.oca_dependencies ? [['OCA dependencies', esc(row.oca_dependencies)]] : [])],
+  note: test ? 'Test run: the agent was simulated.' : '',
+  body: `<h2>Summary</h2><p>${esc(what)}</p>` + (c.notes ?? []).map((n) => `<p>${esc(n)}</p>`).join('') + `<p>${esc(left)}</p>`
+    + `<h2>What changed</h2>` + (files.length ? `<ul>${files.map((f) => `<li>${MD_DOC.code(esc(f))}</li>`).join('')}</ul>` : '<p>No code was changed.</p>')
+    + (row.gate2 ? `<h3>Gate 2: automated checks</h3>` + String(row.gate2).split(' | ').map((x) => `<p>${esc(x)}</p>`).join('') : '')
+    + `<h2>Decisions</h2>` + (entries.length ? docTable(['Gate', 'Decision', 'When', 'By', 'Comment'], entries.map((e) => cells(e, 1500))) : '<p>None.</p>')
+    + `<h2>Time and agent cost</h2>` + (stages.length ? docTable(stageHead, stageRows) : '<p>No stage ran.</p>')
+    + (test ? '<p style="color:#6b7280;font-size:9pt">Test run: sample results and sample cost figures, nothing was charged.</p>' : '') }) };
+return [{ json: { to, copy_to: without(admins, to).join(', '), sender: s.sender_email, subject: `[${row.run_id}] ${title} · ${row.project}`, report, closing: row.closing,
+  run: { run_id: row.run_id, execution_id: row.execution_id, project: row.project, client: row.client, client_name: clientName,
+    drive_enabled: s.drive_enabled === true && !c.report_url, drive_root_folder_id: String(s.drive_root_folder_id ?? '').trim() },
+  html: emailHtml({ preheader: title, kicker: lost ? 'Run closed' : 'Run stopped', title,
+    intro: `This run ends here. ${lost ? '' : 'Nobody has to answer an earlier email: '}${lost ? 'Its' : 'its'} decision links no longer work. Start a new run if the change is still needed.`,
+    facts: runFacts(row), body, footer: runFooter(row, row.n8n_execution) }) } }];
+"""
+
+OVER_JS = N8N_SAYS_JS + r"""
+// Every open run against what n8n says. calls: runs to close now (or whose closing email still has to go out); each is
+// checked once more, on its own, by "Close a stopped run". lost: runs whose execution is gone; only an admin closes those.
+const s = $('Read settings (stops)').first().json;
+const access = $('May n8n be asked? (all)').first().json;
+const runs = $('Open runs of this layout').all().map((i) => i.json);
+let problem = accessProblem(access);
+const calls = [], lost = [];
+if (!problem) {
+  $('Ask n8n about each run').all().forEach((item, i) => {
+    const row = runs[i], x = row.finished_at ? { state: 'canceled' } : executionState(item.json);
+    if (x.state === 'canceled' || row.closing) calls.push(row.run_id);
+    // a run that closes at this very moment is not lost: its record gets a few minutes
+    else if (x.state === 'lost' && $now.diff(toDT(row.updated), 'minutes').minutes >= __GRACE__) lost.push({ ...row, why: x.why });
+    else if (x.state === 'unknown' && [401, 403].includes(statusOf(item.json))) problem = accessProblem(item.json);
+  });
+}
+return [{ json: { calls, lost: problem ? [] : lost, problem, open: runs.filter((r) => !r.finished_at).length, to: adminsOf(s).join(', '), sender: s.sender_email,
+  form: `${String(s.n8n_url ?? '').replace(/\/$/, '')}/form/__FORM__` } }];
+"""
+
+LOST_EMAIL_JS = r"""
+// Once a day, one email for all of them: the runs only an admin can close, or that n8n cannot be asked at all.
+const x = $('What is over').first().json;
+const daily = $('Every day').isExecuted || ($('Check stopped runs now').isExecuted && $('Check stopped runs now').first().json.body?.summary === true);
+if (!daily || !x.to || (!x.problem && !x.lost.length)) return [];
+const n = x.lost.length, one = n === 1;
+const mail = x.problem ? { subject: '[Open runs] n8n cannot be asked about the open runs', kicker: 'Open runs', title: 'n8n cannot be asked about the open runs',
+    intro: `${esc(x.problem)} So the automation cannot see whether ${x.open === 1 ? 'the open run was' : `one of the ${x.open} open runs was`} stopped in n8n. A stopped run is not closed until this works again. Runs that are not stopped go on as usual.`,
+    body: callout('<strong>What to do</strong><br>For a refused key: create a new one in n8n (Settings, n8n API), save it in <code>secrets/n8n_api_key</code> and run <code>n8n/deploy.py</code>. Otherwise check that the public API of n8n is switched on.', C.warn, C.warn_soft), cta: '' }
+  : { subject: `[Open runs] ${n} run${one ? '' : 's'} to close by hand`, kicker: 'Open runs', title: `${n} open run${one ? ' has' : 's have'} no execution in n8n any more`,
+    intro: `${one ? 'This run is' : 'These runs are'} still open in the record, but n8n deleted ${one ? 'its execution' : 'their executions'} or ${one ? 'it' : 'they'} crashed. ${one ? 'It' : 'They'} cannot go on. ${one ? 'It is' : 'They are'} not closed automatically, because n8n does not confirm that ${one ? 'it was' : 'they were'} stopped.`,
+    body: dataTable(['Run', 'Project', 'Submitter', 'Was', 'Reason'], x.lost.map((r) => [link(`${x.form}?run_id=${encodeURIComponent(r.run_id)}`, r.run_id), esc(r.project), esc(r.requested_by), esc(r.status), esc(r.why)]))
+      + `<div style="font-size:13px;color:${C.muted};margin-top:8px">Open a run's link, or the form, and send it: n8n is asked once more, then the run is closed. Its submitter gets the closing email with the run report, and the admins get their copy.</div>`,
+    cta: button(x.form, 'Close a lost run') };
+return [{ json: { to: x.to, sender: x.sender, subject: mail.subject, html: emailHtml({ preheader: mail.title, kicker: mail.kicker, title: mail.title, intro: mail.intro, facts: '', body: mail.body,
+  cta: mail.cta, ctaNote: mail.cta ? 'For admins, signed in to n8n.' : '', footer: 'Sent by the code-automation framework (CA – scheduler), at most once a day.' }) } }];
+"""
+
+
+def n8n_get(wf, name, pos, path, **extra):
+    """One question to n8n's own API. Any answer goes on: the code after it reads the HTTP status."""
+    return wf.add(name, "n8n-nodes-base.httpRequest", 4.2, {
+        "method": "GET", "url": f"={SELF}/api/v1{path}", "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {"timeout": 30000, "response": {"response": {"fullResponse": True, "neverError": True}}}}, pos,
+        credentials=N8N_API, onError="continueRegularOutput", **extra)
+
+
+def close_run_call(wf, name, pos, body, **extra):
+    """Asks CA – scheduler to check one run with n8n, and to close it when n8n says that it was stopped."""
+    return wf.add(name, "n8n-nodes-base.httpRequest", 4.2, {
+        "method": "POST", "url": f"{SELF}/webhook/{CLOSE_RUN_API}", "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth", "sendBody": True, "specifyBody": "json", "jsonBody": body,
+        "options": {"timeout": 90000, "response": {"response": {"neverError": True}}}}, pos, credentials=CA_ADMIN,
+        onError="continueRegularOutput", **extra)
+
+
+def closing_update(wf, name, pos, run_id, before, values, **extra):
+    """Changes a run's row only while its closing text is exactly `before`: one UPDATE, so only one caller can win."""
+    return wf.add(name, "n8n-nodes-base.dataTable", 1.1, {
+        "resource": "row", "operation": "update", "dataTableId": table("ca_runs"), "matchType": "allConditions",
+        "filters": {"conditions": [{"keyName": "run_id", "condition": "eq", "keyValue": run_id},
+                                   {"keyName": "closing", "condition": "eq", "keyValue": before}]},
+        "columns": mapping("ca_runs", values), "options": {}}, pos, **extra)
+
+
+def build_stops(wf):
+    """Runs stopped in n8n. One place closes them ("Close a stopped run", one run per call), whoever finds them: the check
+    every 5 minutes, a gate link, CA – error alert, or an admin's form."""
+    Y = 1100
+    wf.add("Every 5 minutes", "n8n-nodes-base.scheduleTrigger", 1.2, {
+        "rule": {"interval": [{"field": "minutes", "minutesInterval": 5}]}}, (0, Y))
+    wf.add("Every day", "n8n-nodes-base.scheduleTrigger", 1.2, {
+        "rule": {"interval": [{"field": "days", "daysInterval": 1, "triggerAtHour": 8, "triggerAtMinute": 0}]}}, (0, Y + 200),
+        notes="08:00: the same check, and one email to the admins when there are runs only they can close, or when n8n "
+              "cannot be asked.")
+    webhook(wf, "Check stopped runs now", (0, Y + 400), STOPPED_RUNS_PATH, "POST", "onReceived", auth=CA_API,
+            notes="The same check at once (header X-CA-Token). Body {\"summary\": true}: with the daily email.")
+    read_settings(wf, "Read settings (stops)", (240, Y + 200))
+    wf.add("Read the unfinished runs", "n8n-nodes-base.dataTable", 1.1, {
+        "resource": "row", "operation": "get", "dataTableId": table("ca_runs"), "matchType": "anyCondition",
+        "filters": {"conditions": [{"keyName": "finished_at", "condition": "isEmpty"}, {"keyName": "closing", "condition": "isNotEmpty"}]},
+        "returnAll": True}, (480, Y + 200), alwaysOutputData=True,
+        notes="Open runs, and closed ones whose closing email is not sent yet.")
+    code(wf, "Open runs of this layout", (720, Y + 200), N8N_SAYS_JS + f"""
+return $input.all().map((i) => i.json).filter((r) => r?.run_id && String(r.n8n_execution ?? '').includes('/workflow/{CODE_RUN_ID}/'))
+  .map((r) => ({{ json: {{ run_id: r.run_id, project: r.project, requested_by: r.requested_by, status: r.status, finished_at: r.finished_at, closing: r.closing,
+    updated: r.updatedAt, execution: executionsOf(r).at(-1) ?? '0' }} }}));
+""", lib=True)
+    n8n_get(wf, "May n8n be asked? (all)", (960, Y + 200), f"/workflows/{CODE_RUN_ID}", executeOnce=True,
+            notes="First: does n8n answer, and may the key see the code run? Otherwise nothing is closed.")
+    if_true(wf, "n8n answers?", (1200, Y + 200), "={{ $json.statusCode === 200 }}")
+    code(wf, "Runs to ask about", (1440, Y + 100), "return $('Open runs of this layout').all().map((i) => ({ json: { execution: i.json.execution } }));")
+    n8n_get(wf, "Ask n8n about each run", (1680, Y + 100), "/executions/{{ $json.execution }}")
+    code(wf, "What is over", (1920, Y + 200), OVER_JS.replace("__FORM__", CLOSE_RUN_FORM).replace("__GRACE__", "5"), lib=True)
+    code(wf, "Runs to close", (2160, Y + 100), "return $json.calls.map((run_id) => ({ json: { run_id } }));", )
+    close_run_call(wf, "Close each run", (2400, Y + 100), "={{ JSON.stringify({ run_id: $json.run_id }) }}")
+    wf.nodes[-1]["parameters"]["options"]["batching"] = {"batch": {"batchSize": 1, "batchInterval": 200}}
+    code(wf, "Runs only an admin can close", (2160, Y + 320), LOST_EMAIL_JS, lib=True)
+    email(wf, "Email the open runs", (2400, Y + 320), "={{ $json.to }}", "={{ $json.subject }}", "={{ $json.html }}", "={{ $json.sender }}")
+    for start in ("Every 5 minutes", "Every day", "Check stopped runs now"):
+        wf.link(start, "Read settings (stops)")
+    wf.chain("Read settings (stops)", "Read the unfinished runs", "Open runs of this layout", "May n8n be asked? (all)", "n8n answers?")
+    wf.link("n8n answers?", "Runs to ask about", 0)
+    wf.link("n8n answers?", "What is over", 1)
+    wf.chain("Runs to ask about", "Ask n8n about each run", "What is over", "Runs to close", "Close each run")
+    wf.chain("What is over", "Runs only an admin can close", "Email the open runs")
+
+    # ---- one run
+    Y = 1900
+    webhook(wf, "Close a stopped run", (0, Y), CLOSE_RUN_API, "POST", "responseNode", auth=CA_ADMIN,
+            notes="POST {run_id}. Header X-CA-Admin-Token. Asks n8n about the run and closes it only when n8n says that its "
+                  "execution was stopped. {closed_by: <admin>} also closes a run whose execution is gone or crashed.")
+    read_settings(wf, "Read the settings", (240, Y))
+    runs_get(wf, "Find the stopped run", (480, Y), "run_id", "={{ String($('Close a stopped run').first().json.body?.run_id ?? '') }}")
+    code(wf, "First look", (720, Y), STOP_FIRST_LOOK_JS.replace("__CODE_RUN__", CODE_RUN_ID), lib=True)
+    switch(wf, "Then", (960, Y), "={{ $json.go }}", ["ask", "send", "answer"])
+    n8n_get(wf, "May n8n be asked?", (1200, Y - 200), f"/workflows/{CODE_RUN_ID}")
+    look = "$('First look').first().json"
+    n8n_get(wf, "The run's execution", (1440, Y - 200), f"/executions/{{{{ {look}.execution }}}}")
+    n8n_get(wf, "The execution at the gate", (1680, Y - 200), f"/executions/{{{{ {look}.waiting }}}}",
+            notes="The same one, unless the run was started again with n8n's Retry.")
+    for i, (name, query) in enumerate((("Executions at work", "&status=running"), ("Executions waiting", "&status=waiting"),
+                                       ("Latest executions", ""))):
+        n8n_get(wf, name, (1920 + 240 * i, Y - 200), f"/executions?workflowId={CODE_RUN_ID}&limit=250{query}")
+    code(wf, "What n8n says", (2640, Y - 200), STOP_VERDICT_JS, lib=True)
+    if_true(wf, "Close it?", (2880, Y - 200), "={{ $json.go === 'close' }}")
+    wf.add("Stop it on the runner", "n8n-nodes-base.httpRequest", 4.2, {
+        "method": "POST", "url": "=" + RUNNER + "/runs/{{ $json.run_id }}/stop", "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth", "sendBody": True, "specifyBody": "json", "jsonBody": "{}",
+        "options": {"timeout": 60000, "response": {"response": {"fullResponse": True, "neverError": True}}}}, (3120, Y - 260),
+        credentials=CODE_RUNNER, onError="continueRegularOutput",
+        notes="Ends the run's stage, waiting or at work, with its Gate 2 check, and refuses later ones. Answers what each stage came to.")
+    history_of = lambda name, pos, run: wf.add(name, "n8n-nodes-base.dataTable", 1.1, {
+        "resource": "row", "operation": "get", "dataTableId": table("ca_run_events"), "matchType": "allConditions",
+        "filters": row_filter("run_id", run), "returnAll": True}, pos, alwaysOutputData=True)
+    history_of("Read the history", (3360, Y - 260), "={{ $('What n8n says').first().json.run_id }}")
+    code(wf, "How it ended", (3600, Y - 260), STOP_RECORD_JS.replace("__STOPPED__", STATUS_STOPPED).replace("__LOST__", STATUS_LOST), lib=True)
+    if_true(wf, "Everything ended?", (3840, Y - 260), "={{ $json.go === 'close' }}")
+    e = "$('How it ended').first().json"
+    still_open = {"conditions": [{"keyName": "run_id", "condition": "eq", "keyValue": f"={{{{ {e}.run_id }}}}"},
+                                 {"keyName": "finished_at", "condition": "isEmpty"}]}
+    wf.add("Note the stop", "n8n-nodes-base.dataTable", 1.1, {
+        "resource": "row", "operation": "update", "dataTableId": table("ca_runs"), "matchType": "allConditions", "filters": still_open,
+        "columns": mapping("ca_runs", {"closing": f"={{{{ {e}.closing }}}}"}), "options": {}}, (4080, Y - 120), alwaysOutputData=True)
+    code(wf, "Not closed yet", (4320, Y - 120), f"return [{{ json: {{ code: {e}.code, state: {e}.state, message: {e}.message }} }}];")
+    wf.add("Close the run", "n8n-nodes-base.dataTable", 1.1, {
+        "resource": "row", "operation": "update", "dataTableId": table("ca_runs"), "matchType": "allConditions", "filters": still_open,
+        "columns": mapping("ca_runs", {**{k: f"={{{{ {e}.row.{k} }}}}" for k in ("status", "summary", "finished_at", "cost_usd", "cost_by_stage",
+                                                                               "agent_minutes", "branch", "commit", "pr_url")},
+                                       "pending_gate": "", "gate_token": "", "gate_page": "", "resume_url": "", "closing": f"={{{{ {e}.closing }}}}"}),
+        "options": {}}, (4080, Y - 340), alwaysOutputData=True,
+        notes="One UPDATE that works only while the run is open: of two checks at the same moment, one closes it.")
+    if_true(wf, "Closed by this check?", (4320, Y - 340), "={{ !!$json.run_id }}")
+    code(wf, "Closing events", (4560, Y - 400), f"return {e}.events.map((x) => ({{ json: x }}));")
+    insert_events(wf, "Log the closing", (4800, Y - 400))
+    code(wf, "Closed", (5040, Y - 300), "return [{ json: { code: 200, state: 'closed', message: `Run ${$('Find the stopped run').first().json.run_id} is closed.` } }];")
+    code(wf, "Closed by another check", (4560, Y - 180), "return [{ json: { code: 200, state: 'closed', message: `Run ${$('Find the stopped run').first().json.run_id} is closed already.` } }];")
+    body = "={{ JSON.stringify({ ok: $json.state === 'closed', state: $json.state, message: $json.message }) }}"
+    respond(wf, "Answer, then email", (5280, Y - 300), body, "={{ $json.code }}", content_type="application/json")
+    respond(wf, "Answer", (4560, Y + 100), body, "={{ $json.code }}", content_type="application/json")
+    wf.chain("Close a stopped run", "Read the settings", "Find the stopped run", "First look", "Then")
+    wf.link("Then", "May n8n be asked?", 0)
+    wf.link("Then", "Closed", 1)
+    wf.link("Then", "Answer", 2)
+    wf.chain("May n8n be asked?", "The run's execution", "The execution at the gate", "Executions at work", "Executions waiting",
+             "Latest executions", "What n8n says", "Close it?")
+    wf.link("Close it?", "Stop it on the runner", 0)
+    wf.link("Close it?", "Answer", 1)
+    wf.chain("Stop it on the runner", "Read the history", "How it ended", "Everything ended?")
+    wf.link("Everything ended?", "Close the run", 0)
+    wf.link("Everything ended?", "Note the stop", 1)
+    wf.chain("Note the stop", "Not closed yet", "Answer")
+    wf.chain("Close the run", "Closed by this check?")
+    wf.link("Closed by this check?", "Closing events", 0)
+    wf.link("Closed by this check?", "Closed by another check", 1)
+    wf.link("Closed by another check", "Answer")
+    wf.chain("Closing events", "Log the closing", "Closed", "Answer, then email")
+
+    # ---- its closing email, exactly once: whoever claims it sends it
+    X, run = 5520, "$('Find the stopped run').first().json.run_id"
+    runs_get(wf, "Read the closed run", (X, Y - 300), "run_id", f"={{{{ {run} }}}}")
+    code(wf, "To claim", (X + 240, Y - 300), STOP_CLAIM_JS, lib=True)
+    closing_update(wf, "Claim the closing email", (X + 480, Y - 300), "={{ $json.run_id }}", "={{ $json.before }}", {"closing": "={{ $json.after }}"},
+                   notes="Works for one caller only; for any other the flow ends here.")
+    history_of("Read the whole history", (X + 720, Y - 300), f"={{{{ {run} }}}}")
+    wf.add("Read the client", "n8n-nodes-base.dataTable", 1.1, {
+        "resource": "row", "operation": "get", "dataTableId": table("ca_clients"), "matchType": "allConditions",
+        "filters": row_filter("client", "={{ $('Claim the closing email').first().json.client }}"), "returnAll": False, "limit": 1},
+        (X + 960, Y - 300), alwaysOutputData=True, executeOnce=True)
+    code(wf, "Compose the closing email", (X + 1200, Y - 300), STOP_NOTICE_JS, lib=True)
+    m = "$('Compose the closing email').first().json"
+    swap = lambda js: (js.replace("$('Compose notice').last().json", m).replace("$('New run').first().json", m + ".run")
+                       .replace("'Report to Drive: ", "'Closing report: "))
+    if_true(wf, "Closing report to Drive?", (X + 1440, Y - 300), "={{ $json.run.drive_enabled && /^[A-Za-z0-9_-]{10,200}$/.test($json.run.drive_root_folder_id) }}")
+    code(wf, "Closing report document", (X + 1440, Y + 80), swap(REPORT_DOC_JS))
+    drive_chain(wf, "Closing report", X + 1680, Y + 80, "Closing report document", "Closing email with report")
+    code(wf, "Closing email with report", (X + 1680, Y - 300), swap(NOTICE_DOC_JS), lib=True)
+    email(wf, "Email the closing", (X + 1920, Y - 300), "={{ $json.to }}", "={{ $json.subject }}", "={{ $json.html }}", "={{ $json.sender }}",
+          attachments=ATTACH_ALL)
+    wf.nodes[-1]["onError"] = "continueErrorOutput"
+    d = "$('Closing email with report').first().json.drive"
+    closing_update(wf, "The email is sent", (X + 2160, Y - 380), f"={{{{ {m}.run.run_id }}}}", f"={{{{ {m}.closing }}}}", {"closing": ""})
+    closing_update(wf, "Send it at the next check", (X + 2160, Y - 180), f"={{{{ {m}.run.run_id }}}}", f"={{{{ {m}.closing }}}}", {
+        "closing": f"={{{{ JSON.stringify({{ ...JSON.parse({m}.closing), state: 'to send', tried: true, ...({d}.url ? {{ report_url: {d}.url }} : {{}}) }}) }}}}"},
+        notes="The mail server refused it three times: the check every 5 minutes tries again until it goes out.")
+    code(wf, "Copy of the closing", (X + 2400, Y - 380), f"""
+// The admins' copy: same content and attachment, no link.
+const n = $('Closing email with report').first();
+const to = {m}.copy_to;
+return [{{ json: {{ to, subject: copySubject(n.json.subject), html: to ? adminCopy(n.json.html, n.json.to) : '', sender: n.json.sender }}, ...(n.binary ? {{ binary: n.binary }} : {{}}) }}];
+""", lib=True)
+    if_true(wf, "Admins to copy?", (X + 2640, Y - 380), "={{ !!$json.to }}")
+    email(wf, "Email the closing copy", (X + 2880, Y - 440), "={{ $json.to }}", "={{ $json.subject }}", "={{ $json.html }}", "={{ $json.sender }}",
+          attachments=ATTACH_ALL, onError="continueRegularOutput")
+    if_true(wf, "Closing report in Drive?", (X + 3120, Y - 380), f"={{{{ {d}.status !== 'off' }}}}")
+    insert(wf, "Log the closing report", (X + 3360, Y - 380), "ca_run_events", {
+        "run_id": f"={{{{ {m}.run.run_id }}}}", "at": "={{ $now.toISO() }}",
+        "kind": f"={{{{ {d}.status === 'saved' ? 'document saved' : 'document not saved' }}}}", "outcome": "Run report", "actor": "Google Drive",
+        "detail": f"={{{{ {d}.status === 'saved' ? {d}.url + ' (Drive revision ' + {d}.revision + ')' : {d}.reason }}}}",
+        "execution_id": f"={{{{ {m}.run.execution_id }}}}"})
+    if_true(wf, "Closing report saved?", (X + 3600, Y - 380), f"={{{{ {d}.status === 'saved' }}}}")
+    runs_update(wf, "Save the closing folder", (X + 3840, Y - 420), {"drive_folder": f"={{{{ {d}.folder_url }}}}"}, run_id=f"={{{{ {m}.run.run_id }}}}")
+    wf.chain("Answer, then email", "Read the closed run", "To claim", "Claim the closing email", "Read the whole history", "Read the client",
+             "Compose the closing email", "Closing report to Drive?")
+    wf.link("Closing report to Drive?", "Closing report document", 0)
+    wf.link("Closing report to Drive?", "Closing email with report", 1)
+    wf.link("Closing email with report", "Email the closing")
+    wf.link("Email the closing", "The email is sent", 0)
+    wf.link("Email the closing", "Send it at the next check", 1)
+    wf.chain("The email is sent", "Copy of the closing", "Admins to copy?")
+    wf.link("Admins to copy?", "Email the closing copy", 0)
+    wf.link("Admins to copy?", "Closing report in Drive?", 1)
+    wf.link("Email the closing copy", "Closing report in Drive?")
+    wf.link("Closing report in Drive?", "Log the closing report", 0)
+    wf.chain("Log the closing report", "Closing report saved?")
+    wf.link("Closing report saved?", "Save the closing folder", 0)
+
+    # ---- the admins' form, for a run whose execution is gone
+    Y = 3000
+    wf.add("Close a lost run form", "n8n-nodes-base.formTrigger", 2.6, {
+        "authentication": "n8nUserAuth",
+        "formTitle": "Close a lost run",
+        "formDescription": "For a run that is still open in the record although n8n deleted its execution or it crashed. n8n is asked "
+                           "first: a run that still works or waits is never closed here. The submitter gets the closing email with the "
+                           "run report. A run stopped in n8n closes by itself within minutes. Admins only.",
+        "formFields": {"values": [EMAIL_FIELD,
+            {"fieldLabel": "Run number", "fieldName": "run_id", "fieldType": "text", "requiredField": True, "placeholder": "e.g. R-20261224-17205"}]},
+        "responseMode": "onReceived",
+        "options": {"path": CLOSE_RUN_FORM, "buttonLabel": "Check and close the run", "appendAttribution": False,
+                    "includeUserInOutput": True, "customCss": FORM_CSS}}, (0, Y), webhookId=nid("ca-scheduler", "close-form/webhook"),
+        notes="Only n8n logins in ca_settings.admin_emails may use it. The email field says who it was.")
+    read_settings(wf, "Read settings (close)", (240, Y))
+    code(wf, "Who closes what", (480, Y), PEOPLE_JS + r"""
+const f = $('Close a lost run form').first().json, s = $input.first().json;
+const who = companyEmail(f.email, s), login = String(f.user?.email ?? '').toLowerCase();
+const admin = adminsOf(s).some((a) => a.toLowerCase() === login);
+const problem = !admin ? `You are signed in as ${login || 'an unknown user'}, which is not in ca_settings.admin_emails. Ask an admin to close the run.` : who.error;
+return [{ json: { ok: !problem, title: admin ? 'The run was not closed' : 'Only admins can close a run', message: problem, run_id: String(f.run_id ?? '').trim(), closed_by: who.email } }];
+""")
+    if_true(wf, "May they close it?", (720, Y), "={{ $json.ok }}")
+    close_run_call(wf, "Close the lost run", (960, Y - 60), "={{ JSON.stringify({ run_id: $json.run_id, closed_by: $json.closed_by }) }}")
+    done = {"operation": "completion", "respondWith": "text", "options": {"customCss": FORM_CSS, "appendAttribution": False}}
+    wf.add("Show what happened", "n8n-nodes-base.form", 2.5, {**done,
+        "completionTitle": "={{ $json.ok ? 'The run is closed' : $json.state === 'stopping' ? 'The run closes soon' : 'The run was not closed' }}",
+        "completionMessage": "={{ $json.message ? $json.message + ($json.ok ? ' Its submitter gets the closing email.' : '') : 'No answer from n8n: ' + ($json.error?.message ?? 'try again in a few minutes') }}"},
+        (1200, Y - 60), webhookId=nid("ca-scheduler", "close-result/webhook"))
+    wf.add("Say why not", "n8n-nodes-base.form", 2.5, {**done, "completionTitle": "={{ $json.title }}", "completionMessage": "={{ $json.message }}"},
+           (960, Y + 100), webhookId=nid("ca-scheduler", "close-denied/webhook"))
+    wf.chain("Close a lost run form", "Read settings (close)", "Who closes what", "May they close it?")
+    wf.link("May they close it?", "Close the lost run", 0)
+    wf.link("May they close it?", "Say why not", 1)
+    wf.link("Close the lost run", "Show what happened")
+
+
 # ================================================================ CA – scheduler (reminders)
 
 def build_scheduler(target):
@@ -3182,7 +3718,8 @@ for (const item of $input.all()) {{
   const page = JSON.parse(r.gate_page || '{{}}');
   const linkUrl = `${{String(s.n8n_url).replace(/\\/$/, '')}}/webhook/{DECISION_PATH}?run=${{encodeURIComponent(r.run_id)}}&gate=${{r.pending_gate}}&token=${{r.gate_token}}`;
   const waited = Math.floor(now.diff(since, 'hours').hours);
-  out.push({{ json: {{ run_id: r.run_id, gate: r.pending_gate, to: page.recipient || r.approver || adminsOf(s)[0], now: now.toISO(),
+  const execution = (String(r.resume_url ?? '').match(/\\/webhook-waiting\\/(\\d+)/) ?? [])[1] ?? r.execution_id;   // the one that waits
+  out.push({{ json: {{ run_id: r.run_id, execution, gate: r.pending_gate, to: page.recipient || r.approver || adminsOf(s)[0], now: now.toISO(),
     subject: `[${{r.run_id}}] Reminder · ${{page.kicker ?? r.pending_gate}}: ${{page.title ?? 'decision needed'}} · ${{r.project}}`,
     html: emailHtml({{ preheader: `Waiting for ${{waited}} hours`, kicker: `Reminder · ${{page.kicker ?? ''}}`, title: page.title ?? 'A decision is waiting',
       intro: `This run has waited for your decision for ${{waited}} hours.` + (expires ? ` The link expires on ${{esc(when(expires.toISO()))}}; after that the run closes.` : ''),
@@ -3192,25 +3729,32 @@ for (const item of $input.all()) {{
 }}
 return out;
 """, lib=True)
+    n8n_get(wf, "Ask n8n about the gate", (720, -100), "/executions/{{ $json.execution }}")
+    code(wf, "Still waiting?", (840, 100), """
+// No reminder for a run that does not wait in n8n any more. When n8n gives no answer the reminder goes out as usual.
+const said = $input.all().map((i) => i.json);
+return $('Reminders due').all().map((i, k) => ({ json: i.json, pairedItem: k }))
+  .filter((i, k) => said[k]?.statusCode === 200 ? said[k].body?.status === 'waiting' : said[k]?.statusCode !== 404);
+""")
     email(wf, "Email the reminder", (960, 100), "={{ $json.to }}", "={{ $json.subject }}", "={{ $json.html }}",
           "={{ $('Read settings').first().json.sender_email }}")
-    runs_update(wf, "Note the reminder", (1200, 100), {"reminded_at": "={{ $('Reminders due').item.json.now }}"},
-                run_id="={{ $('Reminders due').item.json.run_id }}")
+    runs_update(wf, "Note the reminder", (1200, 100), {"reminded_at": "={{ $('Still waiting?').item.json.now }}"},
+                run_id="={{ $('Still waiting?').item.json.run_id }}")
     insert(wf, "Log the reminder", (1440, 100), "ca_run_events", {
-        "run_id": "={{ $('Reminders due').item.json.run_id }}", "at": "={{ $('Reminders due').item.json.now }}",
-        "kind": "reminder sent", "gate": "={{ $('Reminders due').item.json.gate }}", "actor": "n8n",
-        "detail": "={{ 'Reminder emailed to ' + $('Reminders due').item.json.to }}"})
+        "run_id": "={{ $('Still waiting?').item.json.run_id }}", "at": "={{ $('Still waiting?').item.json.now }}",
+        "kind": "reminder sent", "gate": "={{ $('Still waiting?').item.json.gate }}", "actor": "n8n",
+        "detail": "={{ 'Reminder emailed to ' + $('Still waiting?').item.json.to }}"})
     code(wf, "Copies for the admins", (1680, 100), """
 // The admins get a copy of every reminder, without the link.
 const admins = adminsOf($('Read settings').first().json);
-return $('Reminders due').all().map((i) => ({ json: { to: without(admins, i.json.to).join(', '), subject: copySubject(i.json.subject), html: adminCopy(i.json.html, i.json.to) } }))
+return $('Still waiting?').all().map((i) => ({ json: { to: without(admins, i.json.to).join(', '), subject: copySubject(i.json.subject), html: adminCopy(i.json.html, i.json.to) } }))
   .filter((i) => i.json.to);
 """, lib=True)
     email(wf, "Email the reminder copies", (1920, 100), "={{ $json.to }}", "={{ $json.subject }}", "={{ $json.html }}",
           "={{ $('Read settings').first().json.sender_email }}", onError="continueRegularOutput")
     wf.link("Every 15 minutes", "Read settings")
     wf.link("Run now", "Read settings")
-    wf.chain("Read settings", "Read open runs", "Reminders due", "Email the reminder", "Note the reminder",
+    wf.chain("Read settings", "Read open runs", "Reminders due", "Ask n8n about the gate", "Still waiting?", "Email the reminder", "Note the reminder",
              "Log the reminder", "Copies for the admins", "Email the reminder copies")
 
     # ---- the shared OCA library: every OCA repository of every active client, brought up to date weekly
@@ -3289,7 +3833,9 @@ return [{ json: { to: admins.join(', '), subject: `[OCA library] ${allFailed ? '
     wf.link("Sync OCA now", "Read settings (OCA)")
     wf.chain("Read settings (OCA)", "Read clients (OCA)", "OCA repositories in use", "Sync the OCA library",
              "OCA problems", "Email the OCA problems")
-    return wf.done({"errorWorkflow": WF_ERROR})
+    build_stops(wf)
+    # 5-minute checks would fill n8n's list of executions: only the ones that fail are kept
+    return wf.done({"errorWorkflow": WF_ERROR, "saveDataSuccessExecution": "none", "saveDataErrorExecution": "all"})
 
 
 # ================================================================ CA – all-in-one (single layout)
@@ -3304,9 +3850,10 @@ SECTIONS = [  # (builder, name prefix, title, what it does), top to bottom
     (build_clients, "Clients · ", "4 · Clients",
      "Entry points: the Add a client and Change OCA repositories forms (admins) and the clients API. Registers a "
      "client or changes its OCA repositories, and refreshes the intake form."),
-    (build_scheduler, "Reminders · ", "5 · Reminders and OCA library",
-     "Entry points: every 15 minutes (or on demand) reminds people about gates waiting too long; every Monday (or on "
-     "demand) brings the shared OCA library up to date."),
+    (build_scheduler, "Reminders · ", "5 · Reminders, stopped runs and OCA library",
+     "Entry points: every 15 minutes (or on demand) reminds people about gates waiting too long; every 5 minutes (or on "
+     "demand, or from a gate link) closes runs that were stopped in n8n; a form lets admins close a run n8n lost; every "
+     "Monday (or on demand) brings the shared OCA library up to date."),
     (build_error, "Alert · ", "6 · Error alert",
      "Entry point: any execution of this workflow fails. Closes the affected run and emails the team."),
 ]
@@ -3345,7 +3892,7 @@ def build_all_in_one(target):
             "The whole framework on one canvas, for comparison with the six CA workflows. Same design, same "
             "data tables, own web addresses (`ca-all/...`).\n\n"
             "Six sections below, one per entry point. Each entry point still starts its own execution: a run, a "
-            "click on a gate link, a GitHub event, a client added, the 15-minute check, a failure.\n\n"
+            "click on a gate link, a GitHub event, a client added, the scheduled checks, a failure.\n\n"
             "The error alert is inside this workflow (n8n runs its Error Trigger when this workflow fails).\n\n"
             "Generated by `n8n/build_workflows.py`: change the script, not this canvas."), width=620, height=330)
         return allwf.done(settings)
