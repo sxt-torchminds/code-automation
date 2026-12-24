@@ -8,6 +8,7 @@ Blank templates for the documents a run starts from. Required fields keep the in
 | `TS` | Technical specification: design, objects touched, domain model (the agent drafts it when missing) |
 | `BRS` | Business requirements: goal and the client's terms (optional) |
 | `run-request` | Client, project, system, version, category, repository and branch |
+| `memory/client/glossary.md` | Starter for a client's memory repository: what the client's business words mean, and what each one is in Odoo |
 
 `examples/FS-SAL-07-credit-limit.md` is a complete sample FS (the design document's worked example). Use it to
 test a run when no real specification is at hand.

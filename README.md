@@ -135,6 +135,8 @@ public, otherwise later with `python scripts/github_app_setup.py webhook --url h
 
 Per client: install the app on its code repo and memory repo, then add the client with the **Add a client** form in
 n8n (`n8n/README.md`, "Clients"). The form checks the app can reach both repositories before saving.
+Give the memory repo a glossary: copy `templates/memory/client/glossary.md` to `client/glossary.md` there and fill it in with
+the client's own words. The agent uses it from the next run on; without one, it asks when a word's meaning changes the design.
 
 ## Related repositories
 

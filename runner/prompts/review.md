@@ -8,7 +8,7 @@ Check: every acceptance criterion is implemented and tested, and each test reall
 proven only that the tests fail without the change, not that they are good ones); security (access rules, record rules, sudo use);
 translations of user-facing strings; dependencies (only standard Odoo, repo/ and the client's OCA modules in
 CLAUDE.md: no copied OCA code, and an OCA module is extended rather than duplicated); performance (no queries in loops over large sets); the Odoo version's rules
-(CLAUDE.md); the conventions in rules/, with the "Review" questions of the category's guide; readable names and no
+(CLAUDE.md); the conventions in rules/, with the "Review" questions of rules/domain.md and the category's guide; readable names and no
 dead code; every lint rule the change switches off by a comment (the "lint" check lists them) has a good reason, else
 repair the code and remove the comment. In a module that existed before, judge only what this change touches.
 

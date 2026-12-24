@@ -7,8 +7,9 @@ report and their order, labels, totals). Write what they show into the spec, bec
 When a picture and the text disagree, or a picture you cannot open seems to matter, ask. Look up how the standard system already works in the Odoo source
 (path in CLAUDE.md) and in the client's code in repo/, so the design reuses what exists.
 
-Read the conventions in rules/ (CLAUDE.md lists them). The category's guide says what the design must settle: answer
-each point that applies, from the documents, the code or a question.
+Read the conventions in rules/ (CLAUDE.md lists them). The category's guide and rules/domain.md say what the design must
+settle: answer each point that applies, from the documents, the client's glossary (memory/client/glossary.md, when there is
+one), the code or a question.
 
 Check the client's OCA modules before designing new code (CLAUDE.md, "OCA modules", lists them with their folders):
 when one already does part of the work, read it and build on it (depend on it, extend it) rather than writing the
@@ -24,6 +25,8 @@ Then do one of two things:
    - Summary: what the change does, in two or three sentences
    - Module: the technical name (module field; lower case, starting with x_ unless the client's memory says
      otherwise) and its dependencies
+   - Business terms and rules: the client's words this change is about, each with its meaning and its Odoo model or field;
+     the states involved; the rules that must always hold. Short: only what this change touches
    - Design: models and fields (existing ones reused, new ones added), views, security (groups, access rules),
      methods overridden, with the standard source they extend
    - Acceptance criteria: numbered AC-1, AC-2 ... each in Given / When / Then form, testable
