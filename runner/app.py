@@ -73,6 +73,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import refs_sync
+import secret_scan
 import simulate
 import stages
 
@@ -89,7 +90,9 @@ MAX_PARALLEL_JOBS = int(os.environ.get("MAX_PARALLEL_JOBS", "1"))
 MAX_QUEUED_JOBS = int(os.environ.get("MAX_QUEUED_JOBS", "20"))
 PRIORITY_AGING_MINUTES = int(os.environ.get("PRIORITY_AGING_MINUTES", "60"))
 PRIORITY_RANK = {"high": 0, "normal": 1, "low": 2}
-JOB_RETENTION_DAYS = int(os.environ.get("JOB_RETENTION_DAYS", "30"))   # job files and run workspaces
+JOB_RETENTION_DAYS = int(os.environ.get("JOB_RETENTION_DAYS", "30"))   # job files, run workspaces, agent sessions
+CLAUDE_SESSIONS = os.path.join(os.path.expanduser("~"), ".claude", "projects")
+DELETED = ".deleted-"                                                       # a folder on its way out (see prune)
 RUN_FOLDER = re.compile(r"^R-\d{8}-\d{1,6}$")
 
 CONTRACT_VERSION = "1"
@@ -133,6 +136,17 @@ def now_iso():
 def read_secret(name):
     with open(os.path.join(SECRETS_DIR, name), encoding="utf-8-sig") as f:
         return f.read().strip()
+
+
+def secret_values():
+    """Everything in the secrets folder, for the secret scan's exact comparison. Never log or return the values."""
+    values = []
+    for name in sorted(os.listdir(SECRETS_DIR)):
+        try:
+            values.append(read_secret(name))
+        except (OSError, UnicodeDecodeError):
+            continue                       # not a secret this service may read, so none it could give away
+    return values
 
 
 def claude_auth():
@@ -700,14 +714,63 @@ def read_review_comments(repo, number, review, token):
             for c in data[:MAX_REVIEW_COMMENTS]]
 
 
-PR_STATES = ("open", "merged", "closed", "changes_requested")
+PR_STATES = ("open", "merged", "closed", "changes_requested", "merged_unverified")
+COMMIT_ID = re.compile(r"^[0-9a-f]{7,64}$")
+
+
+def merge_check(pr, reviews, expected, base):
+    """Whether a merged pull request is what the framework approved: the commit Gate 2 checked, merged into the run's base
+    branch, with an approving review of that very commit by a person. GitHub Free cannot enforce this on a private
+    repository, so it is checked afterwards. Returns {"ok", "problems": [...], "approved_by", "commit", "expected"}.
+
+    A person's latest approval or change request counts. The pull request is the app's own, so whoever approves it is
+    not its author; that the reviewer is not the requester cannot be seen (GitHub knows logins, the run knows emails)."""
+    head = str((pr.get("head") or {}).get("sha") or "")
+    into = str((pr.get("base") or {}).get("ref") or "")
+    latest = {}
+    for r in reviews:
+        user, state = r.get("user") or {}, str(r.get("state")).upper()
+        if state in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED") and user.get("login") and user.get("type") != "Bot":
+            latest[user["login"]] = (state, str(r.get("commit_id") or ""))        # GitHub lists them oldest first
+    approved = sorted(u for u, (state, commit) in latest.items() if state == "APPROVED" and commit == head)
+    earlier = sorted(u for u, (state, commit) in latest.items() if state == "APPROVED" and commit != head)
+    against = sorted(u for u, (state, _) in latest.items() if state == "CHANGES_REQUESTED")
+    problems = []
+    if not expected:
+        problems.append("the run has no record of the commit that Gate 2 checked, so the merged commit could not be compared")
+    elif not head.startswith(expected):
+        problems.append(f"the merged commit {head[:12] or '(unknown)'} is not the commit Gate 2 checked ({expected[:12]}): "
+                        "the branch was changed after the checks")
+    if base and into != base:
+        problems.append(f"it was merged into {into or '(unknown)'}, not into the run's base branch {base}")
+    if against:
+        problems.append(f"it was merged although {', '.join(against)} had requested changes")
+    if not approved:
+        problems.append(f"{', '.join(earlier)} approved an earlier commit, not the one that was merged" if earlier
+                        else "nobody approved it in a GitHub review")
+    return {"ok": not problems, "problems": problems, "approved_by": approved, "commit": head, "expected": expected}
+
+
+def read_reviews(repo, number, token):
+    """Every review of a pull request, oldest first (GitHub gives them in pages of 100)."""
+    found = []
+    for page in range(1, 11):
+        status, data = github("GET", f"/repos/{repo}/pulls/{number}/reviews?per_page=100&page={page}", auth=token)
+        if status != 200 or not isinstance(data, list):
+            raise GitHubError(f"GitHub answered HTTP {status} for the reviews of pull request {number}")
+        found += data
+        if len(data) < 100:
+            break
+    return found
 
 
 def pr_status(body):
     """POST /github/pr-status: where a run's pull request stands on GitHub now. CA – GitHub events asks this for
     every run waiting at Gate 3, so a webhook delivery that never arrived (n8n or the tunnel down, a GitHub outage)
     does not leave the run waiting until its gate expires. 'since' is when the gate opened: only a review submitted
-    after it counts. The pull request must be on the run's branch. 'simulate' (tests) names the answer."""
+    after it counts. The pull request must be on the run's branch. A merged one also gets "merge_check" (see
+    merge_check): was it approved, and is it the commit Gate 2 checked ('commit') on the run's 'base' branch.
+    'simulate' (tests) names the answer."""
     repo, number, branch, since = body.get("repo"), body.get("pull_number"), body.get("branch"), body.get("since")
     errors = []
     if not (isinstance(repo, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}", repo)):
@@ -722,14 +785,26 @@ def pr_status(body):
             raise ValueError
     except ValueError:
         errors.append("$.since: must be an ISO 8601 time with a time zone")
+    commit, base = body.get("commit") or "", body.get("base") or ""
+    if not (isinstance(commit, str) and (not commit or COMMIT_ID.match(commit))):
+        errors.append("$.commit: must be the commit Gate 2 checked")
+    if not (isinstance(base, str) and (not base or BRANCH_NAME.match(base))):
+        errors.append("$.base: must be the run's base branch")
     simulate = body.get("simulate")
     if simulate not in (None, False) and simulate not in PR_STATES:
         errors.append(f"$.simulate: must be one of {', '.join(PR_STATES)}")
     if errors:
         return 400, {"error": "request breaks the contract", "details": errors}
     if simulate:
-        answer = {"simulated": True, "state": "merged" if simulate == "merged" else "closed" if simulate == "closed" else "open",
-                  "by": "dev-c" if simulate in ("merged", "closed", "changes_requested") else "", "review": None}
+        merged = simulate in ("merged", "merged_unverified")
+        answer = {"simulated": True, "state": "merged" if merged else "closed" if simulate == "closed" else "open",
+                  "by": "dev-c" if merged or simulate in ("closed", "changes_requested") else "", "review": None}
+        if merged:
+            commit, other = commit or "0" * 40, "f" * 40
+            head = commit if simulate == "merged" else other
+            answer["merge_check"] = merge_check(
+                {"head": {"sha": head}, "base": {"ref": base}},
+                [{"state": "APPROVED", "commit_id": head, "user": {"login": "dev-d"}}] if simulate == "merged" else [], commit, base)
         if simulate == "changes_requested":
             answer["review"] = {"id": 9002, "user": "dev-c", "submitted_at": now_iso(),
                                 "body": "Please handle a customer without a credit limit (simulated, found by the check).",
@@ -748,13 +823,13 @@ def pr_status(body):
             return 409, {"error": f"Pull request {number} is on branch {(pr.get('head') or {}).get('ref')}, not {branch}."}
         answer = {"simulated": False, "state": "open", "by": "", "review": None}
         if pr.get("merged"):
-            answer.update(state="merged", by=str((pr.get("merged_by") or {}).get("login") or ""), at=pr.get("merged_at"))
+            answer.update(state="merged", by=str((pr.get("merged_by") or {}).get("login") or ""), at=pr.get("merged_at"),
+                          merge_check=merge_check(pr, read_reviews(repo, number, token), commit, base))
         elif pr.get("state") == "closed":
             answer.update(state="closed", at=pr.get("closed_at"))
         else:
-            status, reviews = github("GET", f"/repos/{repo}/pulls/{number}/reviews?per_page=100", auth=token)
-            if status != 200 or not isinstance(reviews, list):
-                return 502, {"error": f"GitHub answered HTTP {status} for the reviews of pull request {number}"}
+            reviews = read_reviews(repo, number, token)
+
             def submitted(r):
                 try:
                     return datetime.fromisoformat(str(r.get("submitted_at")).replace("Z", "+00:00"))
@@ -772,7 +847,9 @@ def pr_status(body):
     except GitHubError as e:
         return 502, {"error": str(e)}
     log("pr_status_read", repo=repo, pull_number=number, state=answer["state"],
-        changes_requested=bool(answer["review"]))
+        changes_requested=bool(answer["review"]),
+        **({"merge_ok": answer["merge_check"]["ok"], "merge_problems": answer["merge_check"]["problems"]}
+           if answer.get("merge_check") else {}))
     return 200, answer
 
 
@@ -837,7 +914,8 @@ def check_database():
 
 
 def check_sandbox():
-    """Each Odoo version's Gate 2 sandbox answers: builds are installed and tested there, never in the runner."""
+    """Each Odoo version's Gate 2 sandbox answers and is isolated: builds are installed and tested there, never in the
+    runner, on a copy of their files, with no run's workspace in reach and a clean slate after each check."""
     result, problems = {}, []
     for series, odoo in stages.ODOO_VERSIONS.items():
         url = os.environ.get(odoo["check_url_env"])
@@ -848,10 +926,19 @@ def check_sandbox():
         try:
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
             with opener.open(url.rstrip("/") + "/health", timeout=10) as resp:
-                ok = json.loads(resp.read()).get("ok") is True
-            result[series] = url if ok else f"{url} (not healthy)"
+                health = json.loads(resp.read())
+            ok, isolated = health.get("ok") is True, health.get("isolated") is True
+            lint = str(health.get("lint") or "")
+            result[series] = f"{url} ({lint or 'no lint tools'})" if ok and isolated else f"{url} ({'not isolated' if ok else 'not healthy'})"
             if not ok:
                 problems.append(f"the Odoo {series} sandbox ({url}) is not healthy")
+            elif not isolated:
+                problems.append(f"the Odoo {series} sandbox ({url}) is not isolated: it must run as docker-compose.yml "
+                                "defines it (CHECK_DEDICATED_CONTAINER set, the work volume not mounted). Update the "
+                                "stack: docker compose up -d --build")
+            elif not lint:
+                problems.append(f"the Odoo {series} sandbox ({url}) has no lint tools, so no build can pass Gate 2. Update the "
+                                "stack: docker compose up -d --build")
         except Exception as e:
             result[series] = f"{url} (unreachable)"
             problems.append(f"the Odoo {series} sandbox ({url}) cannot be reached: {str(e)[:150]}")
@@ -895,6 +982,14 @@ def check_agent_settings():
     return {**result, "error": "; ".join(problems)} if problems else result
 
 
+def check_secret_scan():
+    """The secret scanner runs and finds a made-up token. Without it nothing is pushed to GitHub."""
+    try:
+        return {"ok": True, "scanner": secret_scan.selftest()}
+    except (secret_scan.ScanFailed, OSError, subprocess.SubprocessError) as e:
+        return {"ok": False, "error": f"{e}: no stage can push to GitHub until this works"[:300]}
+
+
 def check_oca_refs():
     """The library: the sync service answers; per Odoo version, which OCA repositories are synced (commit), what is
     missing, and whether Odoo Enterprise is held (optional: only when a token is configured)."""
@@ -928,7 +1023,7 @@ def check_oca_refs():
 def selftest():
     checks = {"claude": check_claude(), "github": check_github(), "egress": check_egress(), "test_db": check_database(),
               "gate2_sandbox": check_sandbox(), "odoo_versions": check_odoo_versions(),
-              "agent_settings": check_agent_settings(), "oca_refs": check_oca_refs()}
+              "agent_settings": check_agent_settings(), "secret_scan": check_secret_scan(), "oca_refs": check_oca_refs()}
     result = {"ok": all(c["ok"] for c in checks.values()), "version": VERSION, **checks}
     log("selftest", ok=result["ok"], **{name: c["ok"] for name, c in checks.items()})
     return result
@@ -1237,27 +1332,61 @@ def deliver(job, retry_delays=CALLBACK_RETRY_DELAYS, timeout=30):
     return False
 
 
-def prune_workspaces(cutoff):
-    """Deletes run workspaces (client code, memory, spec documents) untouched since the cutoff. Every stage
-    rewrites the workspace's CLAUDE.md, so its age is the time since the run's last stage."""
-    if not os.path.isdir(WORK_DIR):
-        return
-    for name in os.listdir(WORK_DIR):
-        ws = os.path.join(WORK_DIR, name)
-        if not (RUN_FOLDER.match(name) and os.path.isdir(ws)):
-            continue
-        last = max(os.path.getmtime(p) for p in (ws, os.path.join(ws, "CLAUDE.md"), os.path.join(ws, "run.json"))
-                   if os.path.exists(p))
-        if datetime.fromtimestamp(last, timezone.utc) < cutoff:
-            shutil.rmtree(ws, ignore_errors=True)
-            log("workspace_deleted", run_id=name, days=JOB_RETENTION_DAYS)
+def delete_old_folder(path, files, cutoff, run_id, event):
+    """Deletes a run's folder when it and these files in it are untouched since the cutoff, and no stage of the run waits,
+    runs or has a result on its way. It is renamed first, so a stage never finds half a folder."""
+    with LOCK:
+        last = max(os.path.getmtime(p) for p in (path, *files) if os.path.exists(p))
+        if datetime.fromtimestamp(last, timezone.utc) >= cutoff:
+            return
+        if any(j["request"]["run_id"] == run_id and j["state"] not in ("delivered", "undeliverable") for j in JOBS.values()):
+            return
+        gone = os.path.join(os.path.dirname(path), DELETED + os.path.basename(path))
+        os.rename(path, gone)
+    shutil.rmtree(gone, ignore_errors=True)
+    if os.path.exists(gone):
+        log("cleanup_failed", run_id=run_id, folder=gone, error="some files could not be deleted; tried again at the next cleanup")
+    else:
+        log(event, run_id=run_id, days=JOB_RETENTION_DAYS)
+
+
+def prune(cutoff=None):
+    """Deletes what is older than JOB_RETENTION_DAYS: run workspaces (client code, memory, spec documents), the agent's
+    sessions of those runs (they quote the same), and delivered jobs. Every stage rewrites the workspace's CLAUDE.md,
+    so its age is the time since the run's last stage. At start-up and then once a day."""
+    cutoff = cutoff or datetime.now(timezone.utc) - timedelta(days=JOB_RETENTION_DAYS)
+    sessions = re.sub(r"[^A-Za-z0-9]", "-", os.path.join(WORK_DIR, ""))         # how Claude Code names a folder's sessions
+    for root, prefix, inside, event in ((WORK_DIR, "", ("CLAUDE.md", "run.json"), "workspace_deleted"),
+                                        (CLAUDE_SESSIONS, sessions, None, "sessions_deleted")):
+        for name in os.listdir(root) if os.path.isdir(root) else ():
+            path = os.path.join(root, name)
+            try:
+                if name.startswith(DELETED):                 # an earlier cleanup was interrupted
+                    shutil.rmtree(path, ignore_errors=True)
+                elif name.startswith(prefix) and RUN_FOLDER.match(name[len(prefix):]) and os.path.isdir(path):
+                    files = [os.path.join(path, x) for x in (os.listdir(path) if inside is None else inside)]
+                    delete_old_folder(path, files, cutoff, name[len(prefix):], event)
+            except OSError as e:                             # one folder never stops the others
+                log("cleanup_failed", folder=path, error=str(e)[:200])
+    with LOCK:
+        for request_id, job in list(JOBS.items()):
+            if job["state"] in ("delivered", "undeliverable") and datetime.fromisoformat(job["updated_at"]) < cutoff:
+                del JOBS[request_id]
+                if os.path.exists(job_path(request_id)):
+                    os.remove(job_path(request_id))
+
+
+def daily_cleanup(every=24 * 3600):
+    while not STOPPING.wait(every):
+        try:
+            prune()
+        except Exception as e:                               # tried again tomorrow
+            log("cleanup_failed", error=str(e)[:200])
 
 
 def recover():
     """At start-up, finish what the previous runner process left behind (restart, crash or power loss)."""
     os.makedirs(JOBS_DIR, exist_ok=True)
-    cutoff = datetime.now(timezone.utc) - timedelta(days=JOB_RETENTION_DAYS)
-    prune_workspaces(cutoff)
     to_deliver, to_queue = [], []
     for name in sorted(os.listdir(JOBS_DIR)):
         path = os.path.join(JOBS_DIR, name)
@@ -1274,10 +1403,6 @@ def recover():
             log("job_file_unreadable", file=name, error=str(e)[:200])
             continue
         state = job["state"]
-        if state in ("delivered", "undeliverable"):
-            if datetime.fromisoformat(job["updated_at"]) < cutoff:
-                os.remove(path)
-                continue
         JOBS[request_id] = job
         if state == "queued":
             to_queue.append(job)
@@ -1288,6 +1413,7 @@ def recover():
             log("job_interrupted", request_id=request_id, found="at start-up")
         elif state == "finished":
             to_deliver.append(job)
+    prune()                                                  # with every job known, so no run still at work is touched
     for job in sorted(to_queue, key=lambda j: j["accepted_at"]):
         enqueue(job["request"]["request_id"])
         log("job_requeued", request_id=job["request"]["request_id"])
@@ -1467,13 +1593,14 @@ def startup_check():
 
 # the stages work in the background, so they can wait for GitHub to come back
 STAGES.update(stages.make(type("RunnerHelpers", (), {k: staticmethod(v) if callable(v) and not isinstance(v, type) else v
-    for k, v in {"WORK_DIR": WORK_DIR, "GIT_CREDENTIAL_HELPER": GIT_CREDENTIAL_HELPER, "StageError": StageError,
+    for k, v in {"WORK_DIR": WORK_DIR, "JOBS_DIR": JOBS_DIR, "GIT_CREDENTIAL_HELPER": GIT_CREDENTIAL_HELPER, "StageError": StageError,
                  "GitHubError": GitHubError, "GitHubNotSetUp": GitHubNotSetUp, "log": log, "failure": failure,
                  "GITHUB_RETRY_DELAYS": GITHUB_RETRY_DELAYS,
                  "github": functools.partial(github, delays=GITHUB_RETRY_DELAYS),
                  "installation_for": functools.partial(installation_for, delays=GITHUB_RETRY_DELAYS),
                  "installation_token": functools.partial(installation_token, delays=GITHUB_RETRY_DELAYS),
                  "repo_name": repo_name, "run_process": run_process, "base_env": base_env, "claude_auth": claude_auth,
+                 "secret_values": secret_values,
                  "stage_timeout_seconds": stage_timeout_seconds, "db_password": db_password,
                  "oca_sync": oca_sync}.items()})))
 REQUEST_SCHEMA = load_schema("request.schema.json")
@@ -1491,6 +1618,7 @@ if __name__ == "__main__":
         threading.Thread(target=worker, daemon=True).start()
     recover()
     threading.Thread(target=startup_oca_sync, daemon=True).start()
+    threading.Thread(target=daily_cleanup, daemon=True).start()
     try:
         github_app = f"app {app_config()['app_id']}"
     except GitHubError as e:

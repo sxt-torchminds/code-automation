@@ -77,21 +77,32 @@ had its full time since it started.
 | intake | analyse |
 | any stage asks questions (`needs_input`) | **Questions** gate, then the same stage again with the answers |
 | analyse done | **Gate 1**, on draft v1, v2 …: **Approve** → build (continuing the analyse session); **Request changes** + comment → analyse with the feedback, which writes the next draft; **Reject** + comment → run closed as `rejected: Gate 1`, nothing is built. The submitter also confirms or changes the **category** (see below). With Google Drive on, the draft is also saved in the client's Drive folder and attached as Word (see "Google Drive") |
-| build done or failed with checks | **Gate 2** (automatic): every check ok → review; otherwise the run fails with the failing checks |
-| review done | **Gate 3**: Merged → Gate 4 (or retro when Gate 4 is off); Changes requested + comment → build; Closed → run closed |
+| build done or failed with checks | **Gate 2** (automatic): every check ok → review. A check failed → the submitter decides (see "A failed Gate 2"): **Try again** + optional note → build; **Stop** → `failed: Gate 2`. A build that reports no checks at all fails the run |
+| review done | **Gate 3**: Merged → Gate 4 (or retro when Gate 4 is off), after the merge check (see "GitHub events"); Changes requested + comment → build; Closed → run closed |
 | | Test runs: the submitter records it on the decision page. Live runs: GitHub reports it (Workflow B); the page stays as a manual fallback |
 | | Live runs: a review with comments on lines of code passes those comments to the build with the review's summary |
-| Gate 3 merged | **Gate 4** (`gate4_enabled`): Released → retro; UAT failed + defects + comment → build with the feedback |
+| Gate 3 merged | **Gate 4** (`gate4_enabled`): Released → retro; UAT failed + defects + comment → build with the feedback, on a run branch started again from the merged base branch, then a new pull request (`runner/README.md`, The run branch after a merge) |
 | retro done | **Gate 5**: keep, edit (wording, level: client or project) or reject each lesson, and optionally add one → `remember` with the kept and added ones, or done when there is none |
 | a temporary failure, or no result in time | **Retry** gate: Retry (same input, new attempt) or Stop. At most 2 retries per stage |
 | a permanent failure | run failed |
-| a gate not answered within `gate_expiry_hours` | run expired (a reminder is sent first, after `reminder_hours`) |
-| more than `max_rounds` attempts at analyse or build | run failed (retries and answered questions do not count as rounds) |
+| a gate not answered within `gate_expiry_hours` | run expired; at Retry, Cost limit and a failed Gate 2: run failed, with the reason (a reminder is sent first, after `reminder_hours`) |
+| more than `max_rounds` attempts at analyse or build | run failed (retries, answered questions and tries after a failed Gate 2 do not count as rounds) |
 | the run's agent cost has reached its limit (`max_run_cost_usd`) when a stage is due | **Cost limit** gate: Continue with a higher limit for this run (more than already spent) → that stage; Stop → `failed: cost limit` |
 
+**A failed Gate 2.** Nobody can pass a failed check by hand: the only way to the review is a build whose checks all pass.
+The email and the page show every check, the branch, the cost so far and the tries left.
+- **Try again** sends the build again. It continues its own session and files, gets the failed checks as `feedback`
+  (gate `gate2`) and the submitter's note as a note. It may ask questions, and the cost limit applies as for any stage.
+- At most **two** more builds per round (`MAX_GATE2_TRIES`), then the run ends as `failed: Gate 2`. A new round (Gate 3
+  or UAT sent the work back) has two again.
+- When the secret scan stopped the build, nothing is on GitHub; the page says so, and the next build goes on from the
+  files kept in the run's workspace (`runner/README.md`, Secret scan).
+- `ca_runs.gate2` holds the latest automatic result, then the decisions.
+
 **Notes for the agent.** Every page has a comment box, except Gate 5, which has *Add your own lesson*. A comment that
-sends work back (Request changes, Changes requested, UAT failed) reaches that stage as `feedback`. A comment given
-with an answer that sends nothing back (Approve, Merged, Released, Retry) is a **note**: it goes with every later
+sends work back (Request changes, Changes requested, UAT failed) reaches that stage as `feedback`; the review and the
+retro after a build get the build's too, so neither takes a requested change for one nobody asked for. A comment given
+with an answer that sends nothing back (Approve, Merged, Released, Retry, Try again) is a **note**: it goes with every later
 stage as `input.notes` (gate, outcome, note, who, when), including retries, so a person can tell the agent how to do
 something without rejecting the work. A Reject comment closes the run and is the reason in the closing email.
 
@@ -122,6 +133,7 @@ The person who submits a run decides everything about it. The admins (`admin_ema
 | Questions, Gates 1, 3, 4 and 5 | **Decides** | No |
 | Cost limit | **Decides** | Copy |
 | Retry (a stage failed) | **Decides** | Copy |
+| Gate 2 failed: try again or stop | **Decides** | Copy |
 | Reminder | Yes, with the link | Copy |
 | Workflow error (the run is closed) | What happened, and to start a new run | Own alert, with the link to the execution |
 | Client added or deactivated, OCA repositories changed | Yes | Yes |
@@ -151,9 +163,14 @@ The person who submits a run decides everything about it. The admins (`admin_ema
 | `ca_clients` | client: short name, name, code repo, memory repo, default branch, Odoo version and edition, OCA repositories (`oca_repos`, comma-separated), active, who added or changed it and when | by CA – clients, and by CA – code run when Gate 1 adds an OCA repository; by people for small edits |
 
 `ca_runs` holds the status, stage, rounds, one column per gate (every decision, oldest first, with who, when and the
-comment, and at Gate 1 the draft version it judged), the Gate 2 checks, branch, commit, pull request, files changed, the client's OCA repositories and the OCA modules the change depends on (`oca_repos`, `oca_dependencies`), agent session, cost (total, per stage, the run's limit), agent minutes, the open gate, the run's Google Drive folder, and links to the n8n
+comment, and at Gate 1 the draft version it judged), the Gate 2 checks (of the final commit, with the reviewer's fixes), branch, commit, pull request, files changed, the client's OCA repositories and the OCA modules the change depends on (`oca_repos`, `oca_dependencies`), agent session, cost (total, per stage, the run's limit), agent minutes, the open gate, the run's Google Drive folder, and links to the n8n
 execution. Together with `ca_run_events` it gives the framework's metrics: approvals at first submission, rounds,
 time to decision, UAT defects, cost per run, lessons kept.
+
+**How long n8n keeps the documents.** A run's execution holds the uploaded documents. n8n deletes finished executions by
+its own setting, `EXECUTIONS_DATA_MAX_AGE` (n8n's default: 336 hours, 14 days; not set on the laptop, so the default
+counts). It applies to every workflow of that n8n, so check it on the server and agree the time with the clients. The
+runner's copies are deleted after 30 days (`runner/README.md`, Cleanup).
 
 ### Settings (`ca_settings`)
 
@@ -245,7 +262,7 @@ first (oldest first among equals; a stage that has waited an hour moves up a lev
 Each run keeps a copy of its client's repositories, Odoo version and edition (`ca_runs`), and sends them to the runner
 with every stage (`client_profile`); editing the client later does not change a run already started.
 
-`mode` (optional, default `live`) is `live` or a test scenario (`sim-pass`, `sim-questions`, `sim-build-questions`, `sim-gate2-fail`,
+`mode` (optional, default `live`) is `live` or a test scenario (`sim-pass`, `sim-questions`, `sim-build-questions`, `sim-gate2-fail`, `sim-gate2-retry`,
 `sim-review-retry`, `sim-slow`, `sim-github`): test scenarios are answered by the runner's simulation (no AI, no cost).
 
 ## Clients
@@ -350,6 +367,22 @@ runner for the review's comments on lines of code (`POST /github/review-comments
 `path:line (who): comment` under the summary. If they cannot be read, the run still goes on, with a note to read them
 on the pull request.
 
+**Was the merge approved?** GitHub Free cannot lock a private repository's main branch, so anyone who may write to it can
+merge without a review, or add a commit after the checks. Every merge is therefore checked with GitHub, whichever way it
+is learned (runner `POST /github/pr-status`, `merge_check`): a person approved it in a review, that review and the merge
+are of the commit Gate 2 checked last (`ca_runs.commit`: the build's, then the review's), it went into the run's base
+branch, and nobody's change request was still open.
+
+- Verified: the run's record says "approved by …; the commit Gate 2 checked", and the Gate 4 page names both.
+- Not verified: the run goes on, since a merge cannot be taken back from here, but the record says `NOT VERIFIED` with
+  the reasons, `merge not verified` is logged, the admins get an email at once (no link to decide), and the Gate 4 page
+  shows the reasons above the answer. With Gate 4 off, the record, the log and the email remain.
+- GitHub cannot be asked at that moment: nothing is decided; `github check failed` is logged and the 10-minute check
+  asks again.
+
+The check reports, it does not prevent: only branch protection (a paid GitHub plan) does. It also cannot see whether the
+reviewer is the submitter, because GitHub knows logins and the run knows email addresses; the names are shown instead.
+
 **Missed deliveries.** GitHub does not resend a delivery that failed (n8n or the tunnel down). Every 10 minutes
 CA – GitHub events compares each live run that has waited at Gate 3 for more than 10 minutes with GitHub itself
 (runner `POST /github/pr-status`): merged, closed, or a review that requested changes after the gate opened (and was
@@ -384,7 +417,8 @@ step:
    (`odoo-test-db`) and the egress proxy.
 2. **Self-test**: `docker exec code-automation-runner-1 python3 /runner/app.py selftest`. Every part must say
    `"ok": true`: `claude` (a tiny real call, under USD 0.01), `github` (the app and where it is installed), `egress`
-   (a site off the allowlist is refused), `test_db`, `gate2_sandbox` (one sandbox per Odoo version), `odoo_versions`.
+   (a site off the allowlist is refused), `test_db`, `gate2_sandbox` (one sandbox per Odoo version), `odoo_versions`,
+   `secret_scan` (without it nothing is pushed).
 3. **The client**: registered in `ca_clients` (the Add a client form checks it), the GitHub App installed on its
    code repository and its memory repository, the client's Odoo version (`20.0` or `16.0`) and edition. For the first
    run use `test-client` (`test-client-addons`, `memory-test-client`), not a real client.
@@ -448,7 +482,8 @@ python n8n/tests/run_tests.py happy github           # some of them
 
 Each scenario starts a real run through the Intake API, reads the real emails in Mailpit, opens and submits the real
 decision pages, sends GitHub webhook deliveries signed with the app's webhook secret (as GitHub does) and checks the
-record through the n8n API. `python n8n/tests/run_tests_extra.py` (about 20 minutes) covers the rarer paths: who
+record through the n8n API. `python n8n/tests/run_tests_extra.py` (about 20 minutes) covers the rarer paths: a merge that is not
+verified, by all three ways it is learned (record, log, Gate 4 page, admin email), and one that cannot be checked at that moment; who
 gets which email, every expiry, results the simulation cannot give, size limits, a stage waiting in the runner's queue,
 and n8n waking a run too early (below). Run one suite at a time. The runner has its own tests (runner README, Tests).
 
@@ -470,15 +505,17 @@ node n8n/tests/test_markdown.js [file.md ...]
 | `questions_reject` | Questions loop; the answers reach analyse; Gate 1 Request changes needs a comment, reaches analyse as feedback (not a note), the next draft is v2 and the record names v1; closed at Gate 3 |
 | `gate1_reject` | Gate 1 Reject needs a comment; the run closes as `rejected: Gate 1` without building; the page and the email give the reason |
 | `notes` | A note with Approve, Retry, Merged and Released reaches every later stage (build, the retried review, retro, remember), in order, and not the attempt before it; a lesson added at Gate 5 is saved when every proposed one is rejected |
-| `build_loops` | Questions at build; Gate 3 changes requested; Gate 4 UAT failed with a defect count; all lessons rejected |
+| `build_loops` | Questions at build; Gate 3 changes requested; Gate 4 UAT failed with a defect count; all lessons rejected; the change requests of Gates 3 and 4 reach every later build and review, and the retro |
 | `round_limit` | A fourth spec round fails the run with the reason |
-| `gate2_fail` | Failing checks stop the run; the email lists them, with the cost by stage and a run report showing the failed checks |
+| `gate2_fail` | Failing checks open the Gate 2 decision: email and page list them with the branch, cost and tries left; the admins get a copy without links; an answer without a decision is refused. Stop ends the run with the reason, the cost by stage and a run report showing the failed checks. Try again twice, then the run ends by itself; the tries are not rounds and every note reaches the build |
+| `gate2_retry` | Try again: the build continues its session with the failed checks and the note, passes, and the run goes on to review; a later change request is a new round without the old failures |
+| `secret_stop` | A build stopped by the secret scan (project name with `[secret]`): the Gate 2 email, the last email and the run report name file and line and say that nothing was pushed; no branch is shown |
 | `retry` | A temporary review failure: Retry continues with a new attempt; Stop fails the run |
 | `slow` | No result within the wait limit opens the retry gate; the late result of the first attempt is ignored |
 | `live_preflight` | Live mode reaches the real runner stages: for a client whose repository the GitHub App cannot reach, analyse stops before Claude is called (nothing spent) and the run fails with the plain reason |
 | `security` | API token required; every bad field reported; forged, other-gate and used links refused; the resume URL alone cannot wake a run; bad answers re-shown; a level other than client or project refused |
-| `github_missed` | Missed deliveries: a gate opened moments ago and an open pull request are left alone; a change request found on GitHub (with its line comment) decides Gate 3, recorded as found by the check and logged as caught up; the merge is then found at once with Check GitHub now |
-| `cost_limit` | The limit reached before review opens the Cost limit gate (review not sent); a limit at or below the amount spent, or none, is refused; Continue goes on with the new limit (logged, the comment reaches the agent); Stop ends as `failed: cost limit` with an email |
+| `github_missed` | Missed deliveries (the merge check of the extra scenario `merge_not_verified` covers unapproved merges): a gate opened moments ago and an open pull request are left alone; a change request found on GitHub (with its line comment) decides Gate 3, recorded as found by the check and logged as caught up; the merge is then found at once with Check GitHub now |
+| `cost_limit` | The limit reached before review opens the Cost limit gate (review not sent); a limit at or below the amount spent, or none, is refused; Continue goes on with the new limit (logged, the comment reaches the agent); Stop ends as `failed: cost limit` with an email; reached when a person asks for another build after a failed Gate 2, Continue sends that build with what failed |
 | `github` | The Gate 3 page offers no hand-made outcome, and a Merged posted to it anyway is refused while the pull request is open; GitHub's ping answered; unsigned, wrongly signed and malformed deliveries refused (401); events from other repos, other branches, unknown runs and approvals ignored and logged; changes requested (with the review's line comments, simulated) and merge wake the run; a late event is ignored |
 | `stopped` | A run stopped in n8n is detected by the next answer and marked stopped |
 | `large_spec` | A 240 KB technical spec draft renders in the email and on the page |

@@ -14,7 +14,7 @@ run lives in its workspace, so a gate can pause the run for days and the next st
                               by the runner before every stage
   /work/<run_id>/CLAUDE.md    the run's facts and rules for the agent, written by the runner before every stage
   /work/<run_id>/oca.json     the client's OCA repositories for the Gate 2 checks, written before every stage
-  /work/<run_id>/run.json     what the runner keeps between stages: the module name and the agent sessions
+  /work/<run_id>/run.json     what the runner keeps between stages: the module name, the agent sessions and the test-first proof
 
 OCA (refs_sync.py): the shared, read-only OCA library is /refs/oca-<series>/<repo>/. The agent may read only the
 repositories the client runs in production (client_profile.oca_repos), and only those may be dependencies (Gate 2
@@ -25,10 +25,25 @@ Who does what:
   - The agent (Claude Code) reads, writes code inside the repo and runs the Gate 2 checks. It holds no GitHub token
     and may run only the tools listed in TOOLS: no other shell commands, no network but the Claude API (egress
     proxy).
+  - The agent's Git commands go through runner/git_guard.py (it is the "git" of this image): no option that writes a file
+    or reads one outside the repository. The runner also never trusts the clone's own Git settings: it writes them anew
+    before it uses the clone (clean_git_settings), because a setting can name a program to run.
+  - Everything the runner sends to GitHub passes the secret scan first (secret_scan.py): the files of the commit, the
+    pull request's text, the lessons. A secret in the code stops the push; in a text it is taken out.
   - The runner clones, commits, pushes and opens the pull request with a GitHub App installation token that is
     limited to the client's repositories and expires within an hour. The token reaches git through the environment
     (credential helper), never a URL or a file.
-  - Gate 2 is judged by the runner's own run of the checks after the agent has finished (adapters/odoo/check.py).
+  - Gate 2 is judged by the runner's own run of the checks after the agent has finished (adapters/odoo/check.py), in a
+    sandbox that gets a copy of the module and the spec and has no access to this workspace (runner/check_server.py).
+
+The build is two steps in one agent session (tests_step, then the code):
+  1. The agent may only write the module's tests/, __manifest__.py and __init__.py. The runner checks with Git that nothing else
+     changed, runs the tests on the code without the change (check.py --before), and commits and pushes them when each criterion
+     has a test that fails there for the right reason. The proof is kept in run.json before the push, so a build that is
+     interrupted afterwards goes on with step 2.
+  2. The agent writes the code. The Gate 2 check "test_first" (judge_proof) needs the proof of every acceptance criterion and of
+     every change request of Gate 3 and 4 (CR-1, CR-2 ...). A proven test that changed later is proved again.
+  A run whose build had passed before this proof existed says "not recorded" (built_before); any other run without a proof fails.
 
 Instructions: playbooks/<category>/system.md and stages/<stage>.md when the playbook has them, otherwise the
 built-in prompts in runner/prompts/. Conventions: adapters/odoo/rules/ and playbooks/<category>/guide.md.
@@ -36,6 +51,7 @@ Model and effort per stage: STAGE_DEFAULTS (Opus, high effort, for analyse, buil
 n8n caps the whole run (max_run_cost_usd).
 """
 import glob
+import hashlib
 import json
 import os
 import re
@@ -48,6 +64,7 @@ import zlib
 from datetime import datetime
 
 import refs_sync
+import secret_scan
 
 GIT_BASE_URL = os.environ.get("GIT_BASE_URL", "https://github.com").rstrip("/")   # tests point this at local repos
 # Model and effort of each stage. Thinking and checking (analyse, review) and writing the code (build) get the
@@ -106,8 +123,8 @@ def oca_dirs(repos, series=None):
     return [os.path.join(oca_library_path(series), r) for r in repos]
 
 
-def tools(stage, folders=(), ws=""):
-    """folders: what the agent may read besides the workspace: the client's Odoo source first, then the client's OCA
+def tools(stage, folders=(), ws="", only=()):
+    """only: the files in repo/ the agent may write (the tests step), instead of all of them. folders: what the agent may read besides the workspace: the client's Odoo source first, then the client's OCA
     repositories and (for an Enterprise client) Odoo Enterprise. ws: the workspace, so that the read-only git commands
     also work with the repository's full path, which agents tend to use."""
     source, *more = list(folders) or [ODOO_SOURCE]
@@ -118,7 +135,8 @@ def tools(stage, folders=(), ws=""):
     for folder in more:
         read += [f"Read(/{folder}/**)", f"Glob(/{folder}/**)", f"Grep(/{folder}/**)"]
     if stage in ("build", "review"):
-        return read + ["Edit(./repo/**)", "Write(./repo/**)", f"Bash(python3 {CHECK_SCRIPT}:*)"]
+        return read + [f"{tool}(./repo/{path})" for path in (only or ["**"]) for tool in ("Edit", "Write")] + [
+            f"Bash(python3 {CHECK_SCRIPT}:*)"]
     return read
 
 
@@ -140,7 +158,11 @@ SCHEMAS = {
                                                        "reason": {"type": "string"}}}}},
     "build": {"type": "object", "additionalProperties": False, "required": ["status", "summary"], "properties": {
         "status": {"enum": ["done", "failed", "needs_input"]}, "summary": {"type": "string", "maxLength": 4000},
-        "questions": QUESTIONS, "report": {"type": "string"}}},
+        "questions": QUESTIONS, "report": {"type": "string"},
+        # one format for both steps of the build: a different one would make the session's prompt cache useless
+        "explained": {"type": "array", "maxItems": 50, "items": {
+            "type": "object", "required": ["id", "reason"], "properties": {
+                "id": {"type": "string"}, "reason": {"type": "string", "maxLength": 1000}}}}}},
     "review": {"type": "object", "additionalProperties": False, "required": ["status", "summary", "report"],
                "properties": {"status": {"enum": ["done", "needs_input"]}, "summary": {"type": "string", "maxLength": 4000},
                               "questions": QUESTIONS, "report": {"type": "string"}}},
@@ -211,15 +233,16 @@ def lesson_level(level):
     return {"client": "client", "global": "client"}.get(level, "project")
 
 
-def claude_argv(stage, prompt, system, kind, resume=None, folders=(), ws=""):
+def claude_argv(stage, prompt, system, kind, resume=None, folders=(), ws="", only=(), budget=None):
     """The Claude Code command line of one stage. folders: what the agent may read besides the workspace (see tools):
-    the client's Odoo source, its own OCA repositories and, for an Enterprise client, Odoo Enterprise; nothing else."""
+    the client's Odoo source, its own OCA repositories and, for an Enterprise client, Odoo Enterprise; nothing else. only: see
+    tools. budget: what is left of the stage's spending cap, for a second call in one stage."""
     argv = ["claude", "-p", "Read CLAUDE.md in the working directory first.\n\n" + prompt,
             "--output-format", "json", "--json-schema", json.dumps(SCHEMAS[stage]),
-            "--max-budget-usd", f"{STAGE_BUDGET_USD[stage]:g}",
+            "--max-budget-usd", f"{STAGE_BUDGET_USD[stage] if budget is None else budget:g}",
             "--permission-mode", "dontAsk", "--permission-prompts", "none",
             "--append-system-prompt", system, "--add-dir", *(list(folders) or [ODOO_SOURCE]),
-            "--allowedTools", *tools(stage, folders, ws), "--disallowedTools", *DENIED]
+            "--allowedTools", *tools(stage, folders, ws, only), "--disallowedTools", *DENIED]
     if kind == "api_key":
         argv.insert(1, "--bare")       # no local hooks or settings: every run starts the same way
     argv += ["--model", STAGE_MODEL[stage], "--effort", STAGE_EFFORT[stage]]
@@ -264,6 +287,61 @@ GIT_STALL_SECONDS = 120                 # git gives up on a connection that has 
 
 def connection_lost(git_error):
     return bool(CONNECTION_LOST.search(git_error)) and not REFUSED.search(git_error)
+
+
+# The only Git settings the runner accepts in a clone the agent has worked in.
+GIT_SETTINGS = """[core]
+\trepositoryformatversion = 0
+\tfilemode = true
+\tbare = false
+\tlogallrefupdates = true
+[remote "origin"]
+\turl = {url}
+\tfetch = +refs/heads/*:refs/remotes/origin/*
+"""
+
+
+def clean_git_settings(path, url):
+    """Writes the clone's Git settings anew, and removes the files that could point Git to other ones. A setting can name
+    a program that Git starts by itself (core.fsmonitor, filters, diff drivers), with the runner's rights."""
+    folder = os.path.join(path, ".git")
+    if os.path.islink(folder) or not os.path.isdir(folder):
+        raise ValueError(f"{path} is not a clone made by the runner")
+    for name in ("commondir", "config.worktree", "config.lock", "config"):
+        full = os.path.join(folder, name)
+        if os.path.isdir(full) and not os.path.islink(full):
+            shutil.rmtree(full)
+        elif os.path.lexists(full):
+            os.unlink(full)
+    with open(os.path.join(folder, "config"), "x", encoding="utf-8") as fh:
+        fh.write(GIT_SETTINGS.format(url=url))
+
+
+# What the review and the retro are told about the change requests of Gate 3 and Gate 4, which the build got before them.
+ASKED_LATER = {
+    "review": "People asked for the change requests above after the spec was approved, and the build has worked on them. They "
+              "count like the spec, and where they differ from it, they win. Check that each one is met and tested. Never "
+              "undo one, and never report one as missing from the spec.",
+    "retro": "People asked for the change requests above after the spec was approved, so what was built for them was requested. "
+             "In ts_asbuilt, give each one as a difference, with who asked for it. Never call one unrequested, in a lesson or "
+             "anywhere else."}
+
+FROM_GATES = ("gate3", "gate4")        # their change requests are CR-1, CR-2 ... of the run, in the order they were made
+
+
+def change_requests(inp):
+    """The change requests made after Gate 1, in order: number n is CR-n. n8n sends all of the run with every stage."""
+    return [fb for fb in inp.get("feedback") or [] if fb.get("gate") in FROM_GATES]
+
+
+def cell(text, limit=300):
+    """Text for one cell of a Markdown table."""
+    return re.sub(r"\s+", " ", str(text)).strip()[:limit].replace("|", "\\|")
+
+
+MERGED_BEFORE = ("\n\n## Your earlier work is merged\n\nThe pull request of your earlier work was merged. repo/ now starts "
+                 "from {base} as it is today: it has your work, and maybe changes other people made since. Read the files "
+                 "again before you change them, and change only what is asked for now.")
 
 
 class AgentFailed(Exception):
@@ -334,10 +412,12 @@ def make(h):
             raise h.StageError(f"The GitHub App is not set up on this runner: {e}")
 
     def git(job, cwd, *args, token=None, ok_codes=(0,)):
-        env = h.base_env()
-        # hooks off: a hook in the repo's .git would otherwise run with the runner's rights (and the token on push)
+        # only the settings given here and the clone's own (clean_git_settings): none of the machine or a home folder
+        env = {**h.base_env(), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
+        # hooks off: a hook in the repo's .git would otherwise run with the runner's rights (and the token on push);
+        # no program watching the files, and no look into a repository inside the repository (it has settings of its own)
         cfg = ["-c", f"user.name={BOT_NAME}", "-c", f"user.email={BOT_EMAIL}", "-c", "advice.detachedHead=false",
-               "-c", "core.hooksPath=/dev/null"]
+               "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "diff.ignoreSubmodules=all"]
         if token:                       # git talks to GitHub: a lost connection is tried again, then a Retry gate
             env["GH_TOKEN"] = token
             cfg += ["-c", "credential.helper=", "-c", f"credential.helper={h.GIT_CREDENTIAL_HELPER}",
@@ -357,17 +437,20 @@ def make(h):
     def remote(repo):
         return f"{GIT_BASE_URL}/{repo}.git"
 
-    def sync_repo(job, ws, url, token, folder, depth=None):
-        """Clones the repository into the workspace, or fetches it when it is there already."""
+    def sync_repo(job, ws, url, token, folder, depth=None, fresh=False):
+        """Clones the repository into the workspace, or fetches it when it is there already (fresh: always a new clone)."""
         repo = h.repo_name(url)
         path = os.path.join(ws, folder)
-        if os.path.isdir(os.path.join(path, ".git")):
-            git(job, path, "remote", "set-url", "origin", remote(repo))
+        if os.path.isdir(os.path.join(path, ".git")) and not fresh:
+            clean_git_settings(path, remote(repo))
             git(job, path, "fetch", "--prune", "origin", token=token)
         else:
-            if os.path.exists(path):
+            if os.path.islink(path):
+                os.unlink(path)
+            elif os.path.exists(path):
                 shutil.rmtree(path)
             git(job, ws, "clone", "--no-tags", *(["--depth", str(depth)] if depth else []), remote(repo), folder, token=token)
+            clean_git_settings(path, remote(repo))
         ignore_compiled_files(path)
         return path
 
@@ -400,6 +483,7 @@ def make(h):
         """The workspace for a stage: code repo, memory repo, spec copies and CLAUDE.md. Returns facts."""
         r = job["request"]
         p = r["client_profile"]
+        deadline = time.monotonic() + h.stage_timeout_seconds(r) - SECONDS_KEPT_FOR_RUNNER       # for all agent calls together
         series = str(p.get("version", ""))
         odoo = ODOO_VERSIONS.get(series)
         if not odoo:
@@ -419,9 +503,7 @@ def make(h):
         mem_path = os.path.join(ws, "memory")
         if memory and p.get("memory_repo"):
             _, mem_token = token_for(p["memory_repo"], {"contents": "read"})
-            sync_repo(job, ws, p["memory_repo"], mem_token, "memory", depth=1)
-            if has_commits(job, mem_path):
-                git(job, mem_path, "reset", "--hard", "-q", "@{u}", ok_codes=(0, 128))
+            sync_repo(job, ws, p["memory_repo"], mem_token, "memory", depth=1, fresh=True)      # read only, and small
         os.makedirs(mem_path, exist_ok=True)
         spec_markdown(job, ws)
         oca = client_oca(p)
@@ -433,7 +515,7 @@ def make(h):
                        "enterprise": ent["path"]}, fh)
         os.replace(os.path.join(ws, "oca.json.tmp"), os.path.join(ws, "oca.json"))
         enterprise = ent["path"] if edition == "enterprise" else ""
-        facts = {"ws": ws, "repo": os.path.join(ws, "repo"), "code_repo": code_repo, "token": code_token, "base": base,
+        facts = {"ws": ws, "deadline": deadline, "repo": os.path.join(ws, "repo"), "code_repo": code_repo, "token": code_token, "base": base,
                  "branch": f"run/{r['run_id']}", "module": state(ws).get("module", ""), "oca": oca,
                  "oca_library": library, "series": series, "source": odoo["source"], "edition": edition,
                  "enterprise": enterprise, "enterprise_commit": ent["commit"] if enterprise else "",
@@ -694,13 +776,23 @@ Rules:
                     return fh.read()
         raise h.StageError(f"No instructions for the {name} stage (runner/prompts/{name}.md is missing).")
 
-    def from_people(inp):
-        parts = []
+    def from_people(inp, stage):
+        parts, number = [], 0
         if inp.get("answers"):
             parts.append("## Answers to your questions\n\n" + inp["answers"])
         for fb in inp.get("feedback") or []:
-            parts.append(f"## Change request ({fb.get('gate')}, {fb.get('outcome')}, by {fb.get('decided_by', '')})\n\n"
+            if fb.get("gate") == "gate2":
+                parts.append("## Your last build failed these Gate 2 checks\n\n" + str(fb.get("comment", "")) + "\n\nYour work is "
+                             "still in repo/. Find the cause of each one and repair it, then run the full checks. The Odoo log "
+                             "of each build is in report/check-build-<n>.log (the highest number is the last build), the one of the "
+                             "tests without the code in report/check-tests-<n>.log. Never weaken a test or a check to make it pass.")
+                continue
+            number += fb.get("gate") in FROM_GATES
+            name = f"CR-{number} " if fb.get("gate") in FROM_GATES else ""
+            parts.append(f"## Change request {name}({fb.get('gate')}, {fb.get('outcome')}, by {fb.get('decided_by', '')})\n\n"
                          + str(fb.get("comment", "")))
+        if inp.get("feedback") and stage in ASKED_LATER:
+            parts.append(ASKED_LATER[stage])
         notes = inp.get("notes") or []
         if notes:
             parts.append("## Notes from the approver (follow them)\n\n" + "\n".join(
@@ -715,27 +807,35 @@ Rules:
                     "inside the module, as the spec's fallback says.") for d in decided))
         return ("\n\n" + "\n\n".join(parts)) if parts else ""
 
-    def agent(job, stage, prompt, f, resume=None):
+    def agent(job, stage, prompt, f, resume=None, only=()):
         """One headless Claude Code call, with what the client's facts allow it to read (f["folders"]) and the client's
-        Gate 2 sandbox. Returns (structured answer, session id, cost)."""
+        Gate 2 sandbox. Returns (structured answer, session id, cost). A stage may call it more than once: the calls share the
+        stage's time limit and spending cap, and the cost is always the one of the whole stage so far. only: see tools."""
         r = job["request"]
         problems = stage_settings_errors()
         if problems:
             raise AgentFailed("The runner's model settings are wrong: " + "; ".join(problems), False)
         auth, kind = h.claude_auth()
         env = {**h.base_env(), **auth, **check_env(f["series"])}
+        spent = job.get("cost_usd")
+        budget = round(STAGE_BUDGET_USD[stage] - (spent or 0), 2)
+        capped = (f"The {stage} stage reached its spending cap of USD {STAGE_BUDGET_USD[stage]:g} (STAGE_BUDGET_{stage.upper()}) "
+                  "before it finished.")
+        if budget <= 0:
+            raise AgentFailed(f"Claude Code stopped: {capped}", False, spent, resume)
         argv = claude_argv(stage, prompt, instructions(r["category"], "system"), kind, resume, f["folders"],
-                           workspace(r))
-        timeout = max(300, h.stage_timeout_seconds(r) - SECONDS_KEPT_FOR_RUNNER)
+                           workspace(r), only, budget)
+        timeout = max(300, round(f["deadline"] - time.monotonic()))
         h.log("agent_started", request_id=r["request_id"], stage=stage, resume=bool(resume),
-              budget_usd=STAGE_BUDGET_USD[stage], model=STAGE_MODEL[stage], effort=STAGE_EFFORT[stage])
+              budget_usd=budget, model=STAGE_MODEL[stage], effort=STAGE_EFFORT[stage])
         code, out, err = h.run_process(job, argv, env, timeout, cwd=workspace(r))
+        clean_git_settings(f["repo"], remote(f["code_repo"]))       # before the runner's next Git command
         try:
             reply = json.loads(out[out.index("{"):])
         except ValueError:
             reply = None
         if not isinstance(reply, dict):
-            raise AgentFailed(f"Claude Code gave no readable answer (exit {code}): {(err or out).strip()[-400:]}", True)
+            raise AgentFailed(f"Claude Code gave no readable answer (exit {code}): {(err or out).strip()[-400:]}", True, spent)
         # The session's total is kept in run.json before anything can fail, so the next call of the session (another
         # stage or attempt) is charged only for its own work. Spending of a call that was cut off is in the next total.
         total, session = reply.get("total_cost_usd"), reply.get("session_id")
@@ -745,20 +845,22 @@ Rules:
         cost = call_cost(total, totals.get(resume) if resume else None)
         if session and cost is not None:
             state(workspace(r), session_costs={**totals, session: total})
+        call = cost
+        if spent is not None:
+            cost = round(spent + (call or 0), 6)
         job["agent"], job["cost_usd"] = agent_used(reply, stage), cost
-        h.log("agent_finished", request_id=r["request_id"], stage=stage, cost_usd=cost,
+        h.log("agent_finished", request_id=r["request_id"], stage=stage, cost_usd=call,
               session_cost_usd=total, turns=reply.get("num_turns"),
               outcome=reply.get("subtype"))
         if reply.get("is_error") or code != 0:
             text = str(reply.get("result") or reply.get("subtype") or err.strip()[-300:])
             if resume and "no conversation found" in text.lower():
                 h.log("agent_session_missing", request_id=r["request_id"], session=resume)
-                return agent(job, stage, prompt, f, resume=None)
+                return agent(job, stage, prompt, f, None, only)
             status = reply.get("api_error_status")
             retryable = status in (429, 500, 502, 503, 504, 529) or "overloaded" in text.lower()
             if reply.get("subtype") == "error_max_budget_usd":
-                text = (f"The {stage} stage reached its spending cap of USD {STAGE_BUDGET_USD[stage]:g} "
-                        f"(STAGE_BUDGET_{stage.upper()}) before it finished.")
+                text = capped
                 retryable = False
             raise AgentFailed(f"Claude Code stopped: {text[:600]}", retryable, cost, session)
         answer = reply.get("structured_output")
@@ -789,22 +891,282 @@ Rules:
             env["PGPASSWORD"] = h.db_password()
         return {**env, "ODOO_SERIES": series}
 
-    def run_checks(job, f, label):
+    def check_script(job, f, label, *more):
+        """Runs adapters/odoo/check.py for the runner. Returns what it printed."""
         env = {**h.base_env(), **check_env(f["series"])}
         argv = ["python3", CHECK_SCRIPT, "--repo", "repo", "--module", f["module"], "--ts", "report/ts_approved.md",
-                "--base", f"origin/{f['base']}", "--report", f"report/check-{label}.log"]
+                "--base", f"origin/{f['base']}", "--report", f"report/check-{label}.log", "--facts", *more]
         code, out, err = h.run_process(job, argv, env, 1800, cwd=f["ws"])
         try:
             data = json.loads(out.strip().splitlines()[-1])
-        except (ValueError, IndexError):
+            data["checks"]
+            return data
+        except (ValueError, IndexError, KeyError, TypeError):
             raise h.StageError(f"The Gate 2 checks did not run: {(err or out).strip()[-400:]}")
+
+    def run_checks(job, f, label, explained=None):
+        """The Gate 2 checks on the work as it is now, "test_first" included. Returns (checks, files changed); the proof they
+        belong to is in f["proof"], for keep_proof."""
+        data = check_script(job, f, label)
         f["oca_used"] = (data.get("oca") or {}).get("dependencies") or []
         f["enterprise_used"] = (data.get("enterprise") or {}).get("dependencies") or []
         f["odoo_release"] = data.get("odoo") or ""
         if f["odoo_release"] and not f["odoo_release"].startswith(f["series"]):     # never a wrong sandbox, silently
             raise h.StageError(f"The Gate 2 checks for this Odoo {f['series']} client ran on Odoo "
                              f"{f['odoo_release']}: the runner's sandbox settings are wrong ({ODOO_VERSIONS[f['series']]['check_url_env']}).")
+        data["checks"]["test_first"], f["proof"] = judge_proof(job, f, data, label, explained or {})
         return data["checks"], data.get("files_changed", [])
+
+    # ------------------------------------------------------------ test-first (adapters/odoo/check.py --before)
+
+    def test_files(f):
+        """All that the tests step may change, as Git names it."""
+        return [f"{f['module']}/tests/", f"{f['module']}/__manifest__.py", f"{f['module']}/__init__.py"]
+
+    def first_command(f, before, ids):
+        return (f"python3 {CHECK_SCRIPT} --repo repo --module {f['module']} --ts report/ts_approved.md --base origin/{f['base']} "
+                f"--report report/check-first.log --before {before}" + (f" --criteria {','.join(ids)}" if ids else ""))
+
+    def proof_state(f):
+        return state(f["ws"]).get("test_first") or []
+
+    def keep_proof(f, rounds):
+        state(f["ws"], test_first=rounds)
+
+    def built_before(job, f):
+        """Whether a build of this run had passed Gate 2 before the test-first proof existed: None, or how many change requests
+        were built then. Only the runner's own job files say so (a passed build without the check "test_first"); nothing in the
+        repository or missing from run.json does."""
+        kept = state(f["ws"]).get("built_before")
+        if kept is not None:
+            return kept
+        built = None
+        for path in glob.glob(os.path.join(glob.escape(h.JOBS_DIR), glob.escape(job["request"]["run_id"]) + "-build-*.json")):
+            try:
+                with open(path, encoding="utf-8") as fh:
+                    old = json.load(fh)
+                result, req = old.get("result") or {}, old["request"]
+                if (req["run_id"] == job["request"]["run_id"] and req["stage"] == "build" and not req.get("simulate")
+                        and result.get("status") == "done" and result.get("checks") and "test_first" not in result["checks"]):
+                    built = max(built or 0, len(change_requests(req.get("input") or {})))
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                continue
+        if built is not None:
+            state(f["ws"], built_before=built)               # the job files are deleted after 30 days
+        return built
+
+    def due_round(job, f, inp):
+        """What still needs its tests, or None: the criteria of the approved spec at the first build, later the change requests of
+        Gates 3 and 4 that came since. {"ids": [] for the spec, or ["CR-1"], "before": the commit without the change}"""
+        rounds, old = proof_state(f), built_before(job, f)
+        head = git(job, f["repo"], "rev-parse", "HEAD")
+        if not any(not r["ids"] for r in rounds) and old is None:
+            return {"ids": [], "before": git(job, f["repo"], "merge-base", f"origin/{f['base']}", "HEAD")}
+        known = {i for r in rounds for i in r["ids"]} | {f"CR-{n}" for n in range(1, (old or 0) + 1)}
+        new = [f"CR-{n}" for n in range(1, len(change_requests(inp)) + 1) if f"CR-{n}" not in known]
+        return {"ids": new, "before": head} if new else None
+
+    def finish_tests_push(job, f):
+        """The proof is kept just before its tests are pushed. When the runner was stopped in between, the tests are pushed now;
+        when that is no longer possible, the proof is dropped and the tests step runs again."""
+        rounds = proof_state(f)
+        waiting = [r for r in rounds if r.get("pushed") is False]
+        for r in waiting:
+            head = git(job, f["repo"], "rev-parse", "HEAD")
+            there = git(job, f["repo"], "rev-parse", "-q", "--verify", r["commit"] + "^{commit}", ok_codes=(0, 1, 128))
+            if head != r["commit"]:
+                parent = git(job, f["repo"], "rev-parse", r["commit"] + "~1", ok_codes=(0, 128)) if there else ""
+                if not there or not (parent == head or (f.get("from_base") and is_ancestor(job, f, parent, f"origin/{f['base']}"))):
+                    rounds.remove(r)
+                    continue
+                git(job, f["repo"], "reset", "-q", "--hard", r["commit"])
+                push(job, f)
+            r["pushed"] = True
+        if waiting:
+            keep_proof(f, rounds)
+
+    def changed_since_head(job, f):
+        """{path: fingerprint} of everything in the working copy that differs from the last commit, ignored files too (a client's
+        .gitignore must not hide one), without compiled Python."""
+        out = git(job, f["repo"], "diff", "-z", "--no-renames", "--name-only", "HEAD") + "\0" + git(
+            job, f["repo"], "ls-files", "-z", "--others")
+        found = {}
+        for path in {p for p in out.split("\0") if p}:
+            if "__pycache__/" in path or path.endswith((".pyc", ".pyo")):
+                continue
+            full = os.path.join(f["repo"], path)
+            if os.path.islink(full):
+                found[path] = "link " + os.readlink(full)
+            elif os.path.isfile(full):
+                with open(full, "rb") as fh:
+                    found[path] = hashlib.sha256(fh.read()).hexdigest()
+            else:
+                found[path] = ""                    # deleted, or a folder that is a repository of its own
+        return found
+
+    def put_back(job, f, paths):
+        """Undoes changes the tests step may not make: back to the last commit, and new files away."""
+        root = os.path.realpath(f["repo"])
+        for path in paths:
+            full = os.path.join(root, path.rstrip("/"))
+            if not (os.path.realpath(os.path.dirname(full)) + os.sep).startswith(root + os.sep):
+                continue                            # behind a link that leads out of the repository: not ours to touch
+            if os.path.isdir(full) and not os.path.islink(full):
+                shutil.rmtree(full, ignore_errors=True)
+            elif os.path.lexists(full):
+                os.unlink(full)
+            if git(job, f["repo"], "ls-tree", "--name-only", "HEAD", "--", path):
+                git(job, f["repo"], "checkout", "-q", "HEAD", "--", path)
+
+    def reasons_given(answer):
+        """{criterion: reason} for what the agent says cannot have a test that fails first."""
+        out = {}
+        for item in answer.get("explained") or []:
+            m = re.fullmatch(r"(AC|CR)[-_ ]?0*([1-9]\d*)", str((item or {}).get("id", "")).strip(), re.I)
+            reason = re.sub(r"\s+", " ", str((item or {}).get("reason", ""))).strip()[:500]
+            if m and len(reason) >= 10:
+                out[f"{m[1].upper()}-{m[2]}"] = reason
+        return out
+
+    def round_result(data, explained):
+        """What one run without the change proves: ({criterion: {"tests": {name: how it failed}} or {"explained": reason, "tests"}},
+        what is missing). A criterion of the spec may only be explained when it has a new test that ran and passed already; a
+        change request also when it has none (a label, a comment)."""
+        if data.get("problem"):
+            return {}, [f"the tests could not be judged: {data['problem']}"]
+        proven, missing = {}, []
+        for name, c in (data.get("criteria") or {}).items():
+            of = lambda what: {t["test"]: str(t["how"])[:300] for t in c.get("tests") or [] if t["result"] == what}      # noqa: E731,B023
+            if c["ok"]:
+                proven[name] = {"tests": of("failed")}
+            elif name in explained and (of("passed") or (name.startswith("CR-") and not c.get("tests"))):
+                proven[name] = {"explained": explained[name], "tests": of("passed")}
+            else:
+                missing.append(f"{name}: {c['problem']}")
+        return proven, missing if proven or missing else ["no criterion was judged"]
+
+    def tests_step(job, f, inp, due, resume, attempt):
+        """Step 1 of the build: the agent writes the tests, the runner proves that they fail without the change, then commits and
+        pushes them. One round of corrections. Returns (result when the build ends here or None, session, reasons given)."""
+        r = job["request"]
+        ids, before = due["ids"], due["before"]
+        what = ("Write tests for every acceptance criterion (AC-n) of report/ts_approved.md." if not ids else
+                f"Write tests for {', '.join(ids)}: the change request{'s' if len(ids) > 1 else ''} with that number below. The tests of "
+                "the acceptance criteria are there already; change one only when the request changes what it checks.")
+        ask = (instructions(r["category"], "tests") + f"\n\n## What to test now\n\n{what}\n\nThe check without the change:\n    "
+               + first_command(f, before, ids) + from_people(inp, "build")
+               + (MERGED_BEFORE.format(base=f["base"]) if f.get("merged_tip") else ""))
+        explained, missing, answer, session, cost = {}, [], {}, resume, None
+
+        def stop_here(result):
+            state(f["ws"], not_pushed=git(job, f["repo"], "rev-parse", "HEAD"))      # the next build goes on from these tests
+            return result, session, explained
+        for turn in (1, 2):
+            were = changed_since_head(job, f)
+            answer, session, cost = agent(job, "build", ask, f, session, only=[
+                p + "**" if p.endswith("/") else p for p in test_files(f)])
+            state(f["ws"], sessions={**state(f["ws"]).get("sessions", {}), "build": session})
+            now = changed_since_head(job, f)
+            stray = sorted(p for p in {**were, **now} if were.get(p) != now.get(p) and not (
+                p.startswith(test_files(f)[0]) or p in test_files(f)[1:]))
+            put_back(job, f, stray)
+            if answer["status"] == "needs_input":
+                return stop_here(asked(answer, session, cost))
+            explained.update(reasons_given(answer))
+            data = check_script(job, f, f"tests-{attempt}", "--before", before, *(["--criteria", ",".join(ids)] if ids else []))
+            proven, missing = round_result(data, explained)
+            if stray:
+                missing.insert(0, f"this step changes only the module's tests/, __manifest__.py and __init__.py, but {len(stray)} other "
+                                  f"file(s) changed and were put back: {', '.join(stray[:5])}")
+            if not missing and not ids and all(c.get("explained") for c in proven.values()):
+                if not state(f["ws"]).get("asked_nothing_new"):
+                    state(f["ws"], asked_nothing_new=True)
+                    return stop_here({"status": "needs_input", "session_id": session, "cost_usd": cost, "summary": (
+                        "Every acceptance criterion is met already, before anything is built: no test fails on the client's system as it "
+                        "is now."), "questions": [(
+                            "Is there still something to build? All tests of the acceptance criteria pass without any change. "
+                            + " ".join(f"{k}: {c['explained']}" for k, c in proven.items())
+                            + " Say what is still missing, or confirm that the build should go on with these tests only.")[:2000]]})
+            if not missing:
+                done = {**due, "criteria": proven, "index": data.get("tests_index") or {}, "pushed": False}
+                done["first"] = done["index"]
+                message = f"{r['run_id']}: tests first ({', '.join(proven)}), before the code"[:200]
+                try:
+                    done["commit"] = commit(job, f, message, test_files(f)) or git(job, f["repo"], "rev-parse", "HEAD")
+                except secret_scan.SecretFound as e:
+                    missing = [f"{e}. Nothing was pushed to GitHub"]
+                else:
+                    keep_proof(f, [*proof_state(f), done])           # first: when the runner stops now, the next build pushes
+                    push(job, f)
+                    keep_proof(f, [*proof_state(f)[:-1], {**done, "pushed": True}])
+                    h.log("tests_proven", run_id=r["run_id"], criteria=list(proven), commit=done["commit"],
+                          explained=[k for k, c in proven.items() if c.get("explained")])
+                    return None, session, explained
+            h.log("tests_not_proven", run_id=r["run_id"], turn=turn, missing=missing[:10])
+            ask = ("The runner has checked your tests. This is still missing:\n\n" + "\n".join(f"- {m}" for m in missing)
+                   + "\n\nRepair the tests (still no code), and run the check without the change again. For a criterion whose test passes "
+                   "already because the system does it today, give the reason in explained.")
+        check = {"ok": False, "summary": ("No code was written yet: " + " / ".join(missing))[:1000]}
+        return stop_here({
+            "status": "failed", "summary": str(answer.get("summary", ""))[:4000], "checks": {"test_first": check}, "session_id": session,
+            "cost_usd": cost, "report": (answer.get("report") or "")[:100000] or None,
+            "details": {"module": f["module"], "attempt": attempt},
+            "error": {"code": "stage_error", "retryable": False, "message": (
+                f"Gate 2 checks failing: test_first. The tests do not show yet what is missing, so no code was written. {check['summary']}")[:4000]}})
+
+    def judge_proof(job, f, data, label, explained):
+        """The Gate 2 check "test_first" of the work as it is now: (check, the proof). Every criterion was proven before its code
+        was written; a proven test that changed since, or shared code of the tests, is run without the change once more; and a
+        proven test must have run now. Whether it passes now is the "tests" check."""
+        rounds, notes, missing = proof_state(f), [], []
+        if not any(not r["ids"] for r in rounds):
+            if built_before(job, f) is None:
+                return {"ok": False, "summary": "no proof that the tests of the acceptance criteria failed before the code was written"}, rounds
+            notes.append("the acceptance criteria: not recorded (this run was built before the check existed)")
+        index, ran, out = data.get("tests_index") or {}, data.get("tests_ran"), []
+        for n, r in enumerate(rounds):
+            mine = {t for c in r["criteria"].values() for t in c["tests"]}
+            old, new = r["index"], index
+            if old.get("shared") != new.get("shared") or any(old.get("tests", {}).get(t) != new.get("tests", {}).get(t) for t in mine):
+                again = check_script(job, f, f"{label}-first-{n + 1}", "--before", r["before"],
+                                     "--criteria", ",".join(r["criteria"]))
+                reasons = {**{k: c["explained"] for k, c in r["criteria"].items() if c.get("explained")}, **explained}
+                proven, gone = round_result(again, reasons)
+                missing += gone
+                r = {**r, "criteria": {k: proven.get(k, c) for k, c in r["criteria"].items()}, "index": r["index"] if gone else new}
+            if ran is not None:
+                missing += [f"{k}: its test {', '.join(sorted(c['tests']))} did not run" for k, c in r["criteria"].items()
+                            if c["tests"] and not set(c["tests"]) & set(ran)]
+            out.append(r)
+        done = {k: c for r in out for k, c in r["criteria"].items()}
+        if missing:
+            return {"ok": False, "summary": ("not proven for the tests as they are now: " + " / ".join(missing))[:1000]}, rounds
+        failed = [k for k, c in done.items() if not c.get("explained")]
+        if failed:
+            notes.insert(0, f"{', '.join(failed)}: a test failed before the code was written")
+        notes += [f"{k} explained: {c['explained']}" for k, c in done.items() if c.get("explained")]
+        return {"ok": True, "summary": "; ".join(notes)[:1000]}, out
+
+    def proof_markdown(f):
+        """The proof for the code reviewer: one row per criterion."""
+        rounds = f.get("proof") or []
+        rows = []
+        for r in rounds:
+            first, now = r["first"].get("tests", {}), r["index"].get("tests", {})
+            for name, c in r["criteria"].items():
+                later = [t for t in c["tests"] if first.get(t) != now.get(t)]
+                changed = "no" if not later else "yes, and proved again: " + ", ".join(f"`{cell(t)}`" for t in later)
+                how = f"**no failing test:** {cell(c['explained'], 500)}" if c.get("explained") else "; ".join(
+                    dict.fromkeys(f"`{cell(x, 160).replace('`', chr(39))}`" for x in c["tests"].values()))
+                rows.append(f"| {name} | {', '.join(f'`{cell(t)}`' for t in c['tests']) or '-'} | {how} | {changed} |")
+        if not rows:
+            return ""
+        commits = ", ".join(f"`{r['commit'][:12]}`" for r in rounds)
+        shared = any(r["first"].get("shared") != r["index"].get("shared") for r in rounds)
+        return ("## Tests written first\n\nThe tests were committed before the code (" + commits + "), after the runner had seen them fail "
+                "without it.\n\n| Criterion | Test | How it failed without the change | Test changed later |\n|---|---|---|---|\n"
+                + "\n".join(rows) + "\n\n" + ("Code that the tests share (imports, preparation, helpers) also changed after that commit; the "
+                                             "tests were proved again.\n\n" if shared else ""))
 
     def oca_details(f):
         """The OCA modules the change depends on (from the judged Gate 2 run), for the result and the pull request."""
@@ -833,19 +1195,86 @@ Rules:
                 "module is installed.\n\n| Module | Repository | Commit | Licence | How |\n|---|---|---|---|---|\n"
                 + rows + "\n\n") + enterprise
 
-    def commit_and_push(job, f, message):
-        """Commits every change in the repo to the run branch and pushes it. Returns the commit, or None."""
-        if not git(job, f["repo"], "status", "--porcelain"):
+    def own_secrets(token):
+        return [token, *h.secret_values()]
+
+    def without_secrets(token, *texts):
+        """The texts as they may go to GitHub, followed by the number of secrets that were taken out."""
+        try:
+            cleaned, removed = secret_scan.clean_texts(texts, own_secrets(token))
+        except secret_scan.ScanFailed as e:
+            raise h.StageError(f"The secret scan could not run, so nothing was sent to GitHub: {e}")
+        return (*cleaned, removed)
+
+    def commit(job, f, message, paths=()):
+        """Commits every change in the repo (or in these paths only). Returns the commit, or None. With a secret in it
+        (SecretFound), or when the scan cannot run, nothing is committed."""
+        there = [p for p in paths if git(job, f["repo"], "status", "--porcelain", "--", p)]
+        if not (there if paths else git(job, f["repo"], "status", "--porcelain")):
             return None
-        git(job, f["repo"], "add", "-A")
-        git(job, f["repo"], "commit", "-q", "-m", message)
-        git(job, f["repo"], "push", "-q", "origin", f"HEAD:refs/heads/{f['branch']}", token=f["token"])
+        git(job, f["repo"], "add", "-A", *(["--", *there] if paths else []))
+        try:            # what is staged is exactly what the commit, and so GitHub, gets
+            found, _ = secret_scan.scan_change(f["repo"], f"origin/{f['base']}", staged=True, known=own_secrets(f["token"]))
+        except secret_scan.ScanFailed as e:
+            raise h.StageError(f"The secret scan could not run, so nothing was pushed to GitHub: {e}")
+        if found["stop"]:
+            h.log("secret_found", run_id=job["request"]["run_id"], where=secret_scan.places(found["stop"]))
+            raise secret_scan.SecretFound(secret_scan.problem(found))
+        git(job, f["repo"], "commit", "-q", "-m", without_secrets(f["token"], message)[0])
         return git(job, f["repo"], "rev-parse", "HEAD")
 
+    def push(job, f):
+        """Pushes the last commit to the run branch. A branch started again after its merge has a new history: its first push
+        replaces the merged one, and only that one (the lease)."""
+        lease = [f"--force-with-lease=refs/heads/{f['branch']}:{f['replaces']}"] if f.get("replaces") else []
+        git(job, f["repo"], "push", "-q", *lease, "origin", f"HEAD:refs/heads/{f['branch']}", token=f["token"])
+        f["replaces"] = None
+
+    def commit_and_push(job, f, message):
+        """Commits every change in the repo to the run branch and pushes it. Returns the commit, or None."""
+        done = commit(job, f, message)
+        if done:
+            push(job, f)
+        return done
+
+    def is_ancestor(job, f, commit, ref):
+        """Whether ref holds this commit already."""
+        return git(job, f["repo"], "merge-base", commit, ref, ok_codes=(0, 1)) == commit
+
+    def merged_already(job, f, tip):
+        """Whether everything on the run branch is in the base branch: merged with its commits, or squashed or rebased
+        into others (then only GitHub knows, from the pull request that ended at exactly this commit)."""
+        if is_ancestor(job, f, tip, f"origin/{f['base']}"):
+            return True
+        owner = f["code_repo"].split("/")[0]
+        status, prs = h.github("GET", f"/repos/{f['code_repo']}/pulls?state=closed&head={owner}:{f['branch']}&per_page=100",
+                               auth=f["token"])
+        if status != 200 or not isinstance(prs, list):
+            raise h.GitHubError(f"GitHub did not list the pull requests of {f['branch']} (HTTP {status})")
+        return any(pr.get("merged_at") and pr["head"]["sha"] == tip and pr["base"]["ref"] == f["base"] for pr in prs)
+
     def checkout_run_branch(job, f, create):
+        """The run branch as GitHub has it. For a build (create) also a new one, and one started again from the base branch
+        when its pull request was merged (a repair after a failed UAT): after a squash merge the old branch could never
+        be merged again. When the secret scan stopped the last build, that build's files are kept: they are nowhere else,
+        and the agent goes on from them."""
         exists = bool(git(job, f["repo"], "ls-remote", "--heads", "origin", f["branch"], token=f["token"]))
         if exists:
-            git(job, f["repo"], "fetch", "-q", "origin", f"{f['branch']}:refs/remotes/origin/{f['branch']}", token=f["token"])
+            git(job, f["repo"], "fetch", "-q", "origin", f"+{f['branch']}:refs/remotes/origin/{f['branch']}", token=f["token"])
+        head = git(job, f["repo"], "rev-parse", "HEAD")
+        f["from_base"] = not exists                    # nothing of the run on GitHub that is not in the base branch
+        tip = git(job, f["repo"], "rev-parse", f"origin/{f['branch']}") if exists else None
+        if create and exists and merged_already(job, f, tip):
+            f["merged_tip"] = f["replaces"] = tip
+            f["from_base"] = True
+        if (create and state(f["ws"]).get("not_pushed") == head
+                and (not exists or tip == head or (f.get("merged_tip") and is_ancestor(job, f, head, f"origin/{f['base']}")))):
+            git(job, f["repo"], "reset", "-q")
+            return
+        # anything else an earlier stage left behind does not come along
+        git(job, f["repo"], "reset", "-q", "--hard")
+        git(job, f["repo"], "clean", "-q", "-fd")
+        if exists and not f.get("merged_tip"):
             git(job, f["repo"], "checkout", "-q", "-B", f["branch"], f"origin/{f['branch']}")
         elif create:
             git(job, f["repo"], "checkout", "-q", "-B", f["branch"], f"origin/{f['base']}")
@@ -872,13 +1301,19 @@ Rules:
         if os.path.exists(path):
             with open(path, encoding="utf-8") as fh:
                 ts = fh.read()
+        # before the texts are shortened: half a secret is no longer recognised
+        ts, summary, review_report, removed = without_secrets(f["token"], ts, summary, review_report)
         body = (f"**Run {r['run_id']}** · {r['project']} · client {r['client']} · category {r['category']}\n\n"
-                f"{summary}\n\n## Gate 2: automated checks\n\n{checks_table(checks)}\n\n{oca_markdown(f)}"
+                f"{summary}\n\n## Gate 2: automated checks\n\n{checks_table(checks)}\n\n{proof_markdown(f)}{oca_markdown(f)}"
                 f"## AI review\n\n{review_report or 'No findings.'}\n\n"
                 f"<details><summary>Technical specification (approved at Gate 1)</summary>\n\n{ts[:40000]}\n\n</details>\n\n"
-                "---\nOpened by the code-automation runner. Review here: **Merge** or **Request changes** decides "
-                "Gate 3 of the run, and the run follows this pull request.")[:65000]
-        title = f"[{r['run_id']}] {r['project']}"[:250]
+                "---\nOpened by the code-automation runner. Review here, as a developer other than the requester: "
+                "**Approve** in a review, then **Merge**; or **Request changes**. That decides Gate 3 of the run. A commit "
+                "added to this branch after the checks, or a merge without an approval, is reported to the admins.")
+        title, body, more = without_secrets(f["token"], f"[{r['run_id']}] {r['project']}", body)
+        if removed + more:
+            h.log("secret_removed", run_id=r["run_id"], where="pull request", count=removed + more)
+        title, body = title[:250], body[:65000]
 
         def update_open_one():
             """Updates the branch's open pull request. None when there is none."""
@@ -929,7 +1364,7 @@ Rules:
         version = len(glob.glob(os.path.join(f["ws"], "report", "ts_draft_v*.md"))) + 1
         number = (f"\n\n## Draft number\n\nA draft you return now is draft v{version}. Where the specification or the "
                   f"summary names its version, write v{version}.")
-        answer, session, cost = agent(job, "analyse", instructions(r["category"], "analyse") + from_people(inp) + number, f,
+        answer, session, cost = agent(job, "analyse", instructions(r["category"], "analyse") + from_people(inp, "analyse") + number, f,
                                       resume)
         state(f["ws"], sessions={**st.get("sessions", {}), "analyse": session})
         if answer["status"] == "needs_input":
@@ -957,7 +1392,7 @@ Rules:
     def build(job):
         r = job["request"]
         inp = r.get("input") or {}
-        f = prepare(job, {"contents": "write"})
+        f = prepare(job, {"contents": "write", "pull_requests": "read"})
         if not f["module"]:
             raise h.StageError("No module name from the analyse stage of this run (run.json): run analyse first.")
         approved = os.path.join(f["ws"], "report", "ts_approved.md")
@@ -968,25 +1403,41 @@ Rules:
                 raise h.StageError("No technical spec draft in this run's workspace: run analyse first.")
             shutil.copyfile(drafts[-1], approved)
         checkout_run_branch(job, f, create=True)
+        finish_tests_push(job, f)
         st = state(f["ws"])
         # the build goes on from its own earlier session (a retry, a change request), the first one from analyse's
         resume = st.get("sessions", {}).get("build") or inp.get("resume_session")
         attempt = st.get("builds", 0) + 1
         state(f["ws"], builds=attempt)
-        answer, session, cost = agent(job, "build", instructions(r["category"], "build") + from_people(inp), f,
-                                      resume)
-        state(f["ws"], sessions={**st.get("sessions", {}), "build": session})
+        explained, due = {}, due_round(job, f, inp)
+        if due:
+            ended, resume, explained = tests_step(job, f, inp, due, resume, attempt)
+            if ended:
+                return ended
+        proofs = "\n".join(f"    {first_command(f, x['before'], [] if not x['ids'] else x['ids'])}" for x in proof_state(f))
+        answer, session, cost = agent(job, "build", instructions(r["category"], "build") + (
+            f"\n\n## The check of the tests without the change\n\nThe tests are committed. If you change one, run:\n{proofs}" if proofs else "")
+            + from_people(inp, "build") + (MERGED_BEFORE.format(base=f["base"]) if f.get("merged_tip") and not due else ""), f, resume)
+        state(f["ws"], sessions={**state(f["ws"]).get("sessions", {}), "build": session})
         if answer["status"] == "needs_input":
             return asked(answer, session, cost)
-        checks, _ = run_checks(job, f, f"build-{attempt}")
+        checks, _ = run_checks(job, f, f"build-{attempt}", {**explained, **reasons_given(answer)})
+        if checks["test_first"]["ok"]:
+            keep_proof(f, f["proof"])
         files = changed_files(job, f)
         if not files:
             raise AgentFailed("The agent changed no file, so there is nothing to check or review.", False, cost, session)
         passed = all(c["ok"] for c in checks.values())
         message = f"{r['run_id']}: {r['project']} (build {attempt}{', Gate 2 passed' if passed else ', Gate 2 failing'})"
-        commit = commit_and_push(job, f, message) or git(job, f["repo"], "rev-parse", "HEAD")
-        result = {"status": "done" if passed else "failed", "summary": answer["summary"][:4000], "branch": f["branch"],
-                  "commit": commit, "files_changed": files[:500], "checks": checks, "session_id": session,
+        where = {"branch": f["branch"]}
+        try:
+            where["commit"] = commit_and_push(job, f, message) or git(job, f["repo"], "rev-parse", "HEAD")
+        except secret_scan.SecretFound as e:
+            checks["secrets"] = {"ok": False, "summary": f"{e}. The code was not pushed to GitHub."[:1000]}
+            passed, where = False, {}           # no branch or commit to look at: this build never left the runner
+            state(f["ws"], not_pushed=git(job, f["repo"], "rev-parse", "HEAD"))         # the next build goes on from its files
+        result = {"status": "done" if passed else "failed", "summary": answer["summary"][:4000], **where,
+                  "files_changed": files[:500], "checks": checks, "session_id": session,
                   "cost_usd": cost, "report": (answer.get("report") or "")[:100000] or None,
                   "details": {"module": f["module"], "attempt": attempt, **oca_details(f)}}
         if not passed:
@@ -1000,7 +1451,10 @@ Rules:
         inp = r.get("input") or {}
         f = prepare(job, {"contents": "write", "pull_requests": "write"})
         checkout_run_branch(job, f, create=False)
-        answer, session, cost = agent(job, "review", instructions(r["category"], "review") + from_people(inp), f)
+        reasons = [f"- {k}: {c['explained']}" for x in proof_state(f) for k, c in x["criteria"].items() if c.get("explained")]
+        answer, session, cost = agent(job, "review", instructions(r["category"], "review") + from_people(inp, "review") + (
+            "\n\n## No test that failed first\n\nThe build gave these reasons. Say in your report whether each one is right:\n\n"
+            + "\n".join(reasons) if reasons else ""), f)
         if answer["status"] == "needs_input":
             return asked(answer, session, cost)
         report = (answer.get("report") or "").strip()
@@ -1011,20 +1465,25 @@ Rules:
         if git(job, f["repo"], "status", "--porcelain"):
             kept = all(c["ok"] for c in checks.values())
             if kept:
-                commit_and_push(job, f, f"{r['run_id']}: review fixes")
-            else:
-                git(job, f["repo"], "checkout", "-q", "--", ".")
+                try:
+                    commit_and_push(job, f, f"{r['run_id']}: review fixes")
+                except secret_scan.SecretFound as e:
+                    kept, checks["secrets"] = False, {"ok": False, "summary": str(e)[:1000]}
+            if not kept:
+                git(job, f["repo"], "reset", "-q", "--hard")
                 git(job, f["repo"], "clean", "-q", "-fd")
                 failing = ", ".join(k for k, c in checks.items() if not c["ok"])
                 report += (f"\n\n**Note:** the reviewer's own fixes made Gate 2 fail ({failing}), so they were not kept. "
                            "The findings above that say fixed are therefore still open.")
                 checks, _ = run_checks(job, f, f"review-{attempt}-kept")
+        if checks["test_first"]["ok"]:
+            keep_proof(f, f["proof"])
         pr = open_pull_request(job, f, answer["summary"], checks, report)
         done = {None: "", True: "The runner committed the reviewer's fixes. ",
                 False: "The reviewer's fixes broke Gate 2, so the runner did not keep them. "}[kept]
         return {"status": "done", "summary": f"{answer['summary']} {done}Pull request #{pr['number']} is open."[:4000],
                 "branch": f["branch"], "commit": git(job, f["repo"], "rev-parse", "HEAD"), "pull_request": pr,
-                "files_changed": changed_files(job, f)[:500], "report": report[:100000] or None,
+                "files_changed": changed_files(job, f)[:500], "checks": checks, "report": report[:100000] or None,
                 "session_id": session, "cost_usd": cost, **({"details": oca_details(f)} if oca_details(f) else {})}
 
     def retro(job):
@@ -1032,7 +1491,7 @@ Rules:
         inp = r.get("input") or {}
         f = prepare(job, {"contents": "read"})
         git(job, f["repo"], "checkout", "-q", "--detach", f"origin/{f['base']}")
-        answer, session, cost = agent(job, "retro", instructions(r["category"], "retro") + from_people(inp), f)
+        answer, session, cost = agent(job, "retro", instructions(r["category"], "retro") + from_people(inp, "retro"), f)
         if answer["status"] == "needs_input":
             return asked(answer, session, cost)
         seen, candidates = set(), []
@@ -1068,9 +1527,15 @@ Rules:
         git(job, ws, "clone", "-q", "--depth", "1", remote(repo), "memory-write", token=token)
         if not has_commits(job, path):
             git(job, path, "checkout", "-q", "-b", "main")
-        slug = re.sub(r"[^a-z0-9]+", "-", r["project"].lower()).strip("-")[:60] or "project"
+        # the lessons quote people's own words: a secret in them stays out of the repository, the lesson itself is kept
+        kept = [(str(e.get("statement", "")), str(e.get("evidence") or "")) for e in entries]
+        *texts, project, removed = without_secrets(token, *[t for pair in kept for t in pair], r["project"])
+        entries = [{**e, "statement": texts[2 * i], "evidence": texts[2 * i + 1]} for i, e in enumerate(entries)]
+        if removed:
+            h.log("secret_removed", run_id=r["run_id"], where="memory", count=removed)
+        slug = re.sub(r"[^a-z0-9]+", "-", project.lower()).strip("-")[:60] or "project"
         today = datetime.now().strftime("%Y-%m-%d")       # the runner's own time zone (TZ), as in the run record and emails
-        titles = {"client": f"Lessons: client {r['client']}", "project": f"Lessons: project {r['project']}"}
+        titles = {"client": f"Lessons: client {r['client']}", "project": f"Lessons: project {project}"}
         written = set()
         for e in entries:
             level = lesson_level(e.get("level"))
@@ -1090,11 +1555,13 @@ Rules:
         if not written:
             return {"status": "done", "summary": "No lesson to write.", "cost_usd": None, "details": {"entries": 0}}
         git(job, path, "add", "-A")
-        git(job, path, "commit", "-q", "-m", f"{r['run_id']}: {len(entries)} lesson(s) kept at Gate 5 ({r['project']})")
+        git(job, path, "commit", "-q", "-m", f"{r['run_id']}: {len(entries)} lesson(s) kept at Gate 5 ({project})")
         git(job, path, "push", "-q", "origin", "HEAD", token=token)
         commit = git(job, path, "rev-parse", "HEAD")
         return {"status": "done", "commit": commit, "files_changed": sorted(written), "cost_usd": None,
-                "summary": f"{len(entries)} lesson{'s' if len(entries) != 1 else ''} committed to {repo} ({commit[:7]}).",
+                "summary": f"{len(entries)} lesson{'s' if len(entries) != 1 else ''} committed to {repo} ({commit[:7]})."
+                           + (f" The secret scan took {removed} secret{'s' if removed != 1 else ''} out of the text first."
+                              if removed else ""),
                 "details": {"entries": len(entries)}}
 
     # ------------------------------------------------------------ input checks

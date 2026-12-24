@@ -2,7 +2,8 @@
 The conventions check of Gate 2: the rules in rules/ that a script can judge, for one module on one Odoo version.
 
 check.py calls run(). It reads files only: nothing of the module is imported or executed, no database is needed.
-It started from devcheck.py of the odoo-dev skill and keeps its rule numbers (V20-04, P02, S01 ...).
+It started from devcheck.py of the odoo-dev skill and keeps its rule numbers (V20-04, P02, S01 ...). What OCA's tools
+report already (lint/lint.py) is not repeated here, except commit(): a comment can switch the lint's rule off, not this one.
 
 Severity:
   CRITICAL, MAJOR  a broken rule: the "conventions" check fails until it is fixed
@@ -17,10 +18,10 @@ Runs on the Python of each supported Odoo (3.9 for 16.0 and newer).
 """
 import ast
 import csv
+import difflib
 import io
 import os
 import re
-import subprocess
 import tokenize
 
 from lxml import etree
@@ -31,15 +32,13 @@ SKIP_DIRS = {"static", "__pycache__", "i18n", "node_modules"}
 STATIC_FLAG = {"0", "1", "true", "false"}
 SECRET_NAME = re.compile(r"(^|_)(pass(word|wd)?|secret|api_?key|access_?key|token|client_secret|private_key)$", re.I)
 CRED_URL = re.compile(r"\w+://[^/\s:@'\"<>{}%]+:[^/\s@'\"<>{}%]+@")
-# Methods whose standard version must still run when a module extends them
-NEEDS_SUPER = {"create", "write", "unlink", "copy", "copy_data", "action_confirm", "action_post", "button_confirm",
-               "action_done"}
+# Methods whose standard version must still run when a module extends them; the lint looks at create, write, unlink and copy
+NEEDS_SUPER = {"copy_data", "action_confirm", "action_post", "button_confirm", "action_done"}
 OPEN_GROUPS = {"base.group_everyone", "base.group_portal", "base.group_public"}
 
 # (pattern, severity, rule, message), matched on code without comments and docstrings
 VERSION_PY = {
     "20.0": [
-        (r"\bdef\s+name_get\s*\(", "MAJOR", "V20-01", "name_get() is gone: write _compute_display_name()"),
         (r"\bgroup_operator\s*=", "MAJOR", "V20-03", "group_operator= is now aggregator="),
         (r"^\s*_sql_constraints\s*=", "MAJOR", "V20-04", "_sql_constraints is ignored: use models.Constraint attributes"),
         (r"\bself\._(cr|context|uid)\b", "MAJOR", "V20-05", "use self.env.cr, self.env.context, self.env.uid"),
@@ -70,34 +69,20 @@ VERSION_PY = {
 
 
 class Changes:
-    """The lines the run changed, per file of the module. lines None: the whole module is new or cannot be compared."""
+    """The lines the change touched, per file of the module: compared with the module as it is on the base branch (a folder;
+    the sandbox has no Git). files None: there is no older version, so the whole module counts."""
 
-    def __init__(self, repo="", module="", base=""):
+    def __init__(self, path, base=""):
         self.files = None
-        if not (repo and base):
+        if not (base and os.path.isdir(base)):
             return
-        args = ["git", "-c", "core.quotepath=off", "-C", repo]
-        diff = subprocess.run([*args, "diff", "--no-ext-diff", "--no-color", "-U0", base, "--", module],
-                              capture_output=True, text=True, errors="replace")
-        new = subprocess.run([*args, "ls-files", "--others", "--exclude-standard", "--", module],
-                             capture_output=True, text=True, errors="replace")
-        if diff.returncode or new.returncode:
-            return
-        self.files, current = {}, None
-        for line in diff.stdout.splitlines():
-            if line.startswith("+++ "):
-                name = line[4:].rstrip("\t")
-                current = None if name == "/dev/null" else self.files.setdefault(
-                    os.path.relpath(name[2:], module).replace(os.sep, "/"), (set(), set()))
-            elif line.startswith("@@") and current is not None:
-                m = re.match(r"@@ -\S+ \+(\d+)(?:,(\d+))? @@", line)
-                start, count = int(m.group(1)), int(m.group(2) or 1) if m.group(2) != "0" else 0
-                if count:
-                    current[0].update(range(start, start + count))
-                else:                                   # lines were only removed, after line <start>
-                    current[1].add(start)
-        for name in new.stdout.splitlines():
-            self.files[os.path.relpath(name, module).replace(os.sep, "/")] = None      # a new file: every line
+        now, before = (dict((rel, full) for full, rel in files_of(p)) for p in (path, base))
+        self.files = {rel: (set(), set()) for rel in before if rel not in now}               # removed files
+        for rel, full in now.items():
+            if rel not in before:
+                self.files[rel] = None                                                       # a new file: every line
+            elif read_bytes(full) != read_bytes(before[rel]):
+                self.files[rel] = compare(*(read_bytes(f).decode("utf-8", "replace").splitlines() for f in (before[rel], full)))
 
     def touched(self, rel, first=0, last=0):
         """Did the run change something in lines first..last of the file (0: anywhere in it)?"""
@@ -110,6 +95,24 @@ class Changes:
         changed, removed = self.files[rel]
         last = max(first, last)
         return any(first <= n <= last for n in changed) or (last > first and any(first <= n <= last for n in removed))
+
+
+def compare(old, new):
+    """(changed, removed): the numbers of the new lines that are not in the old text, and of the lines after which old ones
+    are gone."""
+    start, end = 0, 0
+    while start < min(len(old), len(new)) and old[start] == new[start]:
+        start += 1
+    while end < min(len(old), len(new)) - start and old[-1 - end] == new[-1 - end]:
+        end += 1
+    changed, removed = set(), set()
+    blocks = difflib.SequenceMatcher(None, old[start:len(old) - end], new[start:len(new) - end], autojunk=False).get_opcodes()
+    for kind, _, _, first, last in blocks:
+        if kind == "delete":
+            removed.add(start + first)
+        elif kind != "equal":
+            changed.update(range(start + first + 1, start + last + 1))
+    return changed, removed
 
 
 class Report:
@@ -232,22 +235,6 @@ def called(node):
     return ".".join(reversed(parts + [node.id])) if isinstance(node, ast.Name) else "." + ".".join(reversed(parts))
 
 
-def formatted_sql(node):
-    """Is this execute() argument a text with values formatted into it? Odoo's SQL and psycopg2's sql.SQL are safe, and
-    so is the table's own name or query, which is how the reports of Odoo 16 create their SQL view."""
-    own = re.compile(r"[\w.]+\._table|self\._(table|query|select|from|where|join|group_by|with)\w*(\(\))?")
-    if isinstance(node, ast.JoinedStr):
-        values = [v.value for v in node.values if isinstance(v, ast.FormattedValue)]
-    elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod) and isinstance(node.left, ast.Constant):
-        values = list(node.right.elts) if isinstance(node.right, ast.Tuple) else [node.right]
-    elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "format" \
-            and isinstance(node.func.value, ast.Constant):
-        values = [*node.args, *(k.value for k in node.keywords)]
-    else:
-        return False
-    return any(not own.fullmatch(ast.unparse(v)) and not isinstance(v, ast.Constant) for v in values)
-
-
 def check_python(full, rel, series, rep, models):
     text = read(full)
     try:
@@ -270,7 +257,7 @@ def check_python(full, rel, series, rep, models):
             rep.add("MINOR", "P11", rel, n, "sudo(): say why in a comment, and in the spec")
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
-            check_call(node, rel, rep, in_tests)
+            check_call(node, rel, series, rep, in_tests)
         elif isinstance(node, ast.Assign) and not in_tests:
             for target in node.targets:
                 name = target.id if isinstance(target, ast.Name) else target.attr if isinstance(target, ast.Attribute) else ""
@@ -287,7 +274,7 @@ def looks_secret(name, node):
                 and re.search(r"\d", value) and re.search(r"[A-Za-z]", value))
 
 
-def check_call(node, rel, rep, in_tests):
+def check_call(node, rel, series, rep, in_tests):
     name, first, last = called(node), node.lineno, node.end_lineno
     if name.endswith(("cr.commit", "cr.rollback")) and not in_tests:
         rep.add("CRITICAL", "P02", rel, first, f"never {name.rsplit('.', 1)[1]}() yourself: Odoo does it (rules/common.md)")
@@ -298,11 +285,9 @@ def check_call(node, rel, rep, in_tests):
     if (name in ("_", "_lt") or name.endswith("env._")) and node.args and not isinstance(node.args[0], ast.Constant):
         formatted = isinstance(node.args[0], (ast.JoinedStr, ast.BinOp)) or (
             isinstance(node.args[0], ast.Call) and called(node.args[0]).endswith(".format"))
-        rep.add("MAJOR" if formatted else "MINOR", "P04", rel, first,
-                "translate a literal text and pass the values as arguments: _('Order %s', name)", last)
-    if name.endswith("cr.execute") and not in_tests and node.args and formatted_sql(node.args[0]):
-        rep.add("MAJOR", "P12", rel, first, "text put into SQL: pass values as parameters, names with "
-                + "psycopg2.sql.Identifier (16.0) or SQL.identifier (20.0)", last)
+        if not (formatted and series == "20.0"):                # there the lint says so (translation-...-interpolation)
+            rep.add("MAJOR" if formatted else "MINOR", "P04", rel, first,
+                    "translate a literal text and pass the values as arguments: _('Order %s', name)", last)
 
 
 def check_class(cls, rel, rep, models):
@@ -450,10 +435,10 @@ def check_security(path, series, models, records, rep):
 
 # ---------------------------------------------------------------------------------------------------------------- run
 
-def run(path, series, manifest=None, repo="", module="", base=""):
-    """Every finding on what the change touched, the worst first. repo, module and base (the commit the run branch
-    left the base branch at) say what changed; without them the whole module is judged."""
-    rep = Report(Changes(repo, module, base))
+def run(path, series, manifest=None, base=""):
+    """Every finding on what the change touched, the worst first. base: the folder of the module as it is on the base
+    branch; when it is not there, the whole module is judged."""
+    rep = Report(Changes(path, base))
     models, records = [], []
     for full, rel in files_of(path):
         if rel.endswith(".py") and os.path.basename(rel) != "__manifest__.py":

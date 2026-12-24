@@ -84,7 +84,8 @@ services:
 
   # The Gate 2 sandbox: installs each build and runs its tests (runner/check_server.py). Installing a module
   # executes code the agent wrote, so this container gets nothing that code could misuse: no GitHub App key, no
-  # Claude credential, no runner token, no internet (runner-db is internal). Same image as the runner.
+  # Claude credential, no runner token, no internet (runner-db is internal), and no run's workspace: the runner sends a
+  # copy of the files to check and gets the answer and the log back. Same image as the runner.
   odoo-check:
     image: code-automation/runner:${FRAMEWORK_VERSION}
     restart: unless-stopped
@@ -93,11 +94,17 @@ services:
       TZ: ${GENERIC_TIMEZONE}
       ODOO_TEST_DB_HOST: odoo-test-db
       ODOO_TEST_DB_USER: odoo
-      MAX_PARALLEL_CHECKS: "2"
+      # One check at a time; afterwards every process it left is killed and every folder it could write to is emptied
+      CHECK_DEDICATED_CONTAINER: "1"
     secrets: [odoo_test_db_password]
     volumes:
-      - work_data:/work                        # the run workspaces (reads the code, writes the check logs)
+      # No run workspace here: check.py sends a copy of what one check needs
       - refs:/refs:ro                          # the OCA library: the client's OCA repositories go on the addons path
+    read_only: true                            # the code under test can change nothing but the folders below
+    tmpfs: &sandbox_tmpfs
+      - /tmp:size=1g,mode=1777                 # the copy being checked, Odoo's files, the log (counts as memory)
+      - /var/lib/odoo:size=16m,mode=1777       # volumes of the Odoo image: here they would outlive a check
+      - /mnt/extra-addons:size=1m,mode=1777
     networks: [runner-db]
     depends_on:
       odoo-test-db: { condition: service_healthy }
@@ -128,11 +135,13 @@ services:
       TZ: ${GENERIC_TIMEZONE}
       ODOO_TEST_DB_HOST: odoo-test-db
       ODOO_TEST_DB_USER: odoo
-      MAX_PARALLEL_CHECKS: "2"
+      # One check at a time; afterwards every process it left is killed and every folder it could write to is emptied
+      CHECK_DEDICATED_CONTAINER: "1"
     secrets: [odoo_test_db_password]
     volumes:
-      - work_data:/work
       - refs:/refs:ro
+    read_only: true
+    tmpfs: *sandbox_tmpfs
     networks: [runner-db]
     depends_on:
       odoo-test-db: { condition: service_healthy }

@@ -120,7 +120,7 @@ class Conventions(unittest.TestCase):
         return manifest
 
     def found(self, series, manifest, base=""):
-        items = conventions.run(self.path, series, manifest, self.repo if base else "", "x_thing", base)
+        items = conventions.run(self.path, series, manifest, base)
         self.items = items
         return sorted({i["rule"] for i in items if i["severity"] != "MINOR"})
 
@@ -138,7 +138,6 @@ class Conventions(unittest.TestCase):
         view = GOOD["20.0"]["views/thing_views.xml"]
         method = "\n    def x_bad(self):\n        "
         cases = [
-            ("20.0", "models/thing.py", "\n    def name_get(self):\n        return []\n", "V20-01"),
             ("20.0", "models/thing.py", method + "return self.read_group([], fields=['id'], groupby=['id'])\n", "V20-02"),
             ("20.0", "models/thing.py", "\n    total = fields.Float(group_operator='sum')\n", "V20-03"),
             ("20.0", "models/thing.py", "\n    _sql_constraints = []\n", "V20-04"),
@@ -151,11 +150,9 @@ class Conventions(unittest.TestCase):
             ("20.0", "models/thing.py", method + "self.env.cr.commit()  # commit-justified: I say so\n", "P02"),
             ("20.0", "models/thing.py", "\n    api_key = 'sk4711abcdef'\n", "P03"),
             ("20.0", "models/thing.py", "\nURL = 'https://bob:hunter2@example.com/x'\n", "P03"),
-            ("20.0", "models/thing.py", method + "raise UserError(self.env._(f'No {self.id}'))\n", "P04"),
+            ("16.0", "models/thing.py", method + "raise UserError(_(f'No {self.id}'))\n", "P04"),
             ("20.0", "models/thing.py", "\n    def create(self, vals):\n        return super().create(vals)\n", "P09"),
-            ("20.0", "models/thing.py", "\n    def write(self, vals):\n        return True\n", "P10"),
-            ("20.0", "models/thing.py", method + "self.env.cr.execute(\"SELECT 1 WHERE 'a' = '%s'\" % self.name)\n", "P12"),
-            ("20.0", "models/thing.py", method + "self.env.cr.execute(f\"SELECT 1 WHERE 'a' = '{self.name}'\")\n", "P12"),
+            ("20.0", "models/thing.py", "\n    def action_confirm(self):\n        return True\n", "P10"),
             ("16.0", "models/thing.py", method + "raise UserError(self.env._('No'))\n", "V16-01"),
             ("16.0", "models/thing.py", "\n    _u = models.Constraint('UNIQUE(id)', 'x')\n", "V16-02"),
             ("16.0", "models/thing.py", "\n    total = fields.Float(aggregator='sum')\n", "V16-03"),
@@ -194,13 +191,11 @@ class Conventions(unittest.TestCase):
             "models/thing.py": GOOD["20.0"]["models/thing.py"] + ok})), [], self.items)
 
     def test_only_the_change_counts(self):
-        old = GOOD["20.0"]["models/thing.py"] + "\n    def write(self, vals):\n        x = 1\n        return super().write(vals)\n" \
+        old = GOOD["20.0"]["models/thing.py"] + "\n    def copy_data(self, default=None):\n        x = 1\n        return super().copy_data(default)\n" \
             + "\n    def x_old(self):\n        self.env.cr.commit()\n        return 1\n"
         manifest = self.module("20.0", **{"models/thing.py": old})
-        self.git("init", "-q", "-b", "main")
-        self.git("add", "-A")
-        self.git("commit", "-q", "-m", "start")
-        base = self.git("rev-parse", "HEAD")
+        base = os.path.join(self.repo, "base", "x_thing")
+        shutil.copytree(self.path, base)
         self.assertEqual(self.found("20.0", manifest, base), [], "nothing changed")
         self.assertEqual(self.found("20.0", manifest), ["P02"], "without a base, the whole module counts")
         path = "models/thing.py"
@@ -208,13 +203,15 @@ class Conventions(unittest.TestCase):
         self.assertEqual(self.found("20.0", manifest, base), [], "the old commit() is not this change's")
         self.write({path: old.replace("        self.env.cr.commit()", "        self.env.cr.commit()  # moved")})
         self.assertEqual(self.found("20.0", manifest, base), ["P02"], "the line was changed")
-        self.write({path: old.replace("        return super().write(vals)\n", "")})
+        self.write({path: old.replace("        return super().copy_data(default)\n", "")})
         self.assertEqual(self.found("20.0", manifest, base), ["P10"], "removing super() counts, though no line was added")
         self.write({path: old, "models/new.py": "x = 1\n"})
-        self.assertEqual(self.found("20.0", manifest, base), ["P13"], "a new file, not yet known to git")
+        self.assertEqual(self.found("20.0", manifest, base), ["P13"], "a new file")
         os.remove(os.path.join(self.path, "models/new.py"))
         self.write({"security/ir.access.csv": "id,name,model_id,group_id/id,operation,domain\n"})
         self.assertEqual(self.found("20.0", manifest, base), ["S01"], "taking the access rights away counts for an old model")
+        os.remove(os.path.join(self.path, "security/ir.access.csv"))
+        self.assertEqual(self.found("20.0", {**manifest, "data": []}, base), ["S01"], "so does removing the file")
 
     def test_summary_is_short_and_shows_no_secret(self):
         extra = "\n    api_key = 'sk4711abcdef'\n" + "".join(
@@ -233,19 +230,13 @@ class Conventions(unittest.TestCase):
         self.module("20.0", **{"models/thing.py": GOOD["20.0"]["models/thing.py"] + "\n    api_key = 'sk4711abcdef'\n"})
         self.git("init", "-q", "-b", "main")
         env = {k: v for k, v in os.environ.items() if not k.startswith("ODOO_CHECK_URL")}
-        p = subprocess.run([sys.executable, "-I", os.path.join(ADAPTER, "check.py"), "--repo", "repo", "--module", "x_thing",
-                            "--skip-install"], cwd=self.linked(), env={**env, "ODOO_SERIES": "20.0"}, capture_output=True, text=True)
+        p = subprocess.run([sys.executable, "-I", os.path.join(ADAPTER, "check.py"), "--repo", ".", "--module", "x_thing",
+                            "--skip-install"], cwd=os.path.dirname(self.path), env={**env, "ODOO_SERIES": "20.0"}, capture_output=True, text=True)
         out = json.loads(p.stdout.strip().splitlines()[-1])
         self.assertEqual((p.returncode, out["ok"], out["checks"]["conventions"]["ok"]), (1, False, False))
         self.assertIn("[P03]", out["checks"]["conventions"]["summary"])
         self.assertEqual([i["rule"] for i in out["conventions"] if i["severity"] == "CRITICAL"], ["P03"])
-        self.assertTrue(out["checks"]["lint"]["ok"])
-
-    def linked(self):
-        folder = tempfile.mkdtemp(prefix="conventions-ws-")
-        self.addCleanup(shutil.rmtree, folder)
-        os.symlink(self.repo, os.path.join(folder, "repo"))
-        return folder
+        self.assertEqual(list(out["checks"])[:3], ["manifest", "lint", "conventions"])
 
     def test_odoo_itself_passes_the_version_rules(self):
         for series, source in SOURCES.items():

@@ -40,12 +40,12 @@
     },
     "checks": {
       "type": "object",
-      "description": "Gate 2 automated checks: name to {\"ok\": true|false, \"summary\": \"...\"}."
+      "description": "Gate 2 automated checks (build; review: of the final commit, with the reviewer's fixes; a build that stopped after its tests step: only test_first): name to {\"ok\": true|false, \"summary\": \"...\"}."
     },
     "commit": {
       "type": ["string", "null"],
       "maxLength": 64,
-      "description": "Last commit the stage made (build: on the run branch; remember: in the memory repo)."
+      "description": "Last commit the stage made, on the run branch (build; review: with the reviewer's fixes) or in the memory repo (remember). Gate 3 compares the last one Gate 2 checked with the commit that was merged."
     },
     "files_changed": {
       "type": "array",

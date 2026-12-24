@@ -132,10 +132,11 @@ def t_gate4_off_no_limit():
 
 
 def t_expiries():
-    """Every gate nobody answers: Questions, Gate 3, Gate 4 and Gate 5 close the run as expired; an unanswered Retry or
-    Cost limit gate ends it as failed, saying so."""
+    """Every gate nobody answers: Questions, Gate 3, Gate 4 and Gate 5 close the run as expired; an unanswered Retry,
+    Gate 2 or Cost limit gate ends it as failed, saying so."""
     short = {"gate_expiry_hours": 0.03}                           # 108 seconds per gate
-    questions, retry, g3, g4, g5 = start_with(short, ("sim-questions", "Expiry: questions"), ("sim-review-retry", "Expiry: retry"),
+    questions, retry, gate2, g3, g4, g5 = start_with(short, ("sim-questions", "Expiry: questions"), ("sim-review-retry", "Expiry: retry"),
+                                              ("sim-gate2-fail", "Expiry: failed checks"),
                                               *[("sim-pass", f"Expiry: Gate {n}") for n in (3, 4, 5)])
     budget, = start_with({**short, "max_run_cost_usd": 3}, ("sim-pass", "Expiry: cost limit"))
 
@@ -161,6 +162,7 @@ def t_expiries():
 
     together(lambda: ends(questions, "expired: Questions", "was not answered within", "Nobody answered"),
              lambda: approve_then(retry, "failed: review", "Nobody asked for a retry", "stopped at the review stage"),
+             lambda: approve_then(gate2, "failed: Gate 2", "Nobody decided at Gate 2", "failed Gate 2"),
              lambda: approve_then(budget, "failed: cost limit", "Nobody raised the limit", "stopped at its cost limit"),
              lambda: approve_then(g3, "expired: Gate 3", "was not answered within", "Nobody answered Gate 3"), gate4, gate5)
 
@@ -188,6 +190,48 @@ def t_github_closed():
         row = wait_for(run, "closed: not merged")
         check("closed without merging" in row["gate3"], row["gate3"])
         check(t.mail_waiting(run, "closed at Gate 3", 60), "no closing email")
+
+
+def t_merge_not_verified():
+    """A merge nobody approved, or of a commit added after the checks, whichever way it is learned (the signed webhook,
+    the 10-minute check, Check GitHub now): the run goes on, but the record, the log and the Gate 4 page say so and the
+    admins get an email without any link to decide."""
+    hook, missed, button = (start("sim-github", f"Merge not verified: {w}") for w in ("webhook", "missed", "button"))
+    together(*[lambda r=r: to_gate3(r) for r in (hook, missed, button)])
+    # a merge that cannot be checked at this moment (here: the runner refuses the question) decides nothing
+    unknown = pr_payload(hook, "closed", True)
+    unknown["pull_request"]["html_url"] = ""
+    code, text = github("pull_request", unknown)
+    check(code == 200 and "waiting" in text and "10-minute check decides" in text, f"unchecked merge: {code} {text[:300]}")
+    check(run_row(hook)["status"] == "waiting: Gate 3", "a merge that could not be checked moved the run")
+    check(any(k[0] == "github check failed" for k in t.kinds(hook)), f"not logged: {t.kinds(hook)}")
+    code, text = github("pull_request", pr_payload(hook, "closed", True, sha="f" * 40))
+    check(code == 200 and "resumed" in text, f"merged event: {code} {text[:200]}")
+    t.github_check({missed: "merged_unverified"})
+    _, page = decide(button, "gate3", {"simulate": "merged_unverified"})
+    check("GitHub confirms: merged" in strip(page) and "The merge could not be verified" in strip(page), strip(page)[:400])
+
+    def reported(run):
+        row = wait_for(run, "waiting: Gate 4")
+        for part in ("NOT VERIFIED", "is not the commit Gate 2 checked", "nobody approved it in a GitHub review"):
+            check(part in row["gate3"], f"{part!r} is not in the record: {row['gate3']}")
+        check(any(k[0] == "merge not verified" and k[3] == "needs attention" for k in t.kinds(run)), f"not logged: {t.kinds(run)}")
+        page = strip(http("GET", t.decision_link(run, "gate4")[1])[1])
+        check("The merge could not be verified" in page and "Nobody approved it" in page, f"Gate 4 page: {page[:500]}")
+        check(t.mail_waiting(run, "The merged change needs your attention", 60), "the admins got no email")
+        found = t.mails(run, "The merged change needs your attention")
+        check(len(found) == 1, f"{len(found)} alerts instead of one")
+        to = {a["Address"].lower() for a in found[0]["To"]}
+        check(to == {a.lower() for a in t.admins()}, f"the alert went to {to}, not to the admins")
+        body = t.mail_html(found[0])
+        check("/decision" not in body and "webhook-waiting" not in body, "the alert has a link to decide")
+        check("Do not release the change to production" in strip(body), strip(body)[:400])
+        decide(run, "gate4", {"outcome": "UAT failed", "defects": "1", "comment": "The merged change was not reviewed."})
+        wait_for(run, lambda r: r["status"] == "waiting: Gate 3" and r["rounds_build"] == 2, what="Gate 3, build round 2")
+        decide(run, "gate3", {"simulate": "closed"}, nth=1)
+        wait_for(run, "closed: not merged")
+
+    together(*[lambda r=r: reported(r) for r in (hook, missed, button)])
 
 
 def t_intake_checks():
@@ -525,7 +569,8 @@ def t_early_timer():
     check(sum(held) and sum(passed), f"n8n woke no run early (gates {held}, stages {passed}), so nothing was tested")
 
 
-SCENARIOS = {f.__name__[2:]: f for f in [t_recipients, t_queue, t_early_timer, t_build_round_limit, t_github_closed, t_intake_checks, t_double_click,
+SCENARIOS = {f.__name__[2:]: f for f in [t_recipients, t_queue, t_early_timer, t_build_round_limit, t_github_closed, t_merge_not_verified,
+                                         t_intake_checks, t_double_click,
                                          t_gate4_off_no_limit, t_expiries, t_contract_refused, t_delivered]}
 ALONE = {"queue", "early_timer", "gate4_off_no_limit", "expiries", "contract_refused", "delivered"}   # change settings or clients, or fill the runner
 

@@ -4,9 +4,8 @@
 # 16.0 image. The runner image copies its Odoo source from this same pinned image, so the agent reads what is tested.
 # Build context = repository root (see docker-compose.yml).
 #
-# Odoo 16.0 is past Odoo's own support window and its image (Debian 11) is no longer updated. Debian 11's security
-# archive no longer serves every file, so only its main archive is used, for git alone. The sandbox has no internet
-# and git only compares local branches here.
+# Odoo 16.0 is past Odoo's own support window and its image (Debian 11) is no longer updated. The sandbox has no internet,
+# holds no secret and gets only a copy of the files it checks. It needs no git: what changed is judged in the runner.
 FROM odoo:16.0@sha256:0f36a5002a200bb1649771c2cb9403ca5392d7ac4bb23f9ad500b339df3f5a3a
 
 USER root
@@ -15,11 +14,6 @@ ENV PYTHONUNBUFFERED=1 \
     ODOO_SERIES=16.0 \
     ODOO_ADDONS=/usr/lib/python3/dist-packages/odoo/addons
 
-RUN sed -i '/bullseye-security/d' /etc/apt/sources.list \
- && apt-get update \
- && apt-get install -y --no-install-recommends git \
- && rm -rf /var/lib/apt/lists/*
-
 # coverage (the last release for Odoo 16's Python 3.9) in its own folder, so the system Python Odoo runs on is never
 # changed; it has no dependencies of its own
 RUN pip3 install --no-cache-dir --target /opt/coverage coverage==7.10.7 \
@@ -27,16 +21,22 @@ RUN pip3 install --no-cache-dir --target /opt/coverage coverage==7.10.7 \
  && chmod 755 /usr/local/bin/coverage \
  && coverage --version
 
-# The same user id as the runner and the Odoo 20 sandbox (100, group 101), so both read and write the run
-# workspaces on the shared work volume alike. In this image uid 100 is apt's download user: it moves to 199.
+# The lint: OCA's tools for Odoo 16, in a folder only adapters/odoo/lint/lint.py uses, every package pinned with its checksum
+COPY adapters/odoo/lint/requirements-16.0.txt /tmp/
+RUN pip3 install --no-cache-dir --no-deps --require-hashes --target /opt/lint -r /tmp/requirements-16.0.txt \
+ && rm /tmp/requirements-16.0.txt
+
+# The same user id as the Odoo 20 sandbox (100, group 101), so both read the shared OCA library alike. In this image
+# uid 100 is apt's download user: it moves to 199.
 RUN usermod -u 199 _apt \
  && usermod -u 100 odoo \
  && chown -R odoo /var/lib/odoo /mnt/extra-addons /etc/odoo/odoo.conf /var/log/odoo \
  && id odoo
 
-RUN mkdir -p /work /refs /runner/adapters/odoo && chown odoo:odoo /work
+RUN mkdir -p /refs /runner/adapters/odoo/lint
 COPY runner/check_server.py /runner/
 COPY adapters/odoo/check.py adapters/odoo/conventions.py /runner/adapters/odoo/
+COPY adapters/odoo/lint/lint.py /runner/adapters/odoo/lint/
 
 ARG FRAMEWORK_VERSION=dev
 LABEL org.opencontainers.image.title="code-automation Gate 2 sandbox, Odoo 16.0" \

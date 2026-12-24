@@ -22,14 +22,16 @@ QUESTIONS = {
 }
 LARGE_SPEC_MARK = "[large-spec]"   # test hook: a project name containing this gets a ~200 KB spec draft
 OCA_MARK = "[oca]"                 # test hook: analyse proposes OCA repositories for Gate 1 (one checked, one not)
+SECRET_MARK = "[secret]"           # test hook: a failing build is one the secret scan stopped, so it never reached GitHub
 # A sample module per OCA repository, for the dependencies a simulated build reports.
 OCA_SAMPLE_MODULE = {"partner-contact": ("partner_firstname", "AGPL-3"), "server-ux": ("base_tier_validation", "AGPL-3"),
                      "sale-workflow": ("sale_order_type", "AGPL-3"), "web": ("web_responsive", "LGPL-3")}
 
 
-def sim_commit(repo):
+def sim_commit(name):
+    """A sample commit id, always the same for the same OCA repository or stage request."""
     import hashlib
-    return hashlib.sha1(repo.encode()).hexdigest()
+    return hashlib.sha1(name.encode()).hexdigest()
 
 
 def client_oca(request):
@@ -174,30 +176,50 @@ def build(request, outcome):
         result.update(branch=branch, files_changed=files, checks={
             "lint": {"ok": True, "summary": "0 issues"},
             "conventions": {"ok": True, "summary": "no broken rules, no minor notes"},
+            "conventions": {"ok": True, "summary": "no broken rules, no minor notes"},
             "install": {"ok": True, "summary": "installed in a fresh database"},
             "tests": {"ok": False, "summary": "3 of 4 passed; test_ac2_override_by_manager failed"},
             "coverage": {"ok": False, "summary": "72% (80% needed)"},
             "outside_module": {"ok": True, "summary": "no change outside the module"},
-            "ac_tests": {"ok": True, "summary": "AC-1 to AC-3 each have a test"}})
+            "secrets": {"ok": True, "summary": "no secret in 3 changed files"},
+            "ac_tests": {"ok": True, "summary": "AC-1 to AC-3 each have a test"},
+            "test_first": {"ok": True, "summary": TEST_FIRST}})
+        if SECRET_MARK in request.get("project", ""):
+            for name in ("tests", "coverage"):
+                result["checks"][name] = {"ok": True, "summary": "passed"}
+            result["checks"]["secrets"] = {"ok": False, "summary": (
+                f"1 possible secret: {module}/models/sale_order.py line 12 (github-pat). Take the value out of the code: read "
+                "it from a system parameter or let the user enter it, and create test keys while the test runs. If it is a "
+                "real one, replace it where it is used. Nothing was pushed to GitHub.")}
+            del result["branch"]
         return result
     extra = received(request)
-    return {"status": "done", "branch": branch, "commit": "5e1c0de" + request["request_id"][-6:].replace("-", "0"),
+    return {"status": "done", "branch": branch, "commit": sim_commit(request["request_id"]),
             "files_changed": files, "session_id": request.get("input", {}).get("resume_session")
             or f"sim-{request['run_id']}-build",
             "summary": f"Built {module} on branch {branch}; all Gate 2 checks passed (simulated)."
                        + (" " + " ".join(x for x in extra if x and not x.startswith("#")) if extra else ""),
-            "checks": {
-                "lint": {"ok": True, "summary": "0 issues"},
-                "conventions": {"ok": True, "summary": "no broken rules, no minor notes"},
-                "dependencies": {"ok": True, "summary": "every dependency is standard Odoo, the client's repository or "
-                                                        "the client's OCA repositories"},
-                "install": {"ok": True, "summary": "installed in a fresh database"},
-                "tests": {"ok": True, "summary": "4 of 4 passed"},
-                "coverage": {"ok": True, "summary": "91% (80% needed)"},
-                "outside_module": {"ok": True, "summary": "no change outside the module"},
-                "ac_tests": {"ok": True, "summary": "AC-1 to AC-3 each have a test"}},
+            "checks": build_checks(),
             "details": {"simulated": True, "module": module,
                         **({"oca_dependencies": oca_dependencies(request)} if oca_dependencies(request) else {})}}
+
+
+TEST_FIRST = "AC-1, AC-2, AC-3: a test failed before the code was written"
+
+
+def build_checks():
+    return {
+        "lint": {"ok": True, "summary": "0 issues"},
+        "conventions": {"ok": True, "summary": "no broken rules, no minor notes"},
+        "dependencies": {"ok": True, "summary": "every dependency is standard Odoo, the client's repository or "
+                                                "the client's OCA repositories"},
+        "install": {"ok": True, "summary": "installed in a fresh database"},
+        "tests": {"ok": True, "summary": "4 of 4 passed"},
+        "coverage": {"ok": True, "summary": "91% (80% needed)"},
+        "outside_module": {"ok": True, "summary": "no change outside the module"},
+        "secrets": {"ok": True, "summary": "no secret in 3 changed files"},
+        "ac_tests": {"ok": True, "summary": "AC-1 to AC-3 each have a test"},
+        "test_first": {"ok": True, "summary": TEST_FIRST}}
 
 
 def review(request, outcome, code_repo):
@@ -206,10 +228,13 @@ def review(request, outcome, code_repo):
     if outcome == "needs_input":
         return asked("review")
     repo_page = re.sub(r"\.git$", "", code_repo)
-    return {"status": "done", "branch": f"run/{request['run_id']}",
+    return {"status": "done", "branch": f"run/{request['run_id']}", "commit": sim_commit(request["request_id"]),
             "summary": "Review passed; 2 findings fixed; pull request opened (simulated: the link opens the "
                        "repository's pull request list).",
             "pull_request": {"url": f"{repo_page}/pulls", "number": 1},
+            # of the final commit: the reviewer added a test, so the figures differ from the build's
+            "checks": {**build_checks(), "tests": {"ok": True, "summary": "5 of 5 passed"},
+                       "coverage": {"ok": True, "summary": "93% (80% needed)"}},
             "report": "## Review\n\n- Missing translation of the error message: fixed.\n- Unused import: removed.",
             "details": {"simulated": True, "findings_fixed": 2,
                         **({"oca_dependencies": oca_dependencies(request)} if oca_dependencies(request) else {})}}

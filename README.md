@@ -37,16 +37,17 @@ move to a supported version.
 1. **Intake:** a form in n8n (or the Intake API) with your company email, the client, project name, category, priority and the FS (TS, BRS optional). The run starts from the client's default branch.
 2. **Analyse:** the agent checks the spec and asks questions; the person who submitted the run (the submitter) answers them by email.
 3. **Gate 1 (human):** the submitter approves the technical spec and acceptance criteria, asks for changes or rejects it, and confirms the category (the requester's choice, or the agent's suggestion when the requester was not sure).
-4. **Build:** failing tests first, then code until they pass.
-5. **Gate 2 (automatic):** lint, dependencies, install, tests, coverage, no core changes.
+4. **Build:** failing tests first (the runner proves that they fail, and commits them), then code until they pass.
+5. **Gate 2 (automatic):** lint (OCA's rules), dependencies, install, tests, coverage, no core changes, no secret in the change, and a test that ran for every acceptance criterion.
+   Nothing goes to review until all pass. When a check still fails, the submitter decides: try again with a note (at most two more builds), or stop.
 6. **Review:** a second agent reviews the change and opens a pull request.
-7. **Gate 3 (human, in GitHub):** a developer other than the submitter reviews and merges the pull request; GitHub tells n8n.
+7. **Gate 3 (human, in GitHub):** a developer other than the submitter approves the pull request in a GitHub review and merges it; GitHub tells n8n. A merge without an approval, or of another commit than Gate 2 checked, is reported to the admins at once.
 8. **Gate 4 (human):** the submitter records the UAT result and the release (can be switched off).
 9. **Retro:** as-built TS and proposed lessons.
 10. **Gate 5 (human):** the submitter keeps, edits or rejects each lesson and can add one; these go to the client's memory repo. Lessons are
     filed per client or per project: no client's run ever reads another client's memory.
 
-The admins get copies of the start, end, cost limit, retry and reminder emails, without links (`n8n/README.md`, "Who gets
+The admins get copies of the start, end, cost limit, retry, failed Gate 2 and reminder emails, without links (`n8n/README.md`, "Who gets
 which email").
 
 Every step is recorded in n8n data tables (`ca_runs`, `ca_run_events`, `ca_memory_decisions`). See `n8n/README.md`.
@@ -149,5 +150,6 @@ The GitHub App is installed on both.
 ## Rules
 
 - Secrets (API keys, tokens, passwords, the GitHub App's key) are never committed. They live in `secrets/`, which git ignores (see `secrets.example/README.md`).
+- Everything the runner sends to GitHub passes a secret scan first: a password, token or key in the code stops the push (`runner/README.md`, Secret scan).
 - Copy `.env.example` to `.env` on each machine and fill in the values.
 - The server always runs a tagged version (`v1.0.0`, `v1.1.0` …), never an untagged commit.

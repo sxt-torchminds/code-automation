@@ -24,6 +24,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.parse
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
@@ -59,6 +60,10 @@ class FakeGitHub:
                          "body": "Please fix the currency.", "user": {"login": "dev-c"}},
                         {"id": 78, "state": "COMMENTED", "submitted_at": "2026-12-20T11:00:00Z", "body": "nit",
                          "user": {"login": "dev-e"}}]
+        # the commit each pull request ends on, the branch it goes into, and the reviews of pull request 6 (merged)
+        self.heads = {6: "a" * 40}
+        self.bases = {}
+        self.merged_reviews = []
         self.tokens = {}                  # token -> (installation id, repo names)
         self.token_requests = []
         self.jwt_seen = []
@@ -114,11 +119,14 @@ class FakeGitHub:
                 return (200, {"name": parts[4]}) if parts[4] in self.branches[repo] else (404, {"message": "Branch not found"})
             if parts[3] == "pulls" and len(parts) == 5 and int(parts[4]) in self.pulls:
                 ref, state, merged, by = self.pulls[int(parts[4])]
-                return 200, {"number": int(parts[4]), "head": {"ref": ref}, "state": state, "merged": merged,
+                return 200, {"number": int(parts[4]), "head": {"ref": ref, "sha": self.heads.get(int(parts[4]), "b" * 40)},
+                             "base": {"ref": self.bases.get(int(parts[4]), "main")}, "state": state, "merged": merged,
                              "merged_by": {"login": by} if by else None, "merged_at": "2026-12-20T12:00:00Z" if merged else None,
                              "closed_at": "2026-12-20T12:00:00Z" if state == "closed" else None}
-            if parts[3] == "pulls" and parts[5:] == ["reviews"] and parts[4] == "5":
-                return 200, self.reviews
+            if parts[3] == "pulls" and parts[5:] == ["reviews"] and parts[4] in ("5", "6"):
+                reviews, query = self.reviews if parts[4] == "5" else self.merged_reviews, urllib.parse.parse_qs(path.split("?")[1])
+                size, page = int(query["per_page"][0]), int(query.get("page", ["1"])[0])
+                return 200, reviews[size * (page - 1):size * page]
             if parts[3] == "pulls" and parts[5:] == ["reviews", "77", "comments"]:
                 return 200, [{"path": "x_sale/models/sale_order.py", "line": 12, "body": "Use the company currency.",
                               "user": {"login": "dev-c"}},
@@ -335,19 +343,61 @@ class WithApp(unittest.TestCase):
                              "user": {"login": "dev-c"}})
         self.assertIsNone(ask(5, "run/R-20261220-7")[1]["review"])
         FAKE.reviews.pop()
-        self.assertEqual(ask(6, "run/R-20261220-8")[1] | {"at": None},
-                         {"simulated": False, "state": "merged", "by": "dev-d", "review": None, "at": None})
+        merged = ask(6, "run/R-20261220-8")[1]
+        self.assertIn("merge_check", merged)
+        self.assertEqual({k: v for k, v in merged.items() if k not in ("at", "merge_check")},
+                         {"simulated": False, "state": "merged", "by": "dev-d", "review": None})
         self.assertEqual(ask(7, "run/R-20261220-9")[1]["state"], "closed")
         status, body = ask(8, "run/R-20261220-7")
         self.assertEqual(status, 409)
         self.assertIn("feature/x", body["error"])
         self.assertEqual(FAKE.token_requests[-1][1]["permissions"], {"pull_requests": "read"})
 
+    def test_merge_check(self):
+        """A merge counts as verified only when a person approved the very commit Gate 2 checked, on the right branch."""
+        checked, other = "a" * 40, "c" * 40
+        review = lambda state, user="dev-c", commit=checked, **u: {      # noqa: E731
+            "state": state, "commit_id": commit, "user": {"login": user, "type": "User", **u}}
+        cases = [
+            ("approved", [review("APPROVED")], checked, "main", []),
+            ("approved, then a remark", [review("APPROVED"), review("COMMENTED")], checked, "main", []),
+            ("asked for changes, then approved", [review("CHANGES_REQUESTED"), review("APPROVED")], checked, "main", []),
+            ("nobody", [], checked, "main", ["nobody approved it"]),
+            ("only a remark", [review("COMMENTED")], checked, "main", ["nobody approved it"]),
+            ("only a bot", [review("APPROVED", "helper[bot]", type="Bot")], checked, "main", ["nobody approved it"]),
+            ("approval withdrawn", [review("DISMISSED")], checked, "main", ["nobody approved it"]),
+            ("an earlier commit", [review("APPROVED", commit=other)], checked, "main", ["dev-c approved an earlier commit"]),
+            ("another commit merged", [review("APPROVED")], other, "main", ["is not the commit Gate 2 checked"]),
+            ("against a change request", [review("APPROVED"), review("CHANGES_REQUESTED", "dev-e")], checked, "main",
+             ["although dev-e had requested changes"]),
+            ("another branch", [review("APPROVED")], checked, "develop", ["into main, not into the run's base branch develop"]),
+            ("no commit known", [review("APPROVED")], "", "main", ["no record of the commit"]),
+            ("many reviews", [review("COMMENTED")] * 150 + [review("APPROVED")], checked, "main", []),
+        ]
+        self.addCleanup(setattr, FAKE, "merged_reviews", [])
+        for name, reviews, commit, base, problems in cases:
+            with self.subTest(name):
+                FAKE.merged_reviews = reviews
+                status, body = app.pr_status({"repo": "acme-co/acme-addons", "pull_number": 6, "branch": "run/R-20261220-8",
+                                              "since": "2026-12-20T08:00:00Z", "commit": commit, "base": base})
+                self.assertEqual(status, 200, body)
+                got = body["merge_check"]
+                self.assertEqual((got["ok"], len(got["problems"])), (not problems, len(problems)), got)
+                for text, problem in zip(problems, got["problems"]):
+                    self.assertIn(text, problem)
+        self.assertEqual(FAKE.token_requests[-1][1]["permissions"], {"pull_requests": "read"}, "no new permission is needed")
+        for simulate, ok in (("merged", True), ("merged_unverified", False)):
+            body = app.pr_status({"repo": "x/y", "pull_number": 1, "branch": "run/R-20261220-8", "base": "main",
+                                  "commit": checked, "since": "2026-12-20T08:00:00Z", "simulate": simulate})[1]
+            self.assertEqual((body["state"], body["merge_check"]["ok"]), ("merged", ok))
+
     def test_pr_status_refusals(self):
         status, body = app.pr_status({"repo": "x", "pull_number": -1, "branch": "main", "since": "yesterday", "simulate": "maybe"})
         self.assertEqual((status, len(body["details"])), (400, 5))
         good = {"repo": "acme-co/acme-addons", "pull_number": 5, "branch": "run/R-20261220-7", "since": "2026-12-20T08:00:00Z"}
         self.assertEqual(app.pr_status({**good, "since": "2026-12-20T08:00:00"})[0], 400)       # no time zone
+        self.assertEqual(app.pr_status({**good, "commit": "HEAD"})[0], 400)
+        self.assertEqual(app.pr_status({**good, "base": "../x"})[0], 400)
         self.assertEqual(app.pr_status({**good, "repo": "our-co/other"})[0], 422)
         self.assertEqual(app.pr_status({**good, "pull_number": 99})[0], 502)
         for state, review in (("open", False), ("merged", False), ("closed", False), ("changes_requested", True)):
@@ -376,7 +426,8 @@ class LostConnections(unittest.TestCase):
         app.TOKENS.clear()
         FAKE.trouble, FAKE.calls = [], []
         self.waits = []
-        patch = mock.patch.object(app.time, "sleep", self.waits.append)      # the same module object in stages.py
+        real = app.time.sleep                    # Python itself waits with it too, a few milliseconds, for a program to end
+        patch = mock.patch.object(app.time, "sleep", lambda s: self.waits.append(s) if s >= 1 else real(s))      # also in stages.py
         patch.start()
         self.addCleanup(patch.stop)
         self.addCleanup(FAKE.trouble.clear)
