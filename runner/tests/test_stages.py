@@ -1367,11 +1367,12 @@ class Stages(unittest.TestCase):
                 r = self.run_stage(req)
                 self.assertEqual(r["status"], "done", r.get("error"))
                 ws, argv = calls()[-1]["cwd"], calls()[-1]["argv"]
-                self.assertEqual(set(os.listdir(os.path.join(ws, "rules"))), {"common.md", "oca.md"} | guides)
+                self.assertEqual(set(os.listdir(os.path.join(ws, "rules"))), {"common.md", "domain.md", "oca.md"} | guides)
                 with open(os.path.join(ws, "CLAUDE.md"), encoding="utf-8") as fh:
                     md = fh.read()
                 for name in os.listdir(os.path.join(ws, "rules")):
                     self.assertIn(f"- rules/{name}: ", md, "CLAUDE.md lists every rules file")
+                self.assertIn("client/glossary.md", md, "the agent is told where the client's words are")
                 self.assertIn(has, md)
                 self.assertNotIn(has_not, md, "nothing of the other Odoo version")
                 self.assertNotIn("{source}", md)
@@ -1384,7 +1385,7 @@ class Stages(unittest.TestCase):
         req = request("R-20261220-0023", "analyse", feedback=[{"gate": "gate1", "outcome": "Request changes", "comment": "x"}])
         req["category"] = "report"
         self.assertEqual(self.run_stage(req)["status"], "done")
-        self.assertEqual(set(os.listdir(os.path.join(calls()[-1]["cwd"], "rules"))), {"common.md", "oca.md", "report.md"})
+        self.assertEqual(set(os.listdir(os.path.join(calls()[-1]["cwd"], "rules"))), {"common.md", "domain.md", "oca.md", "report.md"})
         # an image without the rules stops before Claude is called
         rules, stages.RULES_DIR = stages.RULES_DIR, os.path.join(TMP, "no-rules")
         self.addCleanup(setattr, stages, "RULES_DIR", rules)

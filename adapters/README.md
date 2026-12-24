@@ -13,7 +13,7 @@ so the run flow never needs to know which system it is driving.
 | `lint/requirements-<version>.in`, `.txt` | The lint tools of each version (pylint-odoo, odoo-pre-commit-hooks, ruff), pinned with checksums and built into the images: the sandbox has no internet |
 | `conventions.py` | Gate 2, called by `check.py`: the rules a script can judge (below) |
 | `rules/<version>.md` | Rules that differ per Odoo version (`16.0.md`, `20.0.md`), written into the agent's `CLAUDE.md`; `{source}` becomes the path of that version's Odoo source |
-| `rules/common.md`, `rules/oca.md` | Conventions for every version, and where to look for an OCA module first; copied into the run's workspace (`rules/`) |
+| `rules/common.md`, `rules/domain.md`, `rules/oca.md` | Conventions for every version; the client's words, and the business questions to settle before the code; where to look for an OCA module first; copied into the run's workspace (`rules/`) |
 
 How the checks work and how to renew the lint tools: [runner/README.md](../runner/README.md) (Gate 2, Lint).
 

@@ -10,7 +10,8 @@ The change is merged. Compare the code in repo/ (base branch, now including the 
   the statement as it should be stored, the evidence (run, file or document), a suggested level (client:
   useful for this client's next projects, technical lessons included; project: this project only) and sensitive=true
   when the statement holds client data. The memory belongs to this client alone. Name the Odoo version, or the OCA
-  module, a technical lesson applies to. Prefer conventions, decisions and pitfalls over facts that are in the code
-  anyway.
+  module, a technical lesson applies to. A business word whose meaning came up in this run and is not in
+  memory/client/glossary.md is a good lesson: "Term: <word> = <meaning>, in Odoo <model or field>".
+  Prefer conventions, decisions and pitfalls over facts that are in the code anyway.
 
 Return status "done".

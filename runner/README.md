@@ -134,7 +134,7 @@ ran with (`agent`), and the run report shows them per stage.
 | `repo/` | The client's code repository: cloned at analyse, fetched again at every stage |
 | `memory/` | The client's memory repository (read-only for the agent) |
 | `report/` | `ts_draft_v<n>.md` per draft, `ts_approved.md` (the last draft, fixed when the first build starts), `ts_asbuilt.md`, Gate 2 logs |
-| `rules/` | The conventions for this run, rewritten before every stage: `common.md`, `oca.md` (from `adapters/odoo/rules/`) and the category's guide (from `playbooks/<category>/guide.md`; every category's while it is still open). Read-only for the agent |
+| `rules/` | The conventions for this run, rewritten before every stage: `common.md`, `domain.md`, `oca.md` (from `adapters/odoo/rules/`) and the category's guide (from `playbooks/<category>/guide.md`; every category's while it is still open). Read-only for the agent |
 | `CLAUDE.md` | The run's facts for the agent, rewritten before every stage: client, versions, paths, the Gate 2 command, the rules of the client's Odoo version and edition |
 | `run.json` | What the runner keeps between stages: module name, agent sessions, build and review counts, the test-first proof (`test_first`) |
 
