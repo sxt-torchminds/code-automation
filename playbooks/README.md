@@ -1,9 +1,9 @@
 # playbooks
 
-Instructions for the agent, one folder per category of work (`enhancement/`, `report/`, later `form/`, `workflow/` …).
+Instructions for the agent, one folder per category of work (`enhancement/`, `report/`, `form/`, later `workflow/` …).
 The flow of a run is the same for every category; only the playbook changes.
 
-Each category folder may hold the files below. `enhancement/` and `report/` have a `guide.md` today; where another
+Each category folder may hold the files below. All three have a `guide.md` today; where another
 file is missing, the runner uses its built-in prompt (`runner/prompts/`).
 
 | File | Purpose |
