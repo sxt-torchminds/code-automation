@@ -33,7 +33,10 @@ the review and the retro now get the change requests of Gates 3 and 4, and Gate 
 tested on the laptop (section 3). So is improvement 4: the runner proves that the tests fail before the code is written. A run stopped by hand in n8n,
 which the live test showed to end without an email or a report, now gets both, and its stage at work is ended (`n8n/README.md`, Stopping a run
 by hand); tested on the laptop with simulated runs and a scripted stand-in for Claude. The category Form can now be chosen, suggested by the agent
-and confirmed at Gate 1, and the agent gets its guide (`playbooks/README.md`, The categories). The rest is open.
+and confirmed at Gate 1, and the agent gets its guide (`playbooks/README.md`, The categories). A live run with a printed form passed.
+
+**Update, 2026-12-25:** G is built and tested on the laptop: Gate 2 upgrades main's version with data in it, tests the client's dependent modules, and
+runs the standard tests the spec names. The rest is open.
 
 ## 1. The order I recommend
 
@@ -143,6 +146,9 @@ Do this before their delivery, with a small dummy playbook as the test.
   that is extended. The framework asks for "regression of the standard flow" for Enhancements.
 - **Fix:** when the module exists on main, install main's version, then upgrade to the new one. Run the client's modules that depend on it, and
   chosen standard tests named in the approved spec. Running every standard test would be slow, so keep the list short.
+- **Fixed 2026-12-25:** as proposed (`runner/README.md`, Upgrade and regression), with test records in the old version, so that lost or unfit data is
+  found, and a comparison without the change, so that an older failure is not blamed on it. *Tried* on all eight modules of the test clients (five on 20.0, three on 16.0):
+  each upgrade passes. Not yet seen with the real Claude.
 
 ### H. Medium: the as-built spec is not kept with the code
 
@@ -216,7 +222,7 @@ USD 350, while the two live runs cost about USD 2 each, so it will not notice a 
 | Questions loop | Met | Met | |
 | Gate 1 | Partial | Met | "Request changes" is the framework's rejection; a separate "Reject" is clearer |
 | OCA lint | Gap | Gap | Met since the fix of 2026-12-24 |
-| Install, tests, coverage, criteria | Met | Partial | False passes (B), no upgrade or regression (G) |
+| Install, tests, coverage, criteria | Met | Partial | Met since the fixes of 2026-12-23 (B) and 2026-12-25 (G) |
 | Secret scan | Gap | Gap | Met since the fix of 2026-12-23 |
 | Licence scan | Partial | Partial | AGPL is already marked in the pull request |
 | Gate 2 failure to a person | Partial | Partial | Met since the fix of 2026-12-23 |

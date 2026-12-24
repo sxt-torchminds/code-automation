@@ -35,7 +35,7 @@ RUN usermod -u 199 _apt \
 
 RUN mkdir -p /refs /runner/adapters/odoo/lint
 COPY runner/check_server.py /runner/
-COPY adapters/odoo/check.py adapters/odoo/conventions.py /runner/adapters/odoo/
+COPY adapters/odoo/check.py adapters/odoo/conventions.py adapters/odoo/regression.py adapters/odoo/odoo_side.py /runner/adapters/odoo/
 COPY adapters/odoo/lint/lint.py /runner/adapters/odoo/lint/
 
 ARG FRAMEWORK_VERSION=dev

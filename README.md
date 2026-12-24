@@ -39,6 +39,7 @@ move to a supported version.
 3. **Gate 1 (human):** the submitter approves the technical spec and acceptance criteria, asks for changes or rejects it, and confirms the category (the requester's choice, or the agent's suggestion when the requester was not sure).
 4. **Build:** failing tests first (the runner proves that they fail, and commits them), then code until they pass.
 5. **Gate 2 (automatic):** lint (OCA's rules), dependencies, install, tests, coverage, no core changes, no secret in the change, and a test that ran for every acceptance criterion.
+   When the client has the module already: its version, with data in it, is upgraded to the new one, and the client's modules that depend on it are tested. Also the tests of standard Odoo that the approved spec names.
    Nothing goes to review until all pass. When a check still fails, the submitter decides: try again with a note (at most two more builds), or stop.
 6. **Review:** a second agent reviews the change and opens a pull request.
 7. **Gate 3 (human, in GitHub):** a developer other than the submitter approves the pull request in a GitHub review and merges it; GitHub tells n8n. A merge without an approval, or of another commit than Gate 2 checked, is reported to the admins at once.

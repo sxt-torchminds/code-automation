@@ -8,9 +8,10 @@ any run. The caller sends a copy of what one check needs; the answer and the Odo
     GET  /health   {"ok": true, "series": "20.0", "isolated": true}
     POST /check    a compressed tar -> {"code": n, "stdout": "...", "stderr": "...", "log": "..." or null}
 
-      request.json   {"module": "x_credit_limit", "skip_install": false}, or with "before_code": true: the files are the
-                     module without the change, with the new tests; what each test did there is reported
+      request.json   {"module": "x_credit_limit", "skip_install": false, "existed": true: the base branch has it already}, or with
+                     "before_code": true: the files are the module without the change, with the new tests; what each test did there is reported
       repo/          the client's repository, without .git
+      base/          the module as it is on the base branch, when it is there
       ts.md          the approved technical spec (optional)
       oca.json       the client's OCA repositories (optional; the library itself is mounted read-only at /refs)
       libraries/     automated tests only: their own small OCA library
@@ -44,7 +45,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = int(os.environ.get("CHECK_PORT", "8070"))
 CHECK_SCRIPT = os.environ.get("CHECK_SCRIPT", "/runner/adapters/odoo/check.py")
-TIMEOUT = int(os.environ.get("CHECK_TIMEOUT_SECONDS", "1800"))
+# Longer than the limits of all steps together (check.py: 1500 s to install and test, regression.py: 1200 s and 600 s), so a step
+# that takes too long is named by its own limit
+TIMEOUT = int(os.environ.get("CHECK_TIMEOUT_SECONDS", "3600"))
 # Set in docker-compose.yml, where this process has the container for itself. Never set it elsewhere: after each check
 # it kills every process this user may kill and empties SCRATCH_DIRS.
 DEDICATED = os.environ.get("CHECK_DEDICATED_CONTAINER") == "1"
@@ -56,7 +59,7 @@ MAX_FILES = 60_000
 MAX_LOG_BYTES = 20_000_000
 READ_TIMEOUT = 60                                # seconds without a byte of the upload
 KEEP_ENV = ("PATH", "LANG", "LC_ALL", "TZ", "ODOO_SERIES", "ODOO_ADDONS", "ODOO_TEST_DB_HOST", "ODOO_TEST_DB_USER",
-            "COVERAGE_NEEDED", "CHECK_INSTALL_TIMEOUT")
+            "COVERAGE_NEEDED", "CHECK_INSTALL_TIMEOUT", "CHECK_UPGRADE_TIMEOUT", "CHECK_STANDARD_TIMEOUT")
 QUEUE, TURN = collections.deque(), threading.Condition()     # one check at a time, in the order they came
 
 
@@ -269,7 +272,7 @@ def run_check(archive, gone=lambda: False):
             with open(os.path.join(ws, "request.json"), encoding="utf-8") as f:
                 request = json.load(f)
             module, quick = request["module"], request.get("skip_install") is True
-            before = request.get("before_code") is True
+            before, existed = request.get("before_code") is True, request.get("existed") is True
             assert isinstance(module, str) and module and not module.startswith("-")
         except (OSError, ValueError, KeyError, TypeError, AssertionError):
             raise BadRequest("request.json with a module name is required")
@@ -277,7 +280,8 @@ def run_check(archive, gone=lambda: False):
         os.makedirs(os.path.join(ws, "report"), exist_ok=True)
         argv = ["--in-sandbox", "--repo", "repo", "--module", module, "--report", "report/check.log",
                 *(["--ts", "ts.md"] if os.path.isfile(os.path.join(ws, "ts.md")) else []),
-                *(["--skip-install"] if quick else []), *(["--before-code"] if before else [])]
+                *(["--skip-install"] if quick else []), *(["--before-code"] if before else []),
+                *(["--existed"] if existed else [])]
         env = {k: os.environ[k] for k in KEEP_ENV if k in os.environ}
         db_prefix = f"ca_{re.sub(r'[^a-z0-9]', '_', module.lower())[:30]}_{os.urandom(4).hex()}"
         env.update(HOME=home, PGPASSWORD=password(), CHECK_DB_PREFIX=db_prefix)

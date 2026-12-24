@@ -59,6 +59,7 @@ SCENARIO = os.path.join(BIN, "scenario.json")
 CALLS = os.path.join(BIN, "calls.jsonl")
 CODE_URL, MEMORY_URL = "https://github.com/acme-co/acme-addons.git", "https://github.com/our-co/memory-acme.git"
 MODULE = "x_credit_limit"
+REGRESSION = ("upgrade", "dependents", "standard_tests")     # not run, so not passed, while the module's own tests fail
 REFS_ROOT = os.path.join(TMP, "refs")                      # the fake shared library: <TMP>/refs/oca-20.0/<repo>/
 LIBRARY = refs_sync.library("20.0", REFS_ROOT)
 ENTERPRISE_BARE = os.path.join(REMOTES, "odoo", "enterprise.git")
@@ -131,8 +132,11 @@ if stage == "analyse":
                    {"repo": "partner-tools", "modules": ["partner_ext"], "reason": "already the client's"},
                    {"repo": "sale-extras/../x", "modules": ["a"], "reason": "not a name"}]})
     else:
+        # a draft that names standard tests: "standard" repairs a wrong name when the runner says so, "wrongstandard" never does
+        repaired = mode == "standard" and "cannot run" in argv[1]
+        named = {"standard": "/base:TestPartner" if repaired else "/base:TestPartner, /base:TestNoSuch", "wrongstandard": "/x_none:TestX"}.get(mode)
         reply({"status": "done", "summary": "Credit limit on customers.", "module": "x_credit_limit",
-               "ts_draft": "# TS\n\n## Acceptance criteria\n\n- AC-1 Given a limit, when the amount is under it, then it passes.\n"
+               "ts_draft": (f"- Standard tests: {named}\n\n" if named else "") + "# TS\n\n## Acceptance criteria\n\n- AC-1 Given a limit, when the amount is under it, then it passes.\n"
                            "- AC-2 Given a limit, when the amount is over it, then it is refused.\n",
                "acceptance_criteria": ["AC-1 under the limit passes", "AC-2 over the limit is refused"],
                "category": {"value": mode[4:] if mode.startswith("fits") else "enhancement", "reason": "Changes how sales orders behave."}})
@@ -560,7 +564,9 @@ class Stages(unittest.TestCase):
             argv = call["argv"]
             self.assertEqual(argv[argv.index("--resume") + 1], analyse_session, "the first build continues analyse")
         self.assertEqual(set(r["checks"]), {"manifest", "lint", "conventions", "dependencies", "install", "tests", "coverage",
-                                            "outside_module", "secrets", "ac_tests", "test_first"})
+                                            *REGRESSION, "outside_module", "secrets", "ac_tests", "test_first"})
+        self.assertEqual(r["checks"]["upgrade"], {"ok": True, "summary": "a new module: nothing to upgrade"})
+        self.assertEqual(r["checks"]["standard_tests"], {"ok": True, "summary": "the approved specification names none"})
         self.assertEqual(r["checks"]["test_first"], {"ok": True, "summary": "AC-1, AC-2: a test failed before the code was written"})
         self.assertTrue(r["checks"]["dependencies"]["ok"], r["checks"]["dependencies"])
         self.assertNotIn("oca_dependencies", r["details"])
@@ -672,7 +678,8 @@ class Stages(unittest.TestCase):
         r = self.run_stage(request(run, "build"))
         self.assertEqual(r["status"], "failed")
         failing = {k for k, c in r["checks"].items() if not c["ok"]}
-        self.assertEqual(failing, {"tests", "outside_module"}, json.dumps(r["checks"], indent=1))
+        self.assertEqual(failing, {"tests", "outside_module", *REGRESSION}, json.dumps(r["checks"], indent=1))
+        self.assertEqual({r["checks"][k]["summary"] for k in REGRESSION}, {"not run: the module's own tests have to pass first"})
         self.assertIn("README.md", r["checks"]["outside_module"]["summary"])
         self.assertIn("1 of 2 failed", r["checks"]["tests"]["summary"])
         self.assertFalse(r["error"]["retryable"])
@@ -896,6 +903,8 @@ class Stages(unittest.TestCase):
             r = stage(run, "build", feedback=uat)
             self.assertEqual(r["files_changed"], [model, tests], "only the repair and its test")
             self.assertIn("CR-1: a test failed before the code was written", r["checks"]["test_first"]["summary"].replace("AC-1, AC-2, ", ""))
+            self.assertIn("upgraded to", r["checks"]["upgrade"]["summary"], "the merged version is on main now, so it is upgraded")
+            self.assertTrue(r["checks"]["upgrade"]["ok"], r["checks"]["upgrade"])
             tests_prompt, code_prompt = (c["argv"][1] for c in calls()[-2:])
             self.assertIn("Your earlier work is merged", tests_prompt)
             self.assertIn("Write tests for CR-1", tests_prompt)
@@ -904,6 +913,7 @@ class Stages(unittest.TestCase):
             r = stage(run, "review", feedback=uat)
             self.assertNotEqual(r["pull_request"]["number"], merged["number"], "a merged pull request cannot be used again")
             self.assertTrue(r["checks"]["tests"]["ok"])
+            self.assertIn("upgraded to", r["checks"]["upgrade"]["summary"])
             prompt = calls()[-1]["argv"][1]
             self.assertIn("Change request CR-1 (gate4, UAT failed, by ana@example.com)", prompt)
             self.assertIn("count like the spec", prompt)
@@ -1434,6 +1444,43 @@ class Stages(unittest.TestCase):
                 self.assertEqual(r["details"]["category"]["value"], expected)
 
 
+    def test_9e_standard_tests_of_the_draft(self):
+        """A draft that names a standard Odoo test which does not exist goes back to the agent once, before anyone approves it."""
+        for version, run in (("20.0", "R-20261224-0041"), ("16.0", "R-20261224-0042")):
+            with self.subTest(version=version):
+                scenario(analyse="standard")
+                before = len(calls())
+                r = self.run_stage(request(run, "analyse", version=version))
+                self.assertEqual(r["status"], "done", r.get("error"))
+                self.assertIn("Standard tests: /base:TestPartner\n", r["details"]["ts_draft"])
+                self.assertEqual(len(calls()) - before, 2)
+                self.assertIn("base has no test class TestNoSuch", json.dumps(calls()[-1]))
+                self.assertEqual(r["cost_usd"], 1.0, "both calls are counted")
+        scenario(analyse="wrongstandard")
+        r = self.run_stage(request("R-20261224-0043", "analyse"))
+        self.assertEqual(r["status"], "failed")
+        self.assertTrue(r["error"]["retryable"])
+        self.assertIn("no standard module x_none", r["error"]["message"])
+
+    def test_9f_time_for_the_checks(self):
+        """The agent may wait for a full Gate 2 run, and the runner keeps time for its own."""
+        seen, h, table = {}, helpers(), self.table
+
+        def look(job, argv, env, timeout, real=app.run_process, **more):
+            if argv[0] == "claude":
+                seen.update(env=env, timeout=timeout)
+            return real(job, argv, env, timeout, **more)
+        h.run_process = staticmethod(look)
+        type(self).table = stages.make(h)
+        self.addCleanup(setattr, type(self), "table", table)
+        scenario(analyse="done")
+        self.run_stage(request("R-20261224-0044", "analyse"))
+        self.assertGreater(seen["timeout"], 60 * 60 - 600 - 60)
+        self.assertEqual(seen["env"]["BASH_DEFAULT_TIMEOUT_MS"], str(stages.CHECK_SECONDS * 1000))
+        self.assertEqual(seen["env"]["BASH_MAX_TIMEOUT_MS"], str(stages.CHECK_SECONDS * 1000))
+        self.assertGreater(stages.CHECK_SECONDS, 1500 + 1200 + 600 + 600 - 1, "longer than all steps of the checks together")
+
+
 class TestFirst(Stages):
     """The build in two steps: the tests are proven to fail without the change, then the code is written."""
     REPO = "acme-co/acme-addons"
@@ -1665,7 +1712,7 @@ class TestFirst(Stages):
         self.only_test_first_fails(r, "CR-2: no new or changed test names CR-2")
         scenario(tests="explain-cr", build="ignores-cr")          # the code for CR-1 is gone, its test is not
         r, steps = self.build(run, ok=False, feedback=[one, two])
-        self.assertEqual({k for k, c in r["checks"].items() if not c["ok"]}, {"tests"}, r["checks"])
+        self.assertEqual({k for k, c in r["checks"].items() if not c["ok"]}, {"tests", *REGRESSION}, r["checks"])
         self.assertIn("CR-2 explained: Only a comment in the code changes.", r["checks"]["test_first"]["summary"])
 
     def test_j_tests_that_change_after_the_proof(self):

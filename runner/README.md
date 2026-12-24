@@ -85,7 +85,7 @@ pretend GitHub (Tests, below).
 `retryable: true` in the error means sending the stage again (with a new `request_id`) may succeed.
 
 Default time limits (minutes): ping 5, analyse 60, build 240, review 90, retro 30, remember 10 (`STAGE_TIMEOUT_MINUTES` in
-`app.py`). The agent stops 10 minutes earlier, so the runner can finish its own work. n8n waits 10 minutes longer than
+`app.py`). The agent stops 10 minutes earlier (build and review: 30), so the runner can finish its own work and checks. n8n waits 10 minutes longer than
 the limit (`STAGE_WAIT_MINUTES` in `n8n/build_workflows.py`), for the call-back retries: change both together. Time in
 the queue does not count.
 
@@ -229,6 +229,34 @@ order they were made), needs a test that failed before its code was written.
   (criterion, test, how it failed, whether it changed later); the logs `report/check-tests-<build>.log` and `check-…-first-<n>.log`.
 - **What it does not prove:** that a test is a good one. The reviewer is told to judge that.
 
+**Upgrade and regression** (`adapters/odoo/regression.py`, `odoo_side.py`). A new installation does not show what a change does to a client who
+has the module already. So three more checks run once the module installs and its own tests pass:
+
+| Check | What it does | Fails when |
+|---|---|---|
+| `upgrade` | The base branch has the module: that version is installed, with the client's modules that depend on it. In one copy of the database test records are made, then both copies are upgraded to the new version, as production does. The module's tests run in the copy without test records | The upgrade fails; existing data is lost or does not fit (a required field without a value, a choice that is gone, a constraint Odoo had to leave out); a test passes on a new database and fails on an upgraded one |
+| `dependents` | The tests of the client's modules that depend on this one, after the upgrade | A test fails or no longer runs that was fine before the change |
+| `standard_tests` | The tests of standard Odoo that the approved spec names, with the change installed | One fails that passes without the change; one does not exist, was skipped or did not run |
+
+- **A new module** has nothing to upgrade. The check says so and takes no time.
+- **A check that could not run fails**, with the reason: main's version does not install, no test record could be made, a time limit.
+- **A test that failed before the change too** is named, but not blamed on it. For this the failing tests run once more without the change.
+- **The test records:** every stored field of the old version gets a value, every choice of a selection is used, and one record is there twice, as old data
+  often has it. Where the module refuses made-up values, it brings its own records in `tests/upgrade_data.py` (`def prepare(env):`, run in the
+  old version, not imported). A field without a value is named; if the change touched that field, the check fails.
+- **Data that disappears** fails the check, unless the approved spec has it on the line `Data removed on purpose:` or a migration script of the new version
+  names the field. The result shows both cases to the reviewer.
+- **The spec** has two lines for this, written at analyse and approved at Gate 1: `Standard tests:` (`/module:TestClass` or
+  `/module:TestClass.test_name`, at most ten) and `Data removed on purpose:` (`model.field`). A named test that does not exist goes back to the
+  agent once, before Gate 1. A spec from before this check has neither line: then no standard test is run.
+- **Time.** Only for a module the client has already. Measured on the test clients' eight modules: 30 seconds to 2 minutes more for each full run of the
+  checks, about half as long again on Odoo 20.0 and up to twice as long on 16.0. Limits: 20 minutes for
+  `upgrade` and `dependents` together (`CHECK_UPGRADE_TIMEOUT`), 10 for the standard tests (`CHECK_STANDARD_TIMEOUT`).
+- **Isolation** is as for the other checks: the same sandbox, throwaway databases that are dropped afterwards, no Git, no secret.
+- **What it does not show:** how the client's real data behaves, or how long a large database takes. A new rule written in Python (`@api.constrains`) is not
+  tried on old records, as Odoo itself does not either. Browser tests cannot run here. The upgrade starts from the version the run branch started from.
+- The steps and the logs of all of them are in the check's log, each under its own title; `regression` in the output has every problem in full.
+
 **Lint** (`adapters/odoo/lint/lint.py`). OCA's own tools with the rules OCA makes mandatory for the client's Odoo version
 ([oca-addons-repo-template](https://github.com/OCA/oca-addons-repo-template)): pylint-odoo, odoo-pre-commit-hooks for XML, CSV and
 translations, and ruff for undefined or unused names, common mistakes and too complex functions.
@@ -338,6 +366,12 @@ clone's settings (under a minute):
 
     docker cp runner/tests/test_gate2.py code-automation-runner-1:/tmp/test_gate2.py
     docker exec -e RUNNER_DIR=/runner code-automation-runner-1 python3 /tmp/test_gate2.py
+
+The upgrade and regression checks: the rules (seconds), and real upgrades on real Odoo, broken in many ways (about 2 minutes each; `SERIES=16.0` for
+Odoo 16.0; each test can run alone, by its name):
+
+    docker cp runner/tests/test_regression.py code-automation-runner-1:/tmp/test_regression.py
+    docker exec -e RUNNER_DIR=/runner code-automation-runner-1 python3 /tmp/test_regression.py
 
 The GitHub App code, against a pretend GitHub (seconds):
 

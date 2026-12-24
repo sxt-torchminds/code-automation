@@ -22,6 +22,10 @@ Checks (framework, "Gate 2 checks for Odoo"):
   install         the module installs in a fresh, throwaway database (with the client's OCA modules it depends on)
   tests           the module's own tests run and pass (at least one test)
   coverage        80% or more of the module's Python code runs during the tests (tests and manifest excluded)
+  upgrade         when the base branch has the module already: that version, with test records in it, is upgraded to the new one, as
+                  production does; the module's tests pass on the upgraded database and the old data is still there (regression.py)
+  dependents      the tests of the client's modules that depend on this one pass after that upgrade
+  standard_tests  the tests of standard Odoo that the approved spec names ("Standard tests:") pass with the change
   outside_module  no file outside the module folder changed
   secrets         no password, token or key in the change (runner/secret_scan.py says what counts)
   ac_tests        every acceptance criterion ID (AC-n) in the technical spec is named by at least one test function (in its
@@ -34,6 +38,8 @@ view that does not exist yet, or a message of Odoo to the user. A broken test (a
 skipped one, one that checks nothing and one that was there before prove nothing. Prints one check, "test_first", and
 "criteria" with the result of each test. --criteria CR-1 asks for the tests of a change request instead of the spec's criteria.
 The runner decides with it (stages.py); the agent runs it while it writes the tests.
+
+The three regression checks run only when the module installed and its own tests pass. "regression" in the output has their problems in full.
 
 The output also has "lint": every problem in full (the summary holds the first few), the rules switched off and the number of
 style suggestions. The database server is the odoo-test-db service; its password comes from the environment (PGPASSWORD),
@@ -63,6 +69,8 @@ Runs on the Python of each supported Odoo (3.9 for 16.0 and newer).
 """
 import argparse
 import ast
+import contextlib
+import copy
 import csv
 import fcntl
 import hashlib
@@ -70,6 +78,7 @@ import io
 import json
 import os
 import re
+import shutil
 import signal
 import socket
 import stat
@@ -85,6 +94,7 @@ import xml.etree.ElementTree as ET
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))      # the sandbox runs python3 -I, which leaves it out
 import conventions                                                  # noqa: E402  (next to this script)
+import regression                                                   # noqa: E402
 
 ODOO_SERIES = os.environ.get("ODOO_SERIES", "20.0")
 ODOO_ADDONS = os.environ.get("ODOO_ADDONS", "/usr/lib/python3/dist-packages/odoo/addons")
@@ -108,10 +118,13 @@ MAX_BUNDLE_BYTES = int(os.environ.get("CHECK_MAX_BUNDLE_BYTES", "400000000"))   
 MAX_BUNDLE_FILES = 50_000
 MAX_LOG_BYTES = 20_000_000
 # The order the checks are reported in. The sandbox reports all but those that need Git (GIT_CHECKS).
-CHECKS = ("manifest", "lint", "conventions", "dependencies", "install", "tests", "coverage", "outside_module", "secrets", "ac_tests")
-INSTALL_CHECKS = ("install", "tests", "coverage")
+CHECKS = ("manifest", "lint", "conventions", "dependencies", "install", "tests", "coverage", *regression.CHECKS, "outside_module", "secrets",
+          "ac_tests")
+INSTALL_CHECKS = ("install", "tests", "coverage", *regression.CHECKS)
 GIT_CHECKS = ("outside_module", "secrets")
 REPO_NAME = re.compile(r"^[a-z0-9][a-z0-9._-]{0,99}$")
+# How long the caller waits for the sandbox: all steps at their limits, and a little more than the sandbox itself allows
+ANSWER_TIMEOUT = INSTALL_TIMEOUT + regression.UPGRADE_LIMIT + regression.STANDARD_LIMIT + 600
 LOCK_WAIT = int(os.environ.get("CHECK_LOCK_WAIT", "600"))
 
 
@@ -484,11 +497,12 @@ def free_ports(n):
             s.close()
 
 
-def run_logged(cmd, timeout, env):
+def run_logged(cmd, timeout, env, stdin=os.devnull):
     """Runs a program and returns (its output, its exit code; -1 when it was stopped at the time limit). The output goes
-    to a file, not a pipe: a process that the module's code left running would keep a pipe open, and the check waiting."""
-    with tempfile.TemporaryFile() as out:
-        p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, env=env, start_new_session=True)
+    to a file, not a pipe: a process that the module's code left running would keep a pipe open, and the check waiting.
+    stdin: the file the program reads."""
+    with tempfile.TemporaryFile() as out, open(stdin, "rb") as given:
+        p = subprocess.Popen(cmd, stdin=given, stdout=out, stderr=subprocess.STDOUT, env=env, start_new_session=True)
         try:
             code = p.wait(timeout)
         except subprocess.TimeoutExpired:
@@ -502,35 +516,78 @@ def run_logged(cmd, timeout, env):
         return out.read().decode(errors="replace"), code
 
 
-def run_odoo(repo, module, workdir, log_path, oca_paths, library, enterprise, measure=True):
+class Database:
+    """One throwaway database, and the Odoo programs that work on it. close() drops it."""
+
+    def __init__(self, workdir, module):
+        # the sandbox gives the prefix, so that it can drop the databases of a check it had to end (runner/check_server.py)
+        prefix = os.environ.get("CHECK_DB_PREFIX") or f"ca_{re.sub(r'[^a-z0-9]', '_', module.lower())[:30]}"
+        self.name = f"{prefix}_{uuid.uuid4().hex[:8]}"
+        self.data_dir = os.path.join(workdir, f".odoo-data-{self.name}")
+
+    def run(self, program, addons, *args, timeout, before=(), stdin=os.devnull, env=None):
+        """odoo server or odoo shell with these addons folders. Returns (log, exit code; -1 at the time limit). before: a program that starts
+        it (coverage). While Odoo reads the OCA or the Enterprise library, nobody updates it."""
+        http_port, gevent_port = free_ports(2)
+        cmd = [*before, "/usr/bin/odoo", program, "-c", "/dev/null", "-d", self.name, f"--db_host={DB_HOST}", f"--db_user={DB_USER}",
+               f"--addons-path={','.join(addons)}", f"--data-dir={self.data_dir}", *args, "--no-http",
+               f"--http-port={http_port}", f"--gevent-port={gevent_port}", "--log-level=info", "--max-cron-threads=0"]
+        keep = {k: os.environ[k] for k in ("PATH", "HOME", "LANG", "LC_ALL", "TZ", "PGPASSWORD") if k in os.environ}
+        keep["PYTHONDONTWRITEBYTECODE"] = "1"        # no __pycache__ left in the client's repository
+        keep["PYTHONNOUSERSITE"] = "1"               # no Python package from a home folder
+        with contextlib.ExitStack() as locks:
+            for folder in sorted({os.path.dirname(a) for a in addons}):
+                locks.enter_context(LibraryLock(folder, True))           # only a shared library has a lock
+            log, code = run_logged(cmd, timeout, {**keep, **(env or {})}, stdin)
+        return (log + f"\nstopped after {timeout} seconds" if code == -1 else log), code
+
+    def copy(self):
+        """A second database with the same content, for work that must not see what the first one gets next."""
+        import psycopg2
+        other = copy.copy(self)
+        other.name = f"{self.name[:-8]}{uuid.uuid4().hex[:8]}"
+        other.data_dir = f"{self.data_dir}-{other.name[-8:]}"
+        conn = psycopg2.connect(dbname="postgres", host=DB_HOST, user=DB_USER, connect_timeout=10)
+        conn.autocommit = True
+        try:
+            with conn.cursor() as cur:
+                cur.execute(f'CREATE DATABASE "{other.name}" TEMPLATE "{self.name}"')
+        finally:
+            conn.close()
+        files = os.path.join(self.data_dir, "filestore", self.name)
+        if os.path.isdir(files):
+            shutil.copytree(files, os.path.join(other.data_dir, "filestore", other.name))
+        return other
+
+    def close(self):
+        drop_database(self.name)
+        subprocess.run(["rm", "-rf", self.data_dir])
+
+
+def add_log(path, title, log):
+    """Adds what a later step of the checks wrote to the check's log."""
+    if path:
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(f"\n\n========== {title} ==========\n\n{log}")
+
+
+def run_odoo(repo, module, workdir, log_path, oca_paths, enterprise, measure=True, database=None):
     """Installs the module with its tests in a fresh database. Returns (log, exit code, seconds, percent of the module's code
-    that ran, or None). measure: count that, with coverage."""
-    # the sandbox gives the prefix, so that it can drop the database of a check it had to end (runner/check_server.py)
-    prefix = os.environ.get("CHECK_DB_PREFIX") or f"ca_{re.sub(r'[^a-z0-9]', '_', module.lower())[:30]}"
-    db = f"{prefix}_{uuid.uuid4().hex[:8]}"
-    data_dir = os.path.join(workdir, f".odoo-data-{db}")
-    cov_file = os.path.join(workdir, f".coverage-{db}")
+    that ran, or None). measure: count that, with coverage. database: the Database to use; the caller then closes it."""
+    db = database or Database(workdir, module)
+    cov_file = os.path.join(workdir, f".coverage-{db.name}")
     module_path = os.path.join(os.path.abspath(repo), module)
-    http_port, gevent_port = free_ports(2)
-    cmd = [*(["coverage", "run", f"--data-file={cov_file}", f"--source={module_path}",
-              f"--omit={module_path}/tests/*,{module_path}/__manifest__.py"] if measure else []),
-           "/usr/bin/odoo", "server", "-c", "/dev/null", "-d", db, f"--db_host={DB_HOST}", f"--db_user={DB_USER}",
-           f"--addons-path={','.join([os.path.abspath(repo), *oca_paths, *([enterprise] if enterprise else []), ODOO_ADDONS])}",
-           f"--data-dir={data_dir}",
-           "-i", module, "--test-enable", f"--test-tags=/{module}", "--stop-after-init", "--no-http",
-           f"--http-port={http_port}", f"--gevent-port={gevent_port}",
-           "--log-level=info", "--max-cron-threads=0"]
+    before = ["coverage", "run", f"--data-file={cov_file}", f"--source={module_path}",
+              f"--omit={module_path}/tests/*,{module_path}/__manifest__.py"] if measure else []
     started = time.monotonic()
-    env = {k: os.environ[k] for k in ("PATH", "HOME", "LANG", "LC_ALL", "TZ", "PGPASSWORD") if k in os.environ}
-    env["PYTHONDONTWRITEBYTECODE"] = "1"         # no __pycache__ left in the client's repository
-    env["PYTHONNOUSERSITE"] = "1"                # no Python package from a home folder
     try:
-        with LibraryLock(library, bool(oca_paths)), LibraryLock(os.path.dirname(enterprise), bool(enterprise)):
-            log, code = run_logged(cmd, INSTALL_TIMEOUT, env)
-        if code == -1:
-            log += f"\nstopped after {INSTALL_TIMEOUT} seconds"
+        log, code = db.run("server", [os.path.abspath(repo), *oca_paths, *([enterprise] if enterprise else []), ODOO_ADDONS],
+                           "-i", module, "--test-enable", f"--test-tags=/{module}", "--stop-after-init", timeout=INSTALL_TIMEOUT,
+                           before=before)
     finally:
-        drop_database(db)
+        if not database:
+            db.close()
     seconds = round(time.monotonic() - started)
     if log_path:
         os.makedirs(os.path.dirname(os.path.abspath(log_path)), exist_ok=True)
@@ -542,7 +599,6 @@ def run_odoo(repo, module, workdir, log_path, oca_paths, library, enterprise, me
         if p.returncode == 0 and p.stdout.strip().isdigit():
             percent = int(p.stdout.strip())
         os.remove(cov_file)
-    subprocess.run(["rm", "-rf", data_dir])
     return log, code, seconds, percent
 
 
@@ -608,12 +664,12 @@ def install_check(log, code, seconds):
     return check(True, f"installed in a fresh database in {seconds} s")
 
 
-def install_and_test(repo, module, workdir, log_path, oca_paths=(), library="", enterprise=""):
+def install_and_test(repo, module, workdir, log_path, oca_paths=(), enterprise="", database=None):
     """Installs the module with its tests in a fresh database under coverage. Returns three checks and the tests that ran
     (None when the module did not install), as a set of (class, function). oca_paths: the
     client's OCA repositories the module's dependencies come from (on the addons path; never measured). enterprise:
     Odoo Enterprise's addons folder for an Enterprise client (ahead of Community, as in production; never measured)."""
-    log, code, seconds, percent = run_odoo(repo, module, workdir, log_path, oca_paths, library, enterprise)
+    log, code, seconds, percent = run_odoo(repo, module, workdir, log_path, oca_paths, enterprise, database=database)
     seen = read_log(log, module)
     started, skipped = seen["started"], seen["skipped"]
     failed = seen["failed"] | {f"{name} (its shared preparation)" for name in seen["classes"]}
@@ -912,6 +968,13 @@ def base_files(repo, module, base):
     return files_at(repo, module, (git(repo, "merge-base", base, "HEAD") or "").strip() if base else "")
 
 
+def on_base(repo, module, base):
+    """Whether the base branch has this module already. Asked of Git itself, and not of the files that could be read: a version
+    that is there but cannot be read must fail the upgrade check, and never look like a new module."""
+    fork = (git(repo, "merge-base", base, "HEAD") or "").strip() if base else ""
+    return bool(fork and (git(repo, "ls-tree", "--name-only", fork, "--", f"{module}/__manifest__.py") or "").strip())
+
+
 def without_change(repo, module, commit):
     """The module as the test-first proof installs it: [(path, content)]. Its files at that commit, or an empty module when it was
     not there, with the dependencies of today's manifest too (they are not the change) and today's tests."""
@@ -1034,7 +1097,7 @@ def ask_sandbox(url, o, request, fill):
                                      headers={"Content-Type": "application/gzip", "Content-Length": str(size)})
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # an internal address: no proxy
         try:
-            with opener.open(req, timeout=INSTALL_TIMEOUT + 300) as resp:
+            with opener.open(req, timeout=ANSWER_TIMEOUT) as resp:
                 answer = json.loads(resp.read())
         except urllib.error.HTTPError as e:
             raise SandboxProblem(f"the Gate 2 sandbox refused the check: {e.read()[:300].decode(errors='replace')}")
@@ -1059,7 +1122,7 @@ def forward(url, o):
         bundle.tree(o.repo, "repo")
         for name, data in base_files(o.repo, o.module, o.base):
             bundle.data(f"{SENT_BASE}/{name}", data)
-    data = ask_sandbox(url, o, {"skip_install": o.skip_install}, fill)
+    data = ask_sandbox(url, o, {"skip_install": o.skip_install, "existed": on_base(o.repo, o.module, o.base)}, fill)
     reported = data.get("checks")
     if not isinstance(reported, dict):
         raise SandboxProblem("the Gate 2 sandbox gave no result")
@@ -1070,7 +1133,7 @@ def forward(url, o):
         c = reported.get(name)
         checks[name] = check(c.get("ok") is True, c.get("summary", "")) if isinstance(c, dict) else check(
             False, "the sandbox did not report this check")
-    return finish(o, checks, {k: data[k] for k in ("oca", "odoo", "enterprise", "lint", "conventions", "tests_ran") if k in data})
+    return finish(o, checks, {k: data[k] for k in ("oca", "odoo", "enterprise", "lint", "conventions", "regression", "tests_ran") if k in data})
 
 
 def texts(value, limit=2000):
@@ -1173,6 +1236,7 @@ def arguments():
     a.add_argument("--criteria", default="", help="with --before: CR-1,CR-2 instead of the spec's AC-n")
     a.add_argument("--facts", action="store_true", help="used by the runner: more facts about the tests")
     a.add_argument("--before-code", action="store_true", help="used by runner/check_server.py: the files are without the change")
+    a.add_argument("--existed", action="store_true", help="used by runner/check_server.py: the base branch has the module already")
     a.add_argument("--in-sandbox", action="store_true", help="used by runner/check_server.py: on a copy without Git")
     o = a.parse_args()
     # The agent runs this script too, and it writes a file and reads others: only inside the run's workspace.
@@ -1208,7 +1272,7 @@ def run_before(o):
     if not result["ok"]:
         return {"problem": f"the dependencies: {result['summary']}"}
     log, code, seconds, _ = run_odoo(o.repo, o.module, os.path.dirname(os.path.abspath(o.report)), o.report, oca_paths,
-                                     oca["library"], oca["enterprise"] if oca["edition"] == "enterprise" else "", measure=False)
+                                     oca["enterprise"] if oca["edition"] == "enterprise" else "", measure=False)
     result = install_check(log, code, seconds)
     if not result["ok"]:
         return {"problem": "the tests cannot be loaded, or the module does not install without the change: "
@@ -1218,11 +1282,19 @@ def run_before(o):
             "classes": seen["classes"], "unknown_names": unknown_names(path)}
 
 
+def read_text(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
 def run_here(o, base_root):
     """The checks themselves, except those that need Git. base_root: a folder with the module as it is on the base
     branch, if it is there. Returns (checks, facts)."""
     path = os.path.join(o.repo, o.module)
-    checks, ran = {}, None
+    checks, ran, regressions = {}, None, None
     checks["manifest"], manifest = manifest_check(path)
     installable, lint_facts, findings = False, {}, []
     if os.path.isdir(path):
@@ -1240,9 +1312,20 @@ def run_here(o, base_root):
     if o.skip_install:
         pass
     elif checks["manifest"]["ok"] and installable and checks["dependencies"]["ok"]:
-        checks["install"], checks["tests"], checks["coverage"], ran = install_and_test(
-            o.repo, o.module, os.path.dirname(os.path.abspath(o.report)) if o.report else os.getcwd(), o.report,
-            oca_paths, oca["library"], enterprise)
+        workdir = os.path.dirname(os.path.abspath(o.report)) if o.report else os.getcwd()
+        fresh = Database(workdir, o.module)
+        try:
+            checks["install"], checks["tests"], checks["coverage"], ran = install_and_test(
+                o.repo, o.module, workdir, o.report, oca_paths, enterprise, fresh)
+            first = "the module does not install" if not checks["install"]["ok"] else "" if checks["tests"]["ok"] else "the module's own tests have to pass first"
+            if first:
+                checks.update({name: check(False, f"not run: {first}") for name in regression.CHECKS})
+            else:
+                checks_more, regressions = regression.run(sys.modules[__name__], o.repo, o.module, manifest, base_root, o.existed, workdir, oca,
+                                                          oca_paths, enterprise, o.report, read_text(o.ts), fresh)
+                checks.update(checks_more)
+        finally:
+            fresh.close()
     else:
         first = "the dependencies" if checks["manifest"]["ok"] and installable else "the manifest and lint problems"
         for name in INSTALL_CHECKS:
@@ -1250,6 +1333,8 @@ def run_here(o, base_root):
     checks["ac_tests"] = ac_check(path, o.ts, ran)
     facts = {"oca": oca_facts, "odoo": odoo_release(), "lint": lint_facts, "conventions": findings,
              "tests_ran": None if ran is None else sorted(".".join(t) for t in ran)}
+    if regressions:
+        facts["regression"] = regressions
     if enterprise:
         facts["enterprise"] = {"commit": oca["enterprise_commit"],
                                "dependencies": sorted(oca.get("enterprise_used", {}).values(),
@@ -1277,6 +1362,7 @@ def main():
         except SandboxProblem as e:
             print(e, file=sys.stderr)
             return 2
+    o.existed = on_base(o.repo, o.module, o.base)
     with tempfile.TemporaryDirectory(prefix="base-") as folder:
         for name, data in base_files(o.repo, o.module, o.base):
             path = os.path.join(folder, name)

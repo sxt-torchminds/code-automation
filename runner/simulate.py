@@ -182,12 +182,13 @@ def build(request, outcome):
             "install": {"ok": True, "summary": "installed in a fresh database"},
             "tests": {"ok": False, "summary": "3 of 4 passed; test_ac2_override_by_manager failed"},
             "coverage": {"ok": False, "summary": "72% (80% needed)"},
+            **{name: {"ok": False, "summary": "not run: the module's own tests have to pass first"} for name in REGRESSION},
             "outside_module": {"ok": True, "summary": "no change outside the module"},
             "secrets": {"ok": True, "summary": "no secret in 3 changed files"},
             "ac_tests": {"ok": True, "summary": "AC-1 to AC-3 each have a test"},
             "test_first": {"ok": True, "summary": TEST_FIRST}})
         if SECRET_MARK in request.get("project", ""):
-            for name in ("tests", "coverage"):
+            for name in ("tests", "coverage", *REGRESSION):
                 result["checks"][name] = {"ok": True, "summary": "passed"}
             result["checks"]["secrets"] = {"ok": False, "summary": (
                 f"1 possible secret: {module}/models/sale_order.py line 12 (github-pat). Take the value out of the code: read "
@@ -206,6 +207,7 @@ def build(request, outcome):
                         **({"oca_dependencies": oca_dependencies(request)} if oca_dependencies(request) else {})}}
 
 
+REGRESSION = ("upgrade", "dependents", "standard_tests")
 TEST_FIRST = "AC-1, AC-2, AC-3: a test failed before the code was written"
 
 
@@ -218,6 +220,10 @@ def build_checks():
         "install": {"ok": True, "summary": "installed in a fresh database"},
         "tests": {"ok": True, "summary": "4 of 4 passed"},
         "coverage": {"ok": True, "summary": "91% (80% needed)"},
+        "upgrade": {"ok": True, "summary": "main's version 20.0.1.0.0 upgraded to 20.0.1.1.0 with test data in it; 4 test(s) pass on an "
+                                           "upgraded database"},
+        "dependents": {"ok": True, "summary": "nothing of the client depends on this module"},
+        "standard_tests": {"ok": True, "summary": "12 test(s) of standard Odoo pass with the change: /sale:TestSaleOrder"},
         "outside_module": {"ok": True, "summary": "no change outside the module"},
         "secrets": {"ok": True, "summary": "no secret in 3 changed files"},
         "ac_tests": {"ok": True, "summary": "AC-1 to AC-3 each have a test"},

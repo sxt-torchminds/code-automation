@@ -9,6 +9,8 @@ so the run flow never needs to know which system it is driving.
 | File | Purpose |
 |---|---|
 | `check.py` | Gate 2: manifest, lint, conventions, dependencies, install in a fresh database, tests, coverage, no changes outside the module, no secret, a test per acceptance criterion |
+| `regression.py` | Gate 2, called by `check.py`: the upgrade of a module the client has, the client's modules that depend on it, and the tests of standard Odoo that the spec names |
+| `odoo_side.py` | The part of `regression.py` that runs inside Odoo: makes the test records, looks at them after the upgrade, runs the chosen tests |
 | `lint/lint.py` | The lint: OCA's mandatory rules per Odoo version, and which of them do not apply to client modules |
 | `lint/requirements-<version>.in`, `.txt` | The lint tools of each version (pylint-odoo, odoo-pre-commit-hooks, ruff), pinned with checksums and built into the images: the sandbox has no internet |
 | `conventions.py` | Gate 2, called by `check.py`: the rules a script can judge (below) |

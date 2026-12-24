@@ -57,6 +57,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import time
 import urllib.parse
 import zipfile
@@ -84,6 +85,8 @@ RUNNER_DIR = os.environ.get("RUNNER_DIR", "/runner")
 PROMPTS_DIR = os.path.join(RUNNER_DIR, "prompts")
 PLAYBOOKS_DIR = os.path.join(RUNNER_DIR, "playbooks")
 CHECK_SCRIPT = os.path.join(RUNNER_DIR, "adapters", "odoo", "check.py")
+sys.path.append(os.path.dirname(CHECK_SCRIPT))
+import regression  # noqa: E402  (adapters/odoo/regression.py: what the approved spec says about regression)
 RULES_DIR = os.path.join(RUNNER_DIR, "adapters", "odoo", "rules")      # common.md, domain.md, oca.md and one file per series
 CATEGORIES = ("enhancement", "report", "form")                          # the categories a run can have (as in the contract)
 ODOO_SOURCE = os.environ.get("ODOO_SOURCE", "/usr/lib/python3/dist-packages/odoo")
@@ -110,7 +113,11 @@ MAX_OCA_PROPOSALS = 5
 PICTURES_READABLE = (".png", ".jpg", ".jpeg", ".gif", ".webp")
 MAX_PICTURES, MAX_PICTURE_BYTES, MAX_PICTURES_BYTES = 200, 20_000_000, 100_000_000     # per document
 BOT_NAME, BOT_EMAIL = "code-automation", "code-automation@users.noreply.github.com"
-SECONDS_KEPT_FOR_RUNNER = 600      # of a stage's time limit: for git, the final Gate 2 run and the pull request
+SECONDS_KEPT_FOR_RUNNER = 600      # of a stage's time limit: for git and the pull request
+SECONDS_KEPT_FOR_CHECKS = 1800     # the same for build and review, which end with a full Gate 2 run (with the upgrade: some minutes)
+CHECK_SECONDS = 4200               # how long the runner waits for one Gate 2 run (longer than the sandbox lets one take)
+# The agent's own Gate 2 run takes minutes: Claude Code would end or detach a command after 2 (and allow at most 10)
+AGENT_COMMAND_LIMITS = {"BASH_DEFAULT_TIMEOUT_MS": str(CHECK_SECONDS * 1000), "BASH_MAX_TIMEOUT_MS": str(CHECK_SECONDS * 1000)}
 MODULE_NAME = re.compile(r"^[a-z][a-z0-9_]{1,62}$")
 
 # What the agent may do, per stage. Paths: "./" is the run's workspace (the agent's working directory), "//" the
@@ -489,7 +496,9 @@ def make(h):
         """The workspace for a stage: code repo, memory repo, spec copies and CLAUDE.md. Returns facts."""
         r = job["request"]
         p = r["client_profile"]
-        deadline = time.monotonic() + h.stage_timeout_seconds(r) - SECONDS_KEPT_FOR_RUNNER       # for all agent calls together
+        limit = h.stage_timeout_seconds(r)
+        kept = min(SECONDS_KEPT_FOR_CHECKS if r["stage"] in ("build", "review") else SECONDS_KEPT_FOR_RUNNER, limit // 3)
+        deadline = time.monotonic() + limit - kept                                               # for all agent calls together
         series = str(p.get("version", ""))
         odoo = ODOO_VERSIONS.get(series)
         if not odoo:
@@ -708,11 +717,12 @@ then rules/.
 
 ## Gate 2 checks
 
-Full (installs the module with its tests in a fresh database, a few minutes):
+Full (installs the module with its tests in a fresh database; when {f['base']} has the module already, also upgrades that version with data in
+it, and runs the tests of the modules that depend on it; some minutes, wait for it):
     {check}
 Quick, while writing (manifest, lint, dependencies, changed files, acceptance criteria):
     {check} --skip-install
-Prints JSON; every check must be ok.
+Prints JSON; every check must be ok. "regression" in it lists every problem of the upgrade, of dependent modules and of standard tests.
 
 ## Commands
 
@@ -824,7 +834,7 @@ Rules:
         if problems:
             raise AgentFailed("The runner's model settings are wrong: " + "; ".join(problems), False)
         auth, kind = h.claude_auth()
-        env = {**h.base_env(), **auth, **check_env(f["series"])}
+        env = {**h.base_env(), **auth, **check_env(f["series"]), **AGENT_COMMAND_LIMITS}
         spent = job.get("cost_usd")
         budget = round(STAGE_BUDGET_USD[stage] - (spent or 0), 2)
         capped = (f"The {stage} stage reached its spending cap of USD {STAGE_BUDGET_USD[stage]:g} (STAGE_BUDGET_{stage.upper()}) "
@@ -906,7 +916,7 @@ Rules:
         env = {**h.base_env(), **check_env(f["series"])}
         argv = ["python3", CHECK_SCRIPT, "--repo", "repo", "--module", f["module"], "--ts", "report/ts_approved.md",
                 "--base", f"origin/{f['base']}", "--report", f"report/check-{label}.log", "--facts", *more]
-        code, out, err = h.run_process(job, argv, env, 1800, cwd=f["ws"])
+        code, out, err = h.run_process(job, argv, env, CHECK_SECONDS, cwd=f["ws"])
         try:
             data = json.loads(out.strip().splitlines()[-1])
             data["checks"]
@@ -1370,6 +1380,14 @@ Rules:
                 return h.failure("stage_error", f"GitHub could not be used: {e}", True)
         return run
 
+    def wrong_standard_tests(f, answer):
+        """What is wrong with the standard tests a draft names (adapters/odoo/regression.py). Read from the source; nothing is run."""
+        if answer["status"] != "done":
+            return []
+        named, problem = regression.named_standard_tests(str(answer.get("ts_draft") or ""))
+        roots = [os.path.join(f["source"], "addons"), f["enterprise"]]
+        return [problem] if problem else [w for w in (regression.not_there(roots, x) for x in named) if w]
+
     def analyse(job):
         r = job["request"]
         inp = r.get("input") or {}
@@ -1384,6 +1402,17 @@ Rules:
         answer, session, cost = agent(job, "analyse", instructions(r["category"], "analyse") + from_people(inp, "analyse") + number, f,
                                       resume)
         state(f["ws"], sessions={**st.get("sessions", {}), "analyse": session})
+        wrong = wrong_standard_tests(f, answer)
+        if wrong:                      # found now, and not by Gate 2 after the spec was approved. One round of corrections
+            h.log("standard_tests_wrong", run_id=r["run_id"], wrong=wrong[:10])
+            answer, session, cost = agent(job, "analyse", (
+                "The line \"Standard tests:\" of your draft names tests that Gate 2 cannot run:\n\n" + "\n".join(f"- {w}" for w in wrong)
+                + "\n\nLook in the Odoo source for ones that exist, or write none with the reason. Return the whole answer again, the draft included, "
+                "with only that line changed."), f, session)
+            state(f["ws"], sessions={**st.get("sessions", {}), "analyse": session})
+            wrong = wrong_standard_tests(f, answer)
+            if wrong:
+                raise AgentFailed("The draft still names standard Odoo tests that cannot be run: " + "; ".join(wrong)[:1500], True, cost, session)
         if answer["status"] == "needs_input":
             return asked(answer, session, cost)
         module, draft = str(answer.get("module", "")).strip(), str(answer.get("ts_draft", "")).strip()

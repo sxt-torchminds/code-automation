@@ -13,6 +13,14 @@ Follow the conventions in rules/ (CLAUDE.md lists them).
    The "conventions" check fails on broken rules. Its minor notes (in the output's "conventions" list) do not fail it:
    fix the ones that are right, and leave the others.
 
+When the module is on the base branch already, clients have data in it. The Gate 2 "upgrade" check installs that version, fills it with
+records, and upgrades it to yours; "dependents" runs the tests of the client's modules that build on it. Raise the version in the manifest.
+Renamed, moved or removed fields, another type, a new required field without a default and a new constraint need a migration script
+(migrations/<new version>/pre-... or post-....py) that keeps the existing values. Data may disappear only when the spec's line "Data removed
+on purpose:" names it. When the spec does not say what must happen to existing records, ask. If the check says that it could make no
+test records, add tests/upgrade_data.py with `def prepare(env):`, which creates typical records in the old version; do not import it.
+"standard_tests" runs the tests of standard Odoo the spec names: repair the code when one fails, never the choice.
+
 Leave the tests as they are. Change one only when it is wrong, never to make wrong code pass, and say in report which one and
 why: the code reviewer sees every change. A changed test must still fail without the change: run the check for that (command
 below), as the runner does so again. You may add tests. A criterion that cannot have a failing test any more goes into

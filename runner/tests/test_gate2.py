@@ -318,6 +318,18 @@ class OutsideModule(Folder):
         self.assertFalse(self.judge("origin/nothing")[0]["ok"])
 
 
+    def test_there_or_new(self):
+        """Whether the base branch has the module already decides if an upgrade is checked."""
+        write(os.path.join(self.repo, "x_mod", "__manifest__.py"), "{}")
+        self.assertFalse(check.on_base(self.repo, "x_mod", "main"), "a file of the change does not count")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-qm", "new")
+        self.assertFalse(check.on_base(self.repo, "x_mod", "main"))
+        git(self.repo, "branch", "-f", "main")
+        write(os.path.join(self.repo, "x_mod", "more.py"), "y = 1\n")
+        self.assertTrue(check.on_base(self.repo, "x_mod", "main"))
+
+
 class Arguments(Folder):
     """The agent may start check.py with any arguments, so they may not lead it out of the workspace."""
 

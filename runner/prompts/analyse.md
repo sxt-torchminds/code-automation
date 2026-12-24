@@ -33,6 +33,14 @@ Then do one of two things:
    - Test plan: one or more tests per criterion, named after it (test_ac1_..., test_ac2_...)
    - OCA modules reused, or why not: which of the client's OCA modules the design depends on and what it uses
      from each; or why none fits (or "The client runs no OCA repositories")
+   - Upgrade and regression, with exactly these two lines (Gate 2 reads them), and what happens to existing data:
+     - `Standard tests:` the few tests of standard Odoo (at most five) that would notice when this change breaks the standard flow it
+       extends, as `/module:TestClass` or `/module:TestClass.test_name`. Look them up in the tests/ folder of the module you extend, prefer
+       one test function over a slow class, and leave out browser tests (HttpCase, tours). `none` with the reason when the change overrides
+       no standard method, view logic or report
+     - `Data removed on purpose:` the fields or models of an existing module that this change removes together with their data
+       (`model.field`), only when the specification asks for it; otherwise `none`. When a field is renamed, moved or gets another
+       type, say how the existing values are kept (a migration script)
    - Out of scope, and assumptions
    Also give the category the work fits, with a one-sentence reason, and list the acceptance criteria separately:
    - **enhancement**: changes or extends how the system works, including screens where users type

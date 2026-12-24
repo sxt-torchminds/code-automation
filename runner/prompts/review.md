@@ -12,6 +12,9 @@ CLAUDE.md: no copied OCA code, and an OCA module is extended rather than duplica
 dead code; every lint rule the change switches off by a comment (the "lint" check lists them) has a good reason, else
 repair the code and remove the comment. In a module that existed before, judge only what this change touches.
 
+When the module existed before, also judge the upgrade: does each migration script keep the client's data, is every loss that the "upgrade"
+check mentions wanted by the spec, and does tests/upgrade_data.py, when there is one, make records like real ones?
+
 Fix what you find directly in the module (small, safe changes only), then run the full Gate 2 checks (command in
 CLAUDE.md) so the change still passes. The "conventions" check lists minor notes that do not fail it: judge each one
 (a sudo() without a reason, portal users who may change records), and fix or report the ones that matter. A script

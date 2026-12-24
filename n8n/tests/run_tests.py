@@ -397,6 +397,8 @@ def t_happy():
     check(row["gate2"].startswith("passed") and "5 of 5 passed" in row["gate2"], f"gate2: {row['gate2']}")
     gate3 = strip(mail_html(decision_link(run, "gate3")[0]))
     check("93% (80% needed)" in gate3 and "91%" not in gate3, "Gate 3 shows the checks from before the review's fixes")
+    check("upgrade Passed main's version" in gate3 and "standard tests Passed 12 test(s)" in gate3 and "upgrade ok (main's version" in row["gate2"],
+          f"Gate 3 or the record lacks the upgrade and regression checks: {gate3[:1500]}")
     check(row["rounds_analyse"] == 1 and row["rounds_build"] == 1, "rounds")
     check(row["pr_url"] and row["branch"] == f"run/{run}" and row["commit"], "branch/pr/commit")
     check(not row["gate_token"] and not row["pending_gate"], "token not cleared")
@@ -636,7 +638,7 @@ def t_gate2_fail():
     check(to_of(msg) == [f"requester@{TEST_DOMAIN}"], f"the Gate 2 email went to {to_of(msg)}")
     page = http("GET", link)[1]
     for where, text in (("email", strip(mail_html(msg))), ("page", strip(page))):
-        for part in ("did not pass the automated checks", "test_ac2_override_by_manager", "72% (80% needed)", "2 of 2", "Agent cost so far"):
+        for part in ("did not pass the automated checks", "test_ac2_override_by_manager", "72% (80% needed)", "own tests have to pass first", "2 of 2", "Agent cost so far"):
             check(part in text, f"Gate 2 {where} lacks {part!r}")
         check(f"run/{stop}" in text, f"Gate 2 {where} does not name the branch")
     title = "Gate 2 · automated checks"
