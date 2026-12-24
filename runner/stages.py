@@ -85,7 +85,7 @@ PROMPTS_DIR = os.path.join(RUNNER_DIR, "prompts")
 PLAYBOOKS_DIR = os.path.join(RUNNER_DIR, "playbooks")
 CHECK_SCRIPT = os.path.join(RUNNER_DIR, "adapters", "odoo", "check.py")
 RULES_DIR = os.path.join(RUNNER_DIR, "adapters", "odoo", "rules")      # common.md, domain.md, oca.md and one file per series
-CATEGORIES = ("enhancement", "report")                                  # the categories a run can have
+CATEGORIES = ("enhancement", "report", "form")                          # the categories a run can have (as in the contract)
 ODOO_SOURCE = os.environ.get("ODOO_SOURCE", "/usr/lib/python3/dist-packages/odoo")
 ODOO_SERIES = os.environ.get("ODOO_VERSION", "20.0")          # the Odoo this image runs (the default series)
 # The Odoo versions the framework builds and tests, Community and Enterprise alike: where the agent reads each one's

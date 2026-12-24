@@ -34,8 +34,11 @@ Then do one of two things:
    - OCA modules reused, or why not: which of the client's OCA modules the design depends on and what it uses
      from each; or why none fits (or "The client runs no OCA repositories")
    - Out of scope, and assumptions
-   Also give the category the work fits (enhancement or report) with a one-sentence reason, and list the
-   acceptance criteria separately.
+   Also give the category the work fits, with a one-sentence reason, and list the acceptance criteria separately:
+   - **enhancement**: changes or extends how the system works, including screens where users type
+   - **report**: lists, totals or analysis over many records, on screen, printed or exported
+   - **form**: a printed document for one business record, such as an invoice, a delivery slip or a label
+   When the work has parts of several, take the category of its main result.
 
    When an OCA module from a repository the client does not run would clearly save work, do not design on it:
    propose it as an open point. Put it in oca_proposals (repo, the modules, the reason, and fallback: what the

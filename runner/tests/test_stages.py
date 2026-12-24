@@ -135,7 +135,7 @@ if stage == "analyse":
                "ts_draft": "# TS\n\n## Acceptance criteria\n\n- AC-1 Given a limit, when the amount is under it, then it passes.\n"
                            "- AC-2 Given a limit, when the amount is over it, then it is refused.\n",
                "acceptance_criteria": ["AC-1 under the limit passes", "AC-2 over the limit is refused"],
-               "category": {"value": "enhancement", "reason": "Changes how sales orders behave."}})
+               "category": {"value": mode[4:] if mode.startswith("fits") else "enhancement", "reason": "Changes how sales orders behave."}})
 elif stage == "build":
     depends = {"oca": ["base", "partner_ext"], "unlisted": ["base", "sale_extra_thing"],
                "pypkg": ["base", "partner_needs_pkg"], "unknown": ["base", "no_such_module_anywhere"],
@@ -1369,7 +1369,9 @@ class Stages(unittest.TestCase):
         self.addCleanup(setattr, stages, "PLAYBOOKS_DIR", playbooks)
         cases = (("R-20261220-0021", "20.0", "enhancement", {"enhancement.md"}, "security/ir.access.csv", "<tree> (Odoo 16"),
                  ("R-20261220-0022", "16.0", "report", {"report.md"}, "security/ir.model.access.csv", "_commit_progress"),
-                 ("R-20261220-0023", "20.0", "auto", {"enhancement.md", "report.md"}, "models.Constraint", "message_ids"))
+                 ("R-20261220-0025", "20.0", "form", {"form.md"}, "security/ir.access.csv", "<tree> (Odoo 16"),
+                 ("R-20261220-0026", "16.0", "form", {"form.md"}, "security/ir.model.access.csv", "_commit_progress"),
+                 ("R-20261220-0023", "20.0", "auto", {"enhancement.md", "report.md", "form.md"}, "models.Constraint", "message_ids"))
         for run, series, category, guides, has, has_not in cases:
             with self.subTest(series=series, category=category):
                 scenario(analyse="done")
@@ -1404,6 +1406,32 @@ class Stages(unittest.TestCase):
         with self.assertRaisesRegex(app.StageError, "rebuild the runner image"):
             self.run_stage(request("R-20261220-0024", "analyse"))
         self.assertEqual(len(calls()), before, "Claude was not called")
+
+    def test_9d_categories(self):
+        """A category is added everywhere or nowhere: the contract, the runner, the agent's answer format, the prompt and
+        the playbook name the same ones. The agent's suggestion reaches n8n; one that does not exist never does."""
+        with open(os.path.join(os.environ["CONTRACT_DIR"], "request.schema.json"), encoding="utf-8") as fh:
+            contract = json.load(fh)["properties"]["category"]["enum"]
+        self.assertEqual([*stages.CATEGORIES, "auto"], contract)
+        for category in ("enhancement", "report", "form"):
+            self.assertIn(category, stages.CATEGORIES)
+        self.assertEqual(stages.SCHEMAS["analyse"]["properties"]["category"]["properties"]["value"]["enum"], list(stages.CATEGORIES))
+        with open(os.path.join(stages.PROMPTS_DIR, "analyse.md"), encoding="utf-8") as fh:
+            prompt = fh.read()
+        real = os.path.join(RUNNER, "playbooks")
+        real = real if os.path.isdir(real) else os.path.join(os.path.dirname(RUNNER), "playbooks")
+        for category in stages.CATEGORIES:
+            self.assertIn(f"**{category}**", prompt, "the agent is told what the category means")
+            self.assertTrue(os.path.isfile(os.path.join(real, category, "guide.md")), category)
+        for n, (asked, answered, expected) in enumerate((("auto", "form", "form"), ("report", "form", "form"),
+                                                         ("form", "workflow", "form"), ("auto", "workflow", "enhancement"))):
+            with self.subTest(asked=asked, answered=answered):
+                scenario(analyse=f"fits{answered}")
+                req = request(f"R-20261220-003{n}", "analyse")
+                req["category"] = asked
+                r = self.run_stage(req)
+                self.assertEqual(r["status"], "done", r.get("error"))
+                self.assertEqual(r["details"]["category"]["value"], expected)
 
 
 class TestFirst(Stages):

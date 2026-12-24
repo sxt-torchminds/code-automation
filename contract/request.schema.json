@@ -52,7 +52,7 @@
       "description": "The project name, for people reading the run log and for the memory repo folder."
     },
     "category": {
-      "enum": ["enhancement", "report", "auto"],
+      "enum": ["enhancement", "report", "form", "auto"],
       "description": "Picks the playbook. auto: the requester left it to the agent, so analyse decides which category fits and reports it in details.category; Gate 1 confirms it and later stages get the confirmed value. Required by the real stages; not used by ping."
     },
     "priority": {

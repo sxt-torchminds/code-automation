@@ -363,7 +363,7 @@ def close(run_id):
 def t_happy():
     """All gates by the decision pages: questions-free path, Gate 4 released, one lesson kept (edited) and one added."""
     run = start("sim-pass", "Happy path")
-    row, pilot = run_row(run), rows("ca_clients", client="pilot")[0]
+    row, pilot = wait_for(run, lambda r: True, what="the run's record"), rows("ca_clients", client="pilot")[0]
     check(row["base_branch"] == pilot["default_branch"], "no base branch given, but the run did not use the client's default")
     profile = {k: pilot[k] for k in ("code_repo", "memory_repo", "system", "version", "edition")}
     check({k: row[k] for k in profile} == profile, f"the run did not keep the client's profile: {row}")
@@ -776,6 +776,7 @@ def t_security():
     check(code == 400, f"invalid request answered {code}")
     errors = json.loads(text)["errors"]
     check(len(errors) >= 5, f"expected every problem listed, got {errors}")
+    check(any("Enhancement, Report, Form or auto" in e for e in errors), f"the error does not list the categories: {errors}")
     run = start("sim-pass", "Security")
     wait_for(run, "waiting: Gate 1")
     _, link = decision_link(run, "gate1")
@@ -1177,6 +1178,15 @@ def t_form():
         check("base_branch" not in names, f"{target} form still asks for the base branch")
         check(("mode" in names) == (target == "laptop"), f"{target} form: run mode field {'missing' if target == 'laptop' else 'shown'}")
         check(any(f["fieldLabel"] == "Project name" for f in form["parameters"]["formFields"]["values"]), "no 'Project name' field")
+        # the categories of the contract, each explained, and the agent's help for who is not sure
+        contract = json.load(open(os.path.join(ROOT, "contract", "request.schema.json"), encoding="utf-8"))["properties"]["category"]["enum"]
+        cat = next(f for f in form["parameters"]["formFields"]["values"] if f["fieldName"] == "category")
+        offered = [o["option"] for o in cat["fieldOptions"]["values"]]
+        check(offered == ["Enhancement", "Report", "Form", "Not sure, let the AI suggest"], f"{target} form offers the categories {offered}")
+        check([o.lower() for o in offered[:-1]] + ["auto"] == contract, f"{target} form and contract differ: {offered}, {contract}")
+        check(cat["defaultValue"] in offered, f"{target} form: the default category is not in the list")
+        for o in offered[:-1]:
+            check(f"<b>{o}</b>:" in form["parameters"]["formDescription"], f"{target} form does not explain the category {o}")
         clients = json.load(open(os.path.join(ROOT, "n8n", "workflows", target, "ca-clients.json"), encoding="utf-8"))
         add = next(n for n in clients["nodes"] if n["type"] == "n8n-nodes-base.formTrigger")
         check([f["fieldName"] for f in add["parameters"]["formFields"]["values"]] ==
@@ -1591,6 +1601,49 @@ def t_category():
     close(odd)
 
 
+def t_category_form():
+    """The category Form, on every way into a run: suggested by the agent and confirmed, chosen by the requester,
+    chosen instead of another one at Gate 1. The build is sent 'form', and emails and pages show it."""
+    # chosen by the requester (any case, as the API allows), the agent agrees: a fact, not a field
+    own = start("sim-pass", "Delivery slip form", category="Form")
+    row = wait_for(own, "waiting: Gate 1")
+    check(row["category"] == "form", f"a run started as Form has the category {row['category']!r}")
+    msg, link = decision_link(own, "gate1")
+    _, page = http("GET", link)
+    check("chosen by the requester; the agent agrees" in strip(page) and 'name="category"' not in page, "Form chosen and agreed is asked again")
+    check(re.search(r"Category\s*Form\b", strip(page)), "the page does not show the category Form")
+    decide(own, "gate1", {"decision": "Approve", "comment": ""})
+    wait_for(own, "waiting: Gate 3")
+    check(runner_request(f"{own}-build-1")["category"] == "form", "the build of a run started as Form was not sent it")
+    close(own)
+    # not sure: the agent suggests it
+    run = start("sim-pass", "Printed form for the warehouse", category="auto")
+    row = wait_for(run, "waiting: Gate 1")
+    check(row["category"] == "form", f"after analyse the category is {row['category']!r}, expected the suggestion 'form'")
+    _, page = http("GET", decision_link(run, "gate1")[1])
+    check(re.findall(r'name="category" value="([^"]*)"', page) == ["Enhancement", "Report", "Form"], "Gate 1 does not offer the three categories")
+    check(re.search(r'name="category" value="Form"[^>]*checked', page), "the suggested category Form is not preselected")
+    decide(run, "gate1", {"decision": "Approve", "category": "Form", "comment": ""})
+    row = wait_for(run, "waiting: Gate 3")
+    check(row["category"] == "form" and "(category: Form)" in row["gate1"], f"the record after Gate 1: {row['category']!r}, {row['gate1']}")
+    check(runner_request(f"{run}-build-1")["category"] == "form", "the build was not sent the category form")
+    k = kinds(run)
+    check(("category suggested", "analyse", "", "form") in k, f"no 'category suggested' event: {k}")
+    check(not [e for e in k if e[0] == "category changed"], f"a confirmed suggestion is recorded as a change: {k}")
+    close(run)
+    # the agent thinks it is a form, the requester chose another category; the approver follows the agent
+    odd = start("sim-pass", "Delivery slip form with a barcode", category="enhancement")
+    wait_for(odd, "waiting: Gate 1")
+    _, page = http("GET", decision_link(odd, "gate1")[1])
+    check("but the agent thinks it is Form" in strip(page), "the agent's view that it is a form is not shown")
+    check(re.search(r'name="category" value="Enhancement"[^>]*checked', page), "the requester's category is not preselected")
+    decide(odd, "gate1", {"decision": "Approve", "category": "Form", "comment": ""})
+    wait_for(odd, "waiting: Gate 3")
+    check(("category changed", "", "gate1", "form") in kinds(odd), "the change to Form is not recorded")
+    check(runner_request(f"{odd}-build-1")["category"] == "form", "the build was not sent the changed category")
+    close(odd)
+
+
 def t_priority():
     """The runner is busy: a high-priority stage that arrives later starts before a waiting low-priority one."""
     busy = start("sim-slow", "Priority: keeps the runner busy")
@@ -1614,7 +1667,7 @@ def t_priority():
     close(high)
 
 
-SCENARIOS = {f.__name__[2:]: f for f in [t_form, t_clients, t_category, t_happy, t_questions_reject, t_gate1_reject,
+SCENARIOS = {f.__name__[2:]: f for f in [t_form, t_clients, t_category, t_category_form, t_happy, t_questions_reject, t_gate1_reject,
                                          t_notes, t_build_loops, t_round_limit, t_gate2_fail, t_gate2_retry,
                                          t_secret_stop,
                                          t_retry, t_slow, t_live_preflight, t_security, t_github, t_stopped, t_stopped_answer, t_stopped_not, t_stopped_stage,

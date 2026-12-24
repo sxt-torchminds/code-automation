@@ -247,7 +247,7 @@ total, because base64 adds a third. Past it n8n answers a plain `500` before the
 10 MB by API, set `N8N_PAYLOAD_SIZE_MAX=64` on the n8n container and restart it; it applies to every workflow of that
 n8n. The form does not have this limit.
 
-`category` is `enhancement`, `report` or `auto`. With `auto` (the form's "Not sure, let the AI suggest") the analyse
+`category` is `enhancement`, `report`, `form` (a printed document for one record, such as an invoice) or `auto`. With `auto` (the form's "Not sure, let the AI suggest") the analyse
 stage decides which category the specification fits and says why. Gate 1 shows the category with where it came from
 (the requester, or the agent and its reason; the agent's view is shown when it disagrees with the requester). The
 submitter is asked to confirm or change it only when something is open: the requester was not sure, or the agent
@@ -499,9 +499,10 @@ node n8n/tests/test_markdown.js [file.md ...]
 
 | Scenario | Proves |
 |---|---|
-| `form` | The generated forms: no base branch field, run mode on the laptop form only, "Project name"; the Add a client form (with its OCA field, offering Odoo 20.0 and 16.0) and the Change OCA repositories form need a login and ask for no secret; the deployed intake form lists exactly the active clients; the API's own base branch is used |
+| `form` | The generated forms: the categories of the contract, each explained; no base branch field, run mode on the laptop form only, "Project name"; the Add a client form (with its OCA field, offering Odoo 20.0 and 16.0) and the Change OCA repositories form need a login and ask for no secret; the deployed intake form lists exactly the active clients; the API's own base branch is used |
 | `clients` | Admin token required; every bad field listed; an Odoo version the runner cannot build refused with the reason; duplicate name or repo refused; a repo the app cannot reach refused; a new client is saved, put on the intake form, confirmed by email, and starts runs from its own branch with its own profile; deactivated, it is off the form and refused (GitHub check simulated) |
 | `category` | "Not sure": analyse suggests the category, Gate 1 shows why and preselects it, the submitter changes it, the build gets the confirmed one; a chosen category the agent agrees with is a fact, not a field; one it disputes is asked, the requester's preselected |
+| `category_form` | The category Form on every way in: chosen by the requester, suggested by the agent and confirmed, and chosen at Gate 1 instead of another one; Gate 1 offers the three categories, the record and events show Form, the build is sent `form` |
 | `happy` | Every gate by its page, Gate 4 released, a lesson kept with edited wording and one added by the submitter; record, events, memory decisions, closing email with the run report summary and the full report attached (every section), cost per stage in the record; the FS file reaches the runner byte for byte (SHA-256); the spec's field table and code block are real ones on the page, in the email and in the report |
 | `questions_reject` | Questions loop; the answers reach analyse; Gate 1 Request changes needs a comment, reaches analyse as feedback (not a note), the next draft is v2 and the record names v1; closed at Gate 3 |
 | `gate1_reject` | Gate 1 Reject needs a comment; the run closes as `rejected: Gate 1` without building; the page and the email give the reason |

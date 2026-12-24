@@ -107,11 +107,14 @@ def received(request):
 
 
 def suggest_category(request):
-    """Which category the spec fits (simulated: a report when the project name says so)."""
-    fits = "report" if "report" in request.get("project", "").lower() else "enhancement"
-    why = ("The specification asks for a printed or listed output, so it is a report (simulated)." if fits == "report"
-           else "The specification changes how an existing business flow behaves, so it is an enhancement (simulated).")
-    return {"value": fits, "reason": why}
+    """Which category the spec fits (simulated: a report or a form when the project name says so)."""
+    project = request.get("project", "").lower()
+    if "report" in project:
+        return {"value": "report", "reason": "The specification asks for totals over many records, so it is a report (simulated)."}
+    if re.search(r"\bforms?\b", project):
+        return {"value": "form", "reason": "The specification asks for a printed document per record, so it is a form (simulated)."}
+    return {"value": "enhancement", "reason": "The specification changes how an existing business flow behaves, so it is an "
+                                              "enhancement (simulated)."}
 
 
 def data_model(module):
@@ -175,7 +178,6 @@ def build(request, outcome):
         result = failed("build", "Gate 2 checks still failing after 5 attempts")
         result.update(branch=branch, files_changed=files, checks={
             "lint": {"ok": True, "summary": "0 issues"},
-            "conventions": {"ok": True, "summary": "no broken rules, no minor notes"},
             "conventions": {"ok": True, "summary": "no broken rules, no minor notes"},
             "install": {"ok": True, "summary": "installed in a fresh database"},
             "tests": {"ok": False, "summary": "3 of 4 passed; test_ac2_override_by_manager failed"},

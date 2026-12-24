@@ -25,6 +25,18 @@ import uuid
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 
+# The categories of work, from the contract, so the forms and checks here offer exactly what the runner accepts.
+# Each needs a line for the intake form; without one the generator stops.
+CATEGORY_HELP = {
+    "enhancement": "changes how the system works, including data entry screens.",
+    "report": "lists, totals or analysis over many records.",
+    "form": "a printed document for one record, such as an invoice or a delivery slip.",
+}
+with open(os.path.join(ROOT, "contract", "request.schema.json"), encoding="utf-8") as _f:
+    CATEGORIES = [c for c in json.load(_f)["properties"]["category"]["enum"] if c != "auto"]
+if set(CATEGORIES) != set(CATEGORY_HELP):
+    raise SystemExit(f"The categories of the contract ({', '.join(CATEGORIES)}) and of CATEGORY_HELP ({', '.join(CATEGORY_HELP)}) differ.")
+
 # ---------------------------------------------------------------- identities
 # Fixed IDs, so links between workflows and re-imports behave the same on every n8n instance.
 WF_CODE_RUN = "caCodeRun0000001"
@@ -1103,7 +1115,7 @@ function categoryNow() {
   const fromGate1 = decisions.filter((d) => d.gate === 'gate1' && d.answer?.category).at(-1)?.answer.category;
   if (fromGate1) return { value: fromGate1.toLowerCase(), source: 'gate1' };
   const suggested = doneOf('analyse')?.details?.category;
-  if (run.category === 'auto' && ['enhancement', 'report'].includes(suggested?.value)) return { value: suggested.value, source: 'agent', reason: suggested.reason ?? '' };
+  if (run.category === 'auto' && __CATEGORIES__.includes(suggested?.value)) return { value: suggested.value, source: 'agent', reason: suggested.reason ?? '' };
   return { value: run.category, source: 'requester', agent: suggested };
 }
 
@@ -1364,7 +1376,7 @@ const row = {
   oca_dependencies: ocaDepsOf(results).map((d) => `${d.module} (OCA/${d.repo} ${String(d.commit ?? '').slice(0, 12)})`).join(', ').slice(0, 4000),
 };
 return [{ json: { ...next, row, events } }];
-""".replace("__WAIT__", json.dumps(STAGE_WAIT_MINUTES))
+""".replace("__WAIT__", json.dumps(STAGE_WAIT_MINUTES)).replace("__CATEGORIES__", json.dumps(CATEGORIES))
 
 COMPOSE_GATE_JS = r"""
 // What the person sees for this gate: the email, and the decision page served by "CA – decision".
@@ -1387,7 +1399,7 @@ if (gate === 'questions') {
   // The category is asked only when something is open: the requester was not sure (the agent suggests one, or could
   // not), or the agent disagrees with the requester. Otherwise it is a fact on the page (Request changes can still
   // change it), and the run keeps the requester's choice.
-  const undecided = !['enhancement', 'report'].includes(ctx.category);
+  const undecided = !__CATEGORIES__.includes(ctx.category);
   const askCategory = ctx.category_source !== 'gate1' && (undecided || ctx.category_source === 'agent'
     || !!(ctx.category_agent && ctx.category_agent !== ctx.category));
   const catSource = undecided ? 'not decided: the requester was not sure and the agent made no suggestion'
@@ -1421,7 +1433,7 @@ if (gate === 'questions') {
       + ocaHtml + '<div style="height:12px"></div>' + md(ctx.ts_draft),
     fields: [{ name: 'decision', type: 'radio', label: 'Decision', options: ['Approve', 'Request changes', 'Reject'], required: true,
         hint: 'Request changes: the agent writes a new draft with your comment. Reject: the request is not needed or not right, so the run closes and the requester is told why.' },
-      ...(askCategory ? [{ name: 'category', type: 'radio', label: 'Category', options: ['Enhancement', 'Report'],
+      ...(askCategory ? [{ name: 'category', type: 'radio', label: 'Category', options: __CATEGORIES__.map(cap),
         value: undecided ? '' : cap(ctx.category), required: true,
         hint: 'Confirm the category or change it. It picks the playbook (rules, checklist and tests) the build follows.' }] : []),
       ...addable.map((p) => ({ name: `oca__${p.repo}`, type: 'radio', label: `Add OCA/${p.repo} to ${run.client_name ?? run.client}'s OCA repositories?`,
@@ -1545,7 +1557,7 @@ const subject = `[${run.run_id}] ${page.kicker}: ${page.title} · ${run.project}
 const copy = ['budget', 'retry', 'gate2'].includes(gate) && run.admins.length ? { to: run.admins.join(', '), subject: copySubject(subject), html: adminCopy(html, to) } : null;
 return [{ json: { gate, to, status: `waiting: ${GATE_NAMES[gate]}`, expires_at: expires.toISO(), copy,
   subject, html, gate_page: JSON.stringify(gatePage), drive } }];
-"""
+""".replace("__CATEGORIES__", json.dumps(CATEGORIES))
 
 NOTICE_JS = r"""
 // Information emails (no decision needed): run started, rejected at intake, and the end of a run.
@@ -1898,7 +1910,9 @@ def build_code_run(target):
         "authentication": "n8nUserAuth",
         "formTitle": "Start a code run",
         "formDescription": "Submit one specification. The agent analyses it and builds the change. Every "
-                           "question and decision comes to your company email, so enter your own address.",
+                           "question and decision comes to your company email, so enter your own address.\n\n"
+                           "Which category to choose:\n"
+                           + "\n".join(f"<b>{c.capitalize()}</b>: {CATEGORY_HELP[c]}" for c in CATEGORIES),
         "formFields": {"values": [
             EMAIL_FIELD,
             {"fieldLabel": "Client", "fieldName": "client", "fieldType": "dropdown", "requiredField": True,
@@ -1906,8 +1920,8 @@ def build_code_run(target):
             {"fieldLabel": "Project name", "fieldName": "project", "fieldType": "text",
              "placeholder": "e.g. Credit limit check on sales orders", "requiredField": True},
             {"fieldLabel": "Category", "fieldName": "category", "fieldType": "dropdown", "requiredField": True,
-             "defaultValue": "Enhancement", "fieldOptions": {"values": [{"option": "Enhancement"}, {"option": "Report"},
-                                                                   {"option": CATEGORY_AUTO_LABEL}]}},
+             "defaultValue": "Enhancement", "fieldOptions": {"values": [{"option": c.capitalize()} for c in CATEGORIES]
+                                                             + [{"option": CATEGORY_AUTO_LABEL}]}},
             {"fieldLabel": "Priority", "fieldName": "priority", "fieldType": "dropdown", "requiredField": True,
              "defaultValue": "Normal", "fieldOptions": {"values": [{"option": "Low"}, {"option": "Normal"}, {"option": "High"}]}},
             {"fieldLabel": "Functional specification (FS)", "fieldName": "fs_file", "fieldType": "file",
@@ -1979,7 +1993,7 @@ function checkIntake(intake, rows, s) {{
   const project = String(intake.project ?? '').trim(), base_branch = String(intake.base_branch ?? '').trim() || profile?.default_branch || 'main';
   if (!profile) errors.push(CLIENTS.length ? `Client must be one of: ${{CLIENTS.join(', ')}}.` : 'No client is registered yet: an admin adds one with the Add a client form.');
   if (project.length < 3 || project.length > 200) errors.push('Project name must be 3 to 200 characters.');
-  if (!['enhancement', 'report', 'auto'].includes(category)) errors.push('Category must be Enhancement, Report, or auto (the agent suggests one).');
+  if (!{json.dumps(CATEGORIES + ["auto"])}.includes(category)) errors.push('Category must be {", ".join(c.capitalize() for c in CATEGORIES)} or auto (the agent suggests one).');
   if (!['low', 'normal', 'high'].includes(priority)) errors.push('Priority must be Low, Normal or High.');
   if (!/^[A-Za-z0-9][A-Za-z0-9._\\/-]{{0,99}}$/.test(base_branch) || base_branch.includes('..')) errors.push('Base branch is not a valid branch name.');
   if (!MODES.includes(intake.mode)) errors.push('Run mode is not one of the listed modes.');
