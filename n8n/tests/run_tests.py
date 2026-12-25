@@ -173,6 +173,11 @@ def wait_for(run_id, want, timeout=300, what=None):
     raise Fail(f"{run_id}: no status '{what or want}' within {timeout} s (last: {last})")
 
 
+def new_row(run_id):
+    """The record of a run that was just started: n8n answers the start before it has saved the run."""
+    return wait_for(run_id, lambda row: True, timeout=60, what="any")
+
+
 TEST_DOMAIN = "code-automation.test"
 
 
@@ -377,6 +382,13 @@ def t_happy():
     check("draft v1" in strip(mail_html(msg)), "Gate 1 does not name the draft version")
     check_formatted(mail_html(msg), "the Gate 1 email")
     check_formatted(http("GET", link)[1], "the Gate 1 page")
+    # each requirement without a criterion, or covered only in part, with its reason; the whole table is in the draft
+    for where, page in (("email", strip(mail_html(msg))), ("page", strip(http("GET", link)[1]))):
+        for part in ("Requirements of the specification 2 of 3 requirements have acceptance criteria.", "Not covered, and why REQ-1 A record that breaks the rule",
+                     "AC-1, AC-2 The email to the finance team is left to a later project.", "None A speed goal: it depends on the client's server",
+                     "Requirements and acceptance criteria Every requirement of the specification documents", "REQ-2 Records that follow the rule work as in standard Odoo. AC-3"):
+            check(part in page, f"the Gate 1 {where} lacks {part!r}: {page[:2500]}")
+        check("does not fit the draft" not in page, f"the Gate 1 {where} speaks of a problem")
     decide(run, "gate1", {"decision": "Approve", "comment": ""})
     wait_for(run, "waiting: Gate 3")
     _, page = decide(run, "gate3", {"outcome": "Merged", "comment": ""})
@@ -436,6 +448,9 @@ def t_happy():
                  "/models/sale_order.py", "USD 4.23", "Opus&nbsp;5.5,&nbsp;high", "Model"):
         check(part in report, f"the run report lacks {part!r}")
     check_formatted(report, "the run report")
+    for part in ("From requirement to test The requirements and criteria are from the approved specification", "AC-1 Test: TestCreditLimit.test_ac1_blocked Code: x_happy_path/models/sale_order.py: SaleOrder.action_confirm",
+                 "Not covered: The email to the finance team", "AC-3 Test: TestCreditLimit.test_ac3_standard Code: not named by the review", "Not covered: A speed goal"):
+        check(part in strip(report), f"the run report lacks {part!r}: {strip(report)[:4000]}")
     check(f"As-built specification {spec_file} in the client's memory" in strip(report), f"the report does not say where the spec is: {strip(report)[:1200]}")
     # which code worked on the run, and how often the agent ran the checks in the build
     now = runner_version()
@@ -482,6 +497,38 @@ def t_questions_reject():
     row = wait_for(run, "closed: not merged")
     check(row["rounds_analyse"] == 2 and row["gate1"].count("|") == 1, f"rounds/gate1: {row['rounds_analyse']} {row['gate1']}")
     check(mails(run, "closed at Gate 3"), "no closed email")
+
+
+def t_requirements():
+    """A draft without a list of requirements (as before there was one) looks as it did. A list that still has mistakes: Gate 1 says which.
+    A run that ends before the review reports what the draft planned."""
+    def without():
+        run = start("sim-pass", "Older draft [no-list]")
+        wait_for(run, "waiting: Gate 1")
+        msg, link = decision_link(run, "gate1")
+        check("Requirement" not in strip(mail_html(msg)) + strip(http("GET", link)[1]), "Gate 1 speaks of requirements that nobody listed")
+        close(run)
+        report = strip(attachment_text(mail_waiting(run, "closed"), f"{run} run report.html"))
+        check("Gate 2: automated checks" in report and "equirement" not in report, f"the report speaks of requirements: {report[:3000]}")
+
+    def wrong():
+        run = start("sim-pass", "Mistakes [wrong-list]")
+        wait_for(run, "waiting: Gate 1")
+        msg, link = decision_link(run, "gate1")
+        for page in (strip(mail_html(msg)), strip(http("GET", link)[1])):
+            for part in ("The list of requirements does not fit the draft.", "REQ-1 names AC-9, which the specification does not have", "AC-2: no requirement leads to it",
+                         "REQ-3 has no acceptance criterion and no reason", "None no reason was given"):
+                check(part in page, f"Gate 1 lacks {part!r}: {page[:2500]}")
+        decide(run, "gate1", {"decision": "Reject", "comment": "The list is not right."})
+        wait_for(run, "rejected: Gate 1")
+        report = strip(attachment_text(mail_waiting(run, "rejected at Gate 1"), f"{run} run report.html"))
+        for part in ("Requirements and acceptance criteria From the last specification draft.", "Requirement What it asks for", "None no reason was given",
+                     "As-built specification none: the run ended before it was written"):
+            check(part in report, f"the report lacks {part!r}: {report[:3000]}")
+        check("From requirement to test" not in report, "tests and code are shown, but there was no review")
+
+    for scenario in (without, wrong):
+        scenario()
 
 
 def t_gate1_reject():
@@ -1092,16 +1139,21 @@ def t_stopped_stage():
     check(run_row(busy)["status"] == "analysing" and runner_job(f"{busy}-analyse-1")["state"] == "running", "a stage at work was stopped")
     stop_in_n8n(queued)
     look_for_stops()
-    text, _ = one_closing(queued)
-    check("still in the queue" in text and "cost nothing" in text and "USD 0.00" in text and "Nothing of this run is on GitHub" in text, text[:900])
-    check(runner_job(f"{queued}-analyse-1")["state"] == "stopped", "the queued stage was not removed")
+    end = time.time() + 20
+    while runner_job(f"{queued}-analyse-1")["state"] != "stopped":
+        check(time.time() < end, "the queued stage was not removed")
+        time.sleep(1)
     check(runner_job(f"{busy}-analyse-1")["state"] == "running", "the stage of another run was stopped")
+    # now, and the emails of both after it: the stage has a limit of 1 minute, then n8n would open the Retry gate
     stop_in_n8n(busy)
     t0 = time.time()
     look_for_stops()
+    wait_for(busy, "stopped", timeout=90)
+    check(runner_job(f"{busy}-analyse-1")["state"] == "stopped" and time.time() - t0 < 60, "the stage goes on")
+    text, _ = one_closing(queued)
+    check("still in the queue" in text and "cost nothing" in text and "USD 0.00" in text and "Nothing of this run is on GitHub" in text, text[:900])
     text, _ = one_closing(busy)
     job = runner_job(f"{busy}-analyse-1")
-    check(job["state"] == "stopped" and time.time() - t0 < 60, f"the stage goes on: {job['state']}")
     check("during the analyse stage" in text and "was at work and was stopped" in text, text[:900])
     check(("stage result", "analyse", "", "stopped") in kinds(busy), f"not in the history: {kinds(busy)}")
     refused = {**job["request"], "request_id": f"{busy}-analyse-2", "documents": [spec_doc()[0]]}
@@ -1258,7 +1310,7 @@ def t_form():
     active = [r for r in rows("ca_clients") if r.get("active") is not False]
     check(sorted(listed) == sorted(f"{r['display_name']} ({r['client']})" for r in active), f"intake form lists {listed}")
     run = start("sim-pass", "Own base branch", base_branch="release/16.0")
-    check(run_row(run)["base_branch"] == "release/16.0", "the API's base branch was not used")
+    check(new_row(run)["base_branch"] == "release/16.0", "the API's base branch was not used")
     close(run)
 
 
@@ -1331,7 +1383,7 @@ def t_clients():
         code, text = admin({**good, "simulate": "ok"})
         check(code == 409, f"adding the same client twice answered {code}")
         run = start("sim-pass", "First run of a new client", client=key)
-        r = run_row(run)
+        r = new_row(run)
         check(r["base_branch"] == "develop" and r["code_repo"] == row["code_repo"], f"new client's run: {r}")
         check(runner_request(f"{run}-analyse-1")["client_profile"] == {
             "code_repo": row["code_repo"], "memory_repo": row["memory_repo"], "system": "odoo", "version": "20.0",
@@ -1852,7 +1904,7 @@ def t_priority():
     close(high)
 
 
-SCENARIOS = {f.__name__[2:]: f for f in [t_form, t_clients, t_category, t_category_form, t_happy, t_questions_reject, t_gate1_reject,
+SCENARIOS = {f.__name__[2:]: f for f in [t_form, t_clients, t_category, t_category_form, t_happy, t_questions_reject, t_gate1_reject, t_requirements,
                                          t_notes, t_build_loops, t_round_limit, t_gate2_fail, t_gate2_retry,
                                          t_secret_stop,
                                          t_retry, t_slow, t_live_preflight, t_security, t_github, t_stopped, t_stopped_answer, t_stopped_not, t_stopped_stage,

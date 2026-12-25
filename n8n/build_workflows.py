@@ -1361,6 +1361,7 @@ if (inp.kind === 'start') {
     const ts_version = results.filter((r) => r.stage === 'analyse' && r.body?.status === 'done').length;
     next = toGate('gate1', { stage: st, summary: b.summary, ts_draft: b.details?.ts_draft ?? '', documents: b.details?.documents ?? [],
       ts_version, module: b.details?.module ?? '',
+      requirements: b.details?.requirements ?? [], requirements_problems: b.details?.requirements_problems ?? [],
       category: cat.value, category_source: cat.source, category_reason: said?.reason ?? '', category_agent: said?.value ?? '',
       oca: b.details?.oca ?? null, client_oca: ocaNow() });
   } else if (st === 'review') {
@@ -1537,11 +1538,23 @@ if (gate === 'questions') {
           p.verified ? badge(`Available on ${run.version}`, C.ok, C.ok_soft) + `<br><span style="font-size:12px;color:${C.muted}">${esc(String(p.commit ?? '').slice(0, 12))}${Object.values(p.licenses ?? {}).length ? ' · ' + esc([...new Set(Object.values(p.licenses))].join(', ')) : ''}</span>`
             : badge('Cannot be added', C.bad, C.bad_soft) + `<br><span style="font-size:12px">${esc(p.problem ?? '')}</span>`]))
       : '');
+  // The customer's requirements: how many have acceptance criteria, and each one that has none or is covered only in part, with the
+  // reason. Nothing for a run without a list (no specification document, or a draft from before there was a list).
+  const reqs = ctx.requirements ?? [], reqProblems = ctx.requirements_problems ?? [];
+  const uncovered = reqs.filter((r) => r.reason || !(r.criteria ?? []).length);
+  const reqHtml = !reqs.length && !reqProblems.length ? '' : `<div style="font-weight:600;margin:16px 0 8px">Requirements of the specification</div>`
+    + (reqProblems.length ? callout(`<strong>The list of requirements does not fit the draft.</strong> The agent could not correct it, so compare the draft with your document before you decide:`
+        + `<ul style="margin:8px 0 0;padding-left:20px">${reqProblems.map((p) => `<li>${esc(p)}</li>`).join('')}</ul>`, C.warn, C.warn_soft) : '')
+    + (reqs.length ? `<div style="margin:0 0 8px">${reqs.filter((r) => (r.criteria ?? []).length).length} of ${reqs.length} requirements have acceptance criteria. `
+        + (uncovered.length ? 'Not covered, or only in part:' : 'The table at the end of the draft shows them.') + '</div>' : '')
+    + (uncovered.length ? dataTable(['Requirement', 'What it asks for', 'Acceptance criteria', 'Not covered, and why'], uncovered.map((r) => [`<strong>${esc(r.id)}</strong>`, esc(r.text),
+        (r.criteria ?? []).length ? esc(r.criteria.join(', ')) : badge('None', C.warn, C.warn_soft), esc(r.reason || 'no reason was given')]))
+      + `<div style="font-size:13px;color:${C.muted}">The table at the end of the draft shows all of them. Request changes if one of these must be built now.</div>` : '');
   page = { kicker: 'Gate 1 · specification', title: 'Approve the technical specification',
     intro: `Check draft v${version} below and its acceptance criteria. <strong>Approve</strong> it to start the build, <strong>request changes</strong> to have the agent write a new draft, or <strong>reject</strong> it to close the run without building anything.`,
     content_html: callout(md(ctx.summary), C.accent, C.accent_soft) + '%%DRIVE%%'
       + factsTable([['Draft', `<strong>Technical spec draft v${version}</strong>`], ['Category', `<strong>${esc(catLabel(ctx.category))}</strong> · ${esc(catSource)}`], ...(docs ? [['Documents read', docs]] : [])])
-      + ocaHtml + '<div style="height:12px"></div>' + md(ctx.ts_draft),
+      + reqHtml + ocaHtml + '<div style="height:12px"></div>' + md(ctx.ts_draft),
     fields: [{ name: 'decision', type: 'radio', label: 'Decision', options: ['Approve', 'Request changes', 'Reject'], required: true,
         hint: 'Request changes: the agent writes a new draft with your comment. Reject: the request is not needed or not right, so the run closes and the requester is told why.' },
       ...(askCategory ? [{ name: 'category', type: 'radio', label: 'Category', options: __CATEGORIES__.map(cap),
@@ -1717,11 +1730,11 @@ const costHtml = figures.length
 const ocaDeps = ocaDepsOf(results), ocaRepos = ocaReposOf(run, decisions, results);
 const ocaDepsText = ocaDeps.map((d) => `${d.module} (OCA/${d.repo} ${String(d.commit ?? '').slice(0, 12)})`).join(', ');
 const STATUS_WORDS = { done: 'Done', gate1_rejected: 'Rejected at Gate 1', closed: 'Closed at Gate 3 without merging', expired: 'Expired', failed: 'Failed' };
-// The as-built spec: where remember filed it in the client's memory, or why it is only in this report. '' before the retro.
+// The as-built spec: where remember filed it in the client's memory, or why it is only in this report.
 const specFile = rememberB?.details?.spec ?? '';
 const specUrl = specFile && run.mode === 'live' && /^https:\/\/github\.com\//.test(run.memory_repo ?? '') && rememberB.commit
   ? `${String(run.memory_repo).replace(/\.git$/, '')}/blob/${rememberB.commit}/${specFile}` : '';
-const specHtml = !retroB ? '' : specFile ? (specUrl ? `<a href="${esc(specUrl)}" style="color:${C.accent}">${esc(specFile)}</a>` : `<code>${esc(specFile)}</code>`) + ' in the client\'s memory'
+const specHtml = !retroB ? 'none: the run ended before it was written' : specFile ? (specUrl ? `<a href="${esc(specUrl)}" style="color:${C.accent}">${esc(specFile)}</a>` : `<code>${esc(specFile)}</code>`) + ' in the client\'s memory'
   : retroB.details?.ts_asbuilt ? 'only in the run report: not saved to the client\'s memory' : 'the retro wrote none';
 let report = null;
 if (finishing) {
@@ -1741,10 +1754,22 @@ if (finishing) {
       + `<p>The client's OCA repositories for this run: ${ocaRepos.length ? ocaRepos.map((r) => `OCA/${esc(r.repo)}${r.commit ? ` at ${MD_DOC.code(esc(ocaShort(r.commit)))}` : ''}`).join(', ') + '. Every stage used these commits' : 'none'}.</p>`
       + (ocaDecided.length ? `<h3>Proposed at Gate 1</h3>` + docTable(['Repository', 'Modules', 'Decision', 'By'], ocaDecided.map((o) => [`OCA/${esc(o.repo)}`,
           esc(o.modules.join(', ')), o.added ? 'Added to the client' : 'Not added', esc(o.decided_by)])) : '');
+  // From requirement to test: completed by the review. A run that ended before it shows what the last draft planned.
+  const traced = review?.details?.traceability ?? [], planned = doneBody('analyse')?.details?.requirements ?? [];
+  const codes = (names, none) => (names ?? []).length ? names.map((x) => MD_DOC.code(esc(x))).join(', ') : none;
+  const traceHtml = traced.length ? `<h2>From requirement to test</h2><p>The requirements and criteria are from the approved specification, the tests from the runner's proof that they failed before the code was written, and the code from the AI review.</p>`
+      + docTable(['Requirement', 'Criterion', 'Tests and code'], traced.flatMap((r) => {
+        const rows = (r.criteria ?? []).map((c) => [esc(c.id), `Test: ${codes(c.tests, 'not recorded')}<br>Code: ${codes(c.code, c.met_before ? 'none needed, met before the change' : 'not named by the review')}`]);
+        const about = `<b>${esc(r.id)}</b> ${esc(r.text)}` + (r.reason ? `<br><b>Not covered:</b> ${esc(r.reason)}` : '');
+        return (rows.length ? rows : [['<b>None</b>', r.reason ? '-' : 'no reason was given']]).map((x, i) => [i ? `<b>${esc(r.id)}</b>` : about, ...x]);
+      }))
+    : planned.length ? `<h2>Requirements and acceptance criteria</h2><p>From the last specification draft. The run ended before the review, so tests and code are not listed.</p>`
+      + docTable(['Requirement', 'What it asks for', 'Acceptance criteria', 'Not covered, and why'], planned.map((r) => [esc(r.id), esc(r.text), esc((r.criteria ?? []).join(', ')) || '<b>None</b>',
+        esc(r.reason || ((r.criteria ?? []).length ? '' : 'no reason was given'))])) : '';
   const docBody = `<h2>Summary</h2><p>${esc(j.reason || 'Done.')}</p>`
     + `<h2>What changed</h2>` + (files.length ? `<ul>${files.map((f) => `<li>${MD_DOC.code(esc(f))}</li>`).join('')}</ul>` : '<p>No code was changed.</p>')
     + (checks.length ? `<h3>Gate 2: automated checks</h3>` + docTable(['Check', 'Result', 'Details'], checks.map(([k, c]) => [esc(k.replace(/_/g, ' ')), c.ok ? 'Passed' : '<b>Failed</b>', esc(c.summary)])) : '')
-    + ocaHtml
+    + traceHtml + ocaHtml
     + `<h2>Decisions</h2>` + (entries.length ? docTable(['Gate', 'Decision', 'When', 'By', 'Comment'], entries.map((e) => [esc(GATE_NAMES[e.gate] ?? e.gate), esc(cap(e.label)), esc(when(e.at)), esc(e.by), esc(String(e.comment).slice(0, 1500))])) : '<p>None.</p>')
     + `<h2>Time and agent cost</h2>` + (figures.length ? docTable(['Stage', 'Model', 'Attempts', 'Agent time', 'Cost'], [...stageRows, stageTotal]) : '<p>No stage ran.</p>')
     + (run.mode !== 'live' ? '<p style="color:#6b7280;font-size:9pt">Test run: sample results and sample cost figures, nothing was charged.</p>' : '')

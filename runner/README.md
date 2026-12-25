@@ -9,6 +9,7 @@ n8n calls it over HTTP inside Docker (`http://runner:8000`); no port is publishe
 | `Dockerfile.gate2-16` | The Odoo 16.0 Gate 2 sandbox (service `odoo-check-16`): the pinned official `odoo:16.0` image with coverage, OCA's lint tools for 16.0 and the same check scripts |
 | `app.py` | Small web service, Python standard library only (endpoints below) |
 | `stages.py` | The real stages: analyse, build, review, retro (Claude Code, headless) and remember |
+| `traceability.py` | The table from the customer's requirements to criteria, tests and code (below, From requirement to test) |
 | `prompts/` | Built-in instructions for each stage, used where `playbooks/<category>/` has none ([prompts/README.md](prompts/README.md)) |
 | `check_server.py` | The Gate 2 sandboxes (services `odoo-check` for 20.0, `odoo-check-16` for 16.0): run `adapters/odoo/check.py` on a copy of the files, away from every secret and every run's workspace |
 | `code_version.py` | Which code is in the image: the Git commit, and whether the files differ from it (below, Which code ran). The image build runs it |
@@ -98,7 +99,7 @@ Job files are deleted 30 days after delivery (see Workspace, Cleanup).
 | Stage | Does | Claude | Spending cap |
 |---|---|---|---|
 | `ping` | Connection test: a child process sleeps `input.delay_seconds` (0 to 3600), then answers `pong` | no | - |
-| `analyse` | Reads the spec documents and the client's memory; asks questions, or writes the technical spec draft (`details.ts_draft`, module name, acceptance criteria, category) | reads only | USD 40 |
+| `analyse` | Reads the spec documents and the client's memory; asks questions, or writes the technical spec draft (`details.ts_draft`, module name, acceptance criteria, requirements, category) | reads only | USD 40 |
 | `build` | Two steps in one agent session, on branch `run/<run-id>`. **Tests:** the agent writes only the tests; the runner proves that they fail without the change, commits and pushes them. **Code:** the agent writes the module and runs the Gate 2 checks itself until they pass (at most five full runs); then the runner runs them once more, commits and pushes. See Tests first | edits `repo/` only | USD 70 |
 | `review` | A second agent (new session) reviews the change against the spec and fixes small things; the runner keeps the fixes only if Gate 2 still passes, then opens (or updates) the pull request with the checks, the review and the spec | edits `repo/` only | USD 45 |
 | `retro` | After the merge: as-built spec, release notes, at most five lessons for the client's memory | reads only | USD 35 |
@@ -243,6 +244,24 @@ order they were made), needs a test that failed before its code was written.
 - **Where to see it:** the check `test_first` in the emails, gate pages and run report; the table "Tests written first" in the pull request
   (criterion, test, how it failed, whether it changed later); the logs `report/check-tests-<build>.log` and `check-…-first-<n>.log`.
 - **What it does not prove:** that a test is a good one. The reviewer is told to judge that.
+
+**From requirement to test** (`traceability.py`). Every change can be followed from a requirement of the customer's document to the criteria, tests and
+code that answer it.
+
+1. **Analyse** returns the list of requirements with the draft: the document's own IDs, otherwise FS-01, FS-02 … in reading order, and ADD-01 … for what
+   comes from an answer, a change request or the client's memory. Each has its criteria, or the reason why it has none or is only partly covered.
+2. **The runner checks the list both ways:** every criterion it names is in the draft, and every criterion of the draft belongs to a requirement. An
+   ID is there once and is no AC-n or CR-n. Something wrong or missing goes back to the agent once, together with wrong standard tests.
+3. **The runner writes the table** at the end of the draft, so Gate 1, the build, the Google Drive copy and the pull request have the same one. What is still wrong
+   does not stop the run: Gate 1 says it in plain words, as a person decides there (`details.requirements`, `details.requirements_problems`).
+4. **After the review** the runner completes it for the pull request and the run report (`details.traceability`). The tests come from the runner's own
+   test-first proof. The code comes from the reviewer; a file that is not in the module, a test, or a name that is not in the file is left out.
+
+- **The table never adds a criterion.** Gate 2 asks a test for every AC-n anywhere in the approved spec, so the table holds only numbers of the agent's
+  own text, and a number in the customer's words is written without the dash (AC 12).
+- **Without a table, as before:** a run without a specification document, and a run whose draft was written before there was one.
+- **What it does not prove:** that the list has every requirement of the document, or that a criterion really answers it. The person at Gate 1 judges
+  that. Change requests (CR-n) are in the table "Tests written first", not in this one. The report of a run that was stopped in n8n does not have the table.
 
 **Which code ran, and how often the agent checked** (`code_version.py`, `agent_checks.py`). Two facts for the run record (`ca_runs`, `n8n/README.md`),
 so that runs before and after a change of the framework can be compared.
@@ -445,6 +464,10 @@ What `remember` writes to the client's memory repository (lessons, as-built spec
 git repository in place of GitHub, in a throwaway container (seconds). That the next run finds the spec is in the stages' tests (`Stages.test_2g`):
 
     docker run --rm --init --network none --entrypoint python3 -e RUNNER_DIR=/runner -v "$PWD/runner/tests:/t:ro" code-automation/runner:dev /t/test_memory.py
+
+The table from requirement to test, in a throwaway container (seconds). How the stages use it is in the stages' tests (`Stages.test_9h`, `9i`, `1`):
+
+    docker run --rm --init --network none --entrypoint python3 -e RUNNER_DIR=/runner -v "$PWD/runner/tests:/t:ro" code-automation/runner:dev /t/test_traceability.py
 
 What the run record says (which code ran, the agent's checks), in a throwaway container (seconds):
 

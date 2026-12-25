@@ -27,3 +27,7 @@ changed, in plain words. Do not mention committing, pushing or the pull request;
 
 Return status "done" with report: a Markdown list of findings, each marked fixed or left open with the reason.
 The report becomes part of the pull request description.
+
+Also return code: for every AC-n of the spec, the one to three places that make it work, as `path in the module: Class.method`,
+`path: field name` or `path: XML ID` (`models/sale_order.py: SaleOrder.action_confirm`). The runner puts them next to the requirement and
+its tests in the pull request, and leaves out a file or a name it cannot find. Leave out a criterion that needed no code.

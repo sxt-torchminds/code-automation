@@ -49,6 +49,9 @@ Absent or empty means no OCA, exactly as before.
 
 - `analyse` may return `details.oca.proposals`: OCA repositories the agent suggests adding, each checked by the runner
   (`verified`, `commit`, `licenses`, or `problem`). Gate 1 shows them; the approver adds or declines each one.
+- `analyse` returns `details.requirements` (`[{id, text, criteria, reason}]`): the customer's requirements and the acceptance criteria that answer them, and
+  `details.requirements_problems` when the list still has mistakes. `review` returns `details.traceability`, the same rows with the tests and code of each
+  criterion. A result without them is from a run without a specification document, or from before there was a list.
 - `build` and `review` get `input.oca_decisions` (`[{repo, modules, added, decided_by}]`) and follow them.
 - `build` and `review` return `details.oca_dependencies` (`[{module, repo, commit, license, direct}]`): every OCA
   module the change depends on, directly or through another, at the commit Gate 2 installed. The pull request lists

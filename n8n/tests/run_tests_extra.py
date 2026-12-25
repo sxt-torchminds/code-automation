@@ -498,7 +498,7 @@ def t_recipients():
 
     def whole():
         run = start("sim-questions", "Recipients: whole run", requested_by=me.upper())
-        check(run_row(run)["requested_by"] == me, "the submitter's address is not stored in lowercase")
+        check(t.new_row(run)["requested_by"] == me, "the submitter's address is not stored in lowercase")
         wait_for(run, "waiting: Questions")
         one(run, "Your run has started", True)
         one(run, "The agent needs your answers", False)
@@ -668,16 +668,25 @@ def t_stop_older_record():
 
 
 def t_stop_just_ended():
-    """The stage ended after n8n stopped the run: nobody took its result, so its cost is added from the runner."""
-    front = start("sim-slow", "In front")                     # keeps the runner busy until the run behind it is stopped in n8n
-    wait_until(lambda: t.runner_job(f"{front}-analyse-1")["state"] == "running", "the stage in front never started",
-               timeout=360)                                    # an earlier scenario may have left slow stages in the queue
-    run = start("sim-pass", "Stopped as the stage ended")
-    check(t.runner_job(f"{run}-analyse-1")["state"] == "queued", "the stage did not wait")
-    t.stop_in_n8n(run)
-    t.stop_in_n8n(front)
-    check(t.close_run(front)[1]["state"] == "closed", "the run in front was not closed")
-    wait_until(lambda: t.runner_job(f"{run}-analyse-1")["state"] == "undeliverable", "n8n took the result of a stopped run")
+    """The stage ended after n8n stopped the run: nobody took its result, so its cost is added from the runner. The check of every
+    5 minutes also runs by itself: when it comes first, it closes the run and takes the stage out of the queue, as it should; then
+    another run is made."""
+    for _ in range(3):
+        front = start("sim-slow", "In front")                 # keeps the runner busy until the run behind it is stopped in n8n
+        wait_until(lambda: t.runner_job(f"{front}-analyse-1")["state"] == "running", "the stage in front never started",
+                   timeout=360)                                # an earlier scenario may have left slow stages in the queue
+        run = start("sim-pass", "Stopped as the stage ended")
+        check(t.runner_job(f"{run}-analyse-1")["state"] == "queued", "the stage did not wait")
+        t.stop_in_n8n(run)
+        t.stop_in_n8n(front)
+        check(t.close_run(front)[1]["state"] == "closed", "the run in front was not closed")
+        wait_until(lambda: t.runner_job(f"{run}-analyse-1")["state"] in ("undeliverable", "stopped"), "n8n took the result of a stopped run")
+        if t.runner_job(f"{run}-analyse-1")["state"] == "undeliverable":
+            break
+        for r in (run, front):
+            wait_for(r, "stopped", timeout=60)
+    else:
+        raise Fail("a check closed the run three times before its stage had ended")
     check(run_row(run)["cost_usd"] == 0, "the cost was there already")
     t.look_for_stops()
     text, report = t.one_closing(run)
@@ -737,17 +746,20 @@ def t_stop_mail_fails():
     run, died = start("sim-pass", "Mail server away"), start("sim-pass", "Check died while sending")
     for r in (run, died):
         wait_for(r, "waiting: Gate 1")
-        t.stop_in_n8n(r)
+        decision_link(r, "gate1")
     network = "code-runner"
+    # first away, then stopped: n8n's own check of every 5 minutes can also be the one that closes the run
     docker("network", "disconnect", network, "code-automation-mailpit-1")
     try:
+        t.stop_in_n8n(run)
         check(t.close_run(run)[1]["state"] == "closed", "not closed")
         wait_until(lambda: json.loads(run_row(run)["closing"] or "{}").get("tried"), "the failed email was not noted", timeout=150)
+        check(run_row(run)["status"] == "stopped" and not mails(run, "stopped in n8n"), "the mail server was not away")
     finally:
         docker("network", "connect", "--alias", "mailpit", network, "code-automation-mailpit-1")
-    check(run_row(run)["status"] == "stopped" and not mails(run, "stopped in n8n"), "the mail server was not away")
     t.look_for_stops()
     t.one_closing(run)
+    t.stop_in_n8n(died)
     check(t.close_run(died)[1]["state"] == "closed", "not closed")
     t.one_closing(died)
     state = {"state": "sending", "kind": "stopped", "where": "while it waited at Gate 1", "was": "waiting: Gate 1", "notes": [], "at": later(0),

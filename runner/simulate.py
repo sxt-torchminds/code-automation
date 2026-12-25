@@ -11,6 +11,8 @@ test can prove that each piece of information reached the stage that needs it.
 """
 import re
 
+import traceability
+
 QUESTIONS = {
     "analyse": ["Which user group may override the new rule (for example Sales Manager only)?",
                 "Should existing records be corrected, or does the rule apply to new records only?",
@@ -22,6 +24,8 @@ QUESTIONS = {
 }
 LARGE_SPEC_MARK = "[large-spec]"   # test hook: a project name containing this gets a ~200 KB spec draft
 OCA_MARK = "[oca]"                 # test hook: analyse proposes OCA repositories for Gate 1 (one checked, one not)
+NO_LIST_MARK = "[no-list]"                    # test hook: analyse returns no list of requirements, as before there was one
+WRONG_LIST_MARK = "[wrong-list]"              # test hook: the list still has mistakes after the round of corrections
 SECRET_MARK = "[secret]"           # test hook: a failing build is one the secret scan stopped, so it never reached GitHub
 # A sample module per OCA repository, for the dependencies a simulated build reports.
 OCA_SAMPLE_MODULE = {"partner-contact": ("partner_firstname", "AGPL-3"), "server-ux": ("base_tier_validation", "AGPL-3"),
@@ -73,6 +77,21 @@ def acceptance_criteria(project):
         "AC-2 Given the same record, when a user of the override group confirms it, then it goes through and the override is logged.",
         "AC-3 Given a record that follows the rule, when the user confirms it, then nothing changes from standard behaviour.",
     ]
+
+
+def requirements(request, draft):
+    """(rows, problems) for the draft, checked as a real stage does (traceability.py)."""
+    project = request.get("project", "")
+    if NO_LIST_MARK in project:
+        return [], []
+    given = [{"id": "REQ-1", "text": "A record that breaks the rule is blocked with a clear message, unless a user of the override group confirms it.",
+              "criteria": ["AC-1", "AC-2"], "reason": "The email to the finance team is left to a later project."},
+             {"id": "REQ-2", "text": "Records that follow the rule work as in standard Odoo.", "criteria": ["AC-3"]},
+             {"id": "REQ-3", "text": "The check adds less than one second for a customer with 500 open invoices.", "criteria": [],
+              "reason": "A speed goal: it depends on the client's server and is measured in the UAT."}]
+    if WRONG_LIST_MARK in project:
+        given = [{**given[0], "criteria": ["AC-1", "AC-9"]}, given[1], {**given[2], "reason": ""}]
+    return traceability.read(given, draft, True)
 
 
 def failed(stage, message, retryable=False):
@@ -158,11 +177,13 @@ def analyse(request, outcome):
         lines += ["", "## Field reference (large spec test)"] + [
             f"- Field {i:05d}: a long description that makes this draft about two hundred kilobytes in size."
             for i in range(2600)]
+    rows, problems = requirements(request, "\n".join(lines))
     return {"status": "done",
             "summary": f"Technical spec draft ready: {len(acs)} acceptance criteria, 1 new module, "
                        f"{len(docs)} document{'s' if len(docs) != 1 else ''} read (simulated).",
             "session_id": f"sim-{request['run_id']}-analyse",
-            "details": {"simulated": True, "module": module, "ts_draft": "\n".join(lines),
+            "details": {"simulated": True, "module": module, "ts_draft": traceability.with_section("\n".join(lines), rows),
+                        **({"requirements": rows} if rows else {}), **({"requirements_problems": problems} if problems else {}),
                         "category": suggest_category(request),
                         "acceptance_criteria": acs,
                         "documents": [{k: d[k] for k in ("kind", "name", "bytes", "sha256")} for d in docs],
@@ -238,6 +259,11 @@ def review(request, outcome, code_repo):
     if outcome == "needs_input":
         return asked("review")
     repo_page = re.sub(r"\.git$", "", code_repo)
+    module = module_name(request.get("project", ""))
+    rows = requirements(request, "\n".join(acceptance_criteria(request.get("project", ""))))[0]
+    proof = {f"AC-{i}": {"tests": {f"TestCreditLimit.test_ac{i}_{name}": "AssertionError"}} for i, name in ((1, "blocked"), (2, "override_by_manager"), (3, "standard"))}
+    traced = traceability.complete(rows, proof, {"AC-1": [f"{module}/models/sale_order.py: SaleOrder.action_confirm"],
+                                                 "AC-2": [f"{module}/models/sale_order.py: SaleOrder._check_credit_limit"]})
     return {"status": "done", "branch": f"run/{request['run_id']}", "commit": sim_commit(request["request_id"]),
             "summary": "Review passed; 2 findings fixed; pull request opened (simulated: the link opens the "
                        "repository's pull request list).",
@@ -246,7 +272,7 @@ def review(request, outcome, code_repo):
             "checks": {**build_checks(), "tests": {"ok": True, "summary": "5 of 5 passed"},
                        "coverage": {"ok": True, "summary": "93% (80% needed)"}},
             "report": "## Review\n\n- Missing translation of the error message: fixed.\n- Unused import: removed.",
-            "details": {"simulated": True, "findings_fixed": 2,
+            "details": {"simulated": True, "findings_fixed": 2, **({"traceability": traced} if traced else {}),
                         **({"oca_dependencies": oca_dependencies(request)} if oca_dependencies(request) else {})}}
 
 

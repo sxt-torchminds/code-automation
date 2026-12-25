@@ -73,6 +73,7 @@ from datetime import datetime
 import agent_checks
 import refs_sync
 import secret_scan
+import traceability
 
 GIT_BASE_URL = os.environ.get("GIT_BASE_URL", "https://github.com").rstrip("/")   # tests point this at local repos
 # Model and effort of each stage. Thinking and checking (analyse, review) and writing the code (build) get the
@@ -177,6 +178,10 @@ SCHEMAS = {
         "status": {"enum": ["done", "needs_input"]}, "summary": {"type": "string", "maxLength": 4000},
         "questions": QUESTIONS, "module": {"type": "string"}, "ts_draft": {"type": "string"},
         "acceptance_criteria": {"type": "array", "items": {"type": "string"}},
+        "requirements": {"type": "array", "maxItems": traceability.MAX_ROWS, "items": {
+            "type": "object", "required": ["id", "text", "criteria"], "properties": {
+                "id": {"type": "string"}, "text": {"type": "string"}, "criteria": {"type": "array", "items": {"type": "string"}},
+                "reason": {"type": "string"}}}},
         "oca_proposals": {"type": "array", "maxItems": MAX_OCA_PROPOSALS, "items": {
             "type": "object", "required": ["repo", "modules", "reason"], "properties": {
                 "repo": {"type": "string"}, "modules": {"type": "array", "items": {"type": "string"}, "maxItems": 10},
@@ -192,7 +197,9 @@ SCHEMAS = {
                 "id": {"type": "string"}, "reason": {"type": "string", "maxLength": 1000}}}}}},
     "review": {"type": "object", "additionalProperties": False, "required": ["status", "summary", "report"],
                "properties": {"status": {"enum": ["done", "needs_input"]}, "summary": {"type": "string", "maxLength": 4000},
-                              "questions": QUESTIONS, "report": {"type": "string"}}},
+                              "questions": QUESTIONS, "report": {"type": "string"},
+                              "code": {"type": "array", "maxItems": 100, "items": {"type": "object", "required": ["id", "places"], "properties": {
+                                  "id": {"type": "string"}, "places": {"type": "array", "maxItems": 10, "items": {"type": "string"}}}}}}},
     "retro": {"type": "object", "additionalProperties": False, "required": ["status", "summary"], "properties": {
         "status": {"enum": ["done", "needs_input"]}, "summary": {"type": "string", "maxLength": 4000},
         "questions": QUESTIONS, "ts_asbuilt": {"type": "string"}, "release_notes": {"type": "string"},
@@ -1439,7 +1446,8 @@ Rules:
         # before the texts are shortened: half a secret is no longer recognised
         ts, summary, review_report, removed = without_secrets(f["token"], ts, summary, review_report)
         body = (f"**Run {r['run_id']}** · {r['project']} · client {r['client']} · category {r['category']}\n\n"
-                f"{summary}\n\n## Gate 2: automated checks\n\n{checks_table(checks)}\n\n{proof_markdown(f)}{oca_markdown(f)}"
+                f"{summary}\n\n## Gate 2: automated checks\n\n{checks_table(checks)}\n\n{traceability.markdown(f.get('traced') or [])}{proof_markdown(f)}"
+                f"{oca_markdown(f)}"
                 f"## AI review\n\n{review_report or 'No findings.'}\n\n"
                 f"<details><summary>Technical specification (approved at Gate 1)</summary>\n\n{ts[:40000]}\n\n</details>\n\n"
                 "---\nOpened by the code-automation runner. Review here, as a developer other than the requester: "
@@ -1499,6 +1507,13 @@ Rules:
         roots = [os.path.join(f["source"], "addons"), f["enterprise"]]
         return [problem] if problem else [w for w in (regression.not_there(roots, x) for x in named) if w]
 
+    def requirements_of(r, answer):
+        """(rows, problems) of the list of requirements that came with a draft (traceability.py). A problem that stays does not stop the run,
+        as Gate 1 shows it to the person who decides."""
+        if answer["status"] != "done":
+            return [], []
+        return traceability.read(answer.get("requirements"), str(answer.get("ts_draft") or ""), bool(r.get("documents")))
+
     def analyse(job):
         r = job["request"]
         inp = r.get("input") or {}
@@ -1513,15 +1528,18 @@ Rules:
         answer, session, cost = agent(job, "analyse", instructions(r["category"], "analyse") + from_people(inp, "analyse") + number, f,
                                       resume)
         state(f["ws"], sessions={**st.get("sessions", {}), "analyse": session})
-        wrong = wrong_standard_tests(f, answer)
-        if wrong:                      # found now, and not by Gate 2 after the spec was approved. One round of corrections
-            h.log("standard_tests_wrong", run_id=r["run_id"], wrong=wrong[:10])
-            answer, session, cost = agent(job, "analyse", (
-                "The line \"Standard tests:\" of your draft names tests that Gate 2 cannot run:\n\n" + "\n".join(f"- {w}" for w in wrong)
-                + "\n\nLook in the Odoo source for ones that exist, or write none with the reason. Return the whole answer again, the draft included, "
-                "with only that line changed."), f, session)
+        wrong, (rows, untraced) = wrong_standard_tests(f, answer), requirements_of(r, answer)
+        if wrong or untraced:          # found now, and not by Gate 2 or a person after the spec was approved. One round of corrections
+            h.log("draft_corrections", run_id=r["run_id"], standard_tests=wrong[:10], requirements=untraced[:10])
+            listed = lambda items: "\n".join(f"- {x}" for x in items)      # noqa: E731
+            answer, session, cost = agent(job, "analyse", "\n\n".join([
+                *(["The line \"Standard tests:\" of your draft names tests that Gate 2 cannot run:\n\n" + listed(wrong)
+                   + "\n\nLook in the Odoo source for ones that exist, or write none with the reason."] if wrong else []),
+                *(["The list of requirements (the field requirements) and the acceptance criteria of your draft do not fit together:\n\n"
+                   + listed(untraced) + "\n\nCorrect the list. When a criterion is missing, add it to the draft too."] if untraced else []),
+                "Return the whole answer again, the draft included, and change nothing else."]), f, session)
             state(f["ws"], sessions={**st.get("sessions", {}), "analyse": session})
-            wrong = wrong_standard_tests(f, answer)
+            wrong, (rows, untraced) = wrong_standard_tests(f, answer), requirements_of(r, answer)
             if wrong:
                 raise AgentFailed("The draft still names standard Odoo tests that cannot be run: " + "; ".join(wrong)[:1500], True, cost, session)
         if answer["status"] == "needs_input":
@@ -1530,9 +1548,10 @@ Rules:
         if not MODULE_NAME.match(module) or not draft:
             raise AgentFailed(f"The draft is incomplete: module {module!r} is not a valid module name, or the "
                               "technical spec is empty.", True, cost, session)
+        draft = traceability.with_section(draft, rows)
         with open(os.path.join(f["ws"], "report", f"ts_draft_v{version}.md"), "w", encoding="utf-8") as fh:
             fh.write(draft)
-        state(f["ws"], module=module)
+        state(f["ws"], module=module, requirements=rows)
         category = answer.get("category") or {}
         proposals = verify_proposals(job, answer.get("oca_proposals") or [], f["oca"], f["series"])
         oca = ({"oca": {"repos": [{"repo": n, "commit": e.get("commit", "")} for n, e in f["oca_library"].items()],
@@ -1540,6 +1559,8 @@ Rules:
         return {"status": "done", "summary": answer["summary"], "session_id": session, "cost_usd": cost,
                 "details": {**oca, "module": module, "ts_draft": draft[:400000],
                             "acceptance_criteria": [str(a) for a in answer.get("acceptance_criteria") or []][:100],
+                            **({"requirements": rows} if rows or untraced else {}),
+                            **({"requirements_problems": untraced} if untraced else {}),
                             "documents": [{k: d.get(k) for k in ("kind", "name", "bytes", "sha256")}
                                           for d in r.get("documents") or []],
                             "category": {"value": category.get("value") if category.get("value") in CATEGORIES
@@ -1635,13 +1656,17 @@ Rules:
                 checks, _ = run_checks(job, f, f"review-{attempt}-kept")
         if checks["test_first"]["ok"]:
             keep_proof(f, f["proof"])
+        proof = {k: c for x in f.get("proof") or [] for k, c in x["criteria"].items()}
+        f["traced"] = traceability.complete(state(f["ws"]).get("requirements") or [], proof,
+                                            traceability.places(answer.get("code"), f["repo"], f["module"]))
         pr = open_pull_request(job, f, answer["summary"], checks, report)
+        details = {**oca_details(f), **({"traceability": f["traced"]} if f["traced"] else {})}
         done = {None: "", True: "The runner committed the reviewer's fixes. ",
                 False: "The reviewer's fixes broke Gate 2, so the runner did not keep them. "}[kept]
         return {"status": "done", "summary": f"{answer['summary']} {done}Pull request #{pr['number']} is open."[:4000],
                 "branch": f["branch"], "commit": git(job, f["repo"], "rev-parse", "HEAD"), "pull_request": pr,
                 "files_changed": changed_files(job, f)[:500], "checks": checks, "report": report[:100000] or None,
-                "session_id": session, "cost_usd": cost, **({"details": oca_details(f)} if oca_details(f) else {})}
+                "session_id": session, "cost_usd": cost, **({"details": details} if details else {})}
 
     def retro(job):
         r = job["request"]

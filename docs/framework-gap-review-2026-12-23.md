@@ -167,6 +167,10 @@ Do this before their delivery, with a small dummy playbook as the test.
 
 The framework asks that every change traces back to a requirement ID, with a table of requirement, test and code. The prompts never
 mention requirement IDs. Add the table to the spec draft (FS-xx to AC-n) and complete it in the review for the pull request.
+- **Fixed 2026-12-25** (`runner/README.md`, From requirement to test): the draft ends with a table from every requirement (the document's own ID, otherwise FS-01 …) to its
+  criteria. The runner checks it both ways, and Gate 1 lists each requirement that is not covered, or only in part, with the reason. For the pull request and the run
+  report the runner adds the tests from its own proof and the code the reviewer names, if it is there. Not covered: nobody but the person at Gate 1 checks that
+  the list is complete, and the table is not in the report of a run stopped in n8n. Not yet seen with the real Claude.
 
 ### J. Small: the run record cannot support the metrics yet
 
@@ -224,7 +228,7 @@ USD 350, while the two live runs cost about USD 2 each, so it will not notice a 
 
 | Requirement | Document | My verdict | Reason when different |
 |---|---|---|---|
-| Spec-driven | Met | Partial | No link to requirement IDs (I) |
+| Spec-driven | Met | Partial | Met since the fix of 2026-12-25 (I) |
 | Test-driven | Partial | Partial | Met since the fix of 2026-12-24 (4) |
 | Domain-driven | Partial | Partial | Closer than described (6) |
 | Humans decide, bots check | Met | Met | One person decides four gates, by your choice |

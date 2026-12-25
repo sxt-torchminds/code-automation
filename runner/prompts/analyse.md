@@ -33,7 +33,8 @@ Then do one of two things:
    - Design: models and fields (existing ones reused, new ones added), views, security (groups, access rules),
      methods overridden, with the standard source they extend
    - Acceptance criteria: numbered AC-1, AC-2 ... each in Given / When / Then form, testable
-   - Test plan: one or more tests per criterion, named after it (test_ac1_..., test_ac2_...)
+   - Test plan: one or more tests per criterion, named after it (test_ac1_..., test_ac2_...). Gate 2 runs the tests of this module, the tests
+     of the client's modules that depend on it, and the standard tests named below: do not promise that it runs others
    - OCA modules reused, or why not: which of the client's OCA modules the design depends on and what it uses
      from each; or why none fits (or "The client runs no OCA repositories")
    - Upgrade and regression, with exactly these two lines (Gate 2 reads them), and what happens to existing data:
@@ -50,6 +51,17 @@ Then do one of two things:
    - **report**: lists, totals or analysis over many records, on screen, printed or exported
    - **form**: a printed document for one business record, such as an invoice, a delivery slip or a label
    When the work has parts of several, take the category of its main result.
+
+   Also return **requirements**: every requirement of the specification documents in reading order, so that people see what each one leads to.
+   The runner checks the list and adds it to the draft as a table; do not write that table yourself. For each one:
+   - `id`: the document's own ID (REQ-3, 4.2.1). When it has none, FS-01, FS-02 ... (BRS-01 ... for a BRS, and so on); the number of a plain
+     list is not an ID. AC-n and CR-n are never the ID of a requirement. When two documents state the same requirement, list it once
+   - `text`: what it asks for, in one short sentence
+   - `criteria`: the acceptance criteria of your draft that show it is met (["AC-1", "AC-4"])
+   - `reason`: why no criterion covers it, or which part is not covered (out of scope, there already, cannot be tested automatically, and how
+     it is checked then). Never leave a requirement out: one without a criterion stays in the list, with its reason
+   Every criterion belongs to at least one requirement. One that comes from an answer, a change request or the client's memory belongs to an
+   entry of its own, ADD-01, ADD-02 ..., whose text says where it comes from.
 
    When an OCA module from a repository the client does not run would clearly save work, do not design on it:
    propose it as an open point. Put it in oca_proposals (repo, the modules, the reason, and fallback: what the

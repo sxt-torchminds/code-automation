@@ -372,13 +372,20 @@ In n8n:
   configured Odoo Enterprise could not be updated. Run it now: `POST <n8n>/webhook/ca/admin/oca-sync` with `X-CA-Token`
   (`{"simulate": true}` in tests; it then fixes missing commits only for the clients in `fix_clients`).
 
+## Requirements at Gate 1
+
+The Gate 1 email and page say how many requirements of the document have acceptance criteria, and list each one that has none, or is covered only in part,
+with the agent's reason. The whole table is at the end of the draft. When the agent's list still has mistakes after one correction, a yellow box names them.
+Nothing is shown for a run without a list. The checks are the runner's (`runner/README.md`, From requirement to test).
+
 ## Run report
 
 Every run that ends (done, rejected, closed, expired, failed) gets a run report, as the framework asks: what changed,
 the decisions made, time and token cost. The closing email carries a summary (files changed, release notes, time and
 cost by stage, every decision) and the full report as an attachment: a web page, or a Word copy with a Google Doc link
 when Google Drive is on. The report holds the run's facts and outcome, lead time and agent time, the files changed and
-the Gate 2 checks, every decision with its comment, the model and effort, attempts, time and cost per stage (from the
+the Gate 2 checks, the table from every requirement of the document to its criteria, tests and code (`runner/README.md`, From requirement to test; a run that
+ends before the review shows the requirements and criteria of its last draft), every decision with its comment, the model and effort, attempts, time and cost per stage (from the
 runner's result, `agent`; see `runner/README.md`, "Stages"), the Gate 5 lessons, the review
 findings, the release notes and the as-built spec. The email and the report also say where the as-built spec is kept in the client's memory
 repository (a link to that commit on a live run), or that it is only in the report. When `remember` fails, the run ends as `failed: remember`: the
@@ -534,8 +541,9 @@ node n8n/tests/test_markdown.js [file.md ...]
 | `clients` | Admin token required; every bad field listed; an Odoo version the runner cannot build refused with the reason; duplicate name or repo refused; a repo the app cannot reach refused; a new client is saved, put on the intake form, confirmed by email, and starts runs from its own branch with its own profile; deactivated, it is off the form and refused (GitHub check simulated) |
 | `category` | "Not sure": analyse suggests the category, Gate 1 shows why and preselects it, the submitter changes it, the build gets the confirmed one; a chosen category the agent agrees with is a fact, not a field; one it disputes is asked, the requester's preselected |
 | `category_form` | The category Form on every way in: chosen by the requester, suggested by the agent and confirmed, and chosen at Gate 1 instead of another one; Gate 1 offers the three categories, the record and events show Form, the build is sent `form` |
-| `happy` | Every gate by its page, Gate 4 released, a lesson kept with edited wording and one added by the submitter; record, events, memory decisions, closing email with the run report summary and the full report attached (every section), cost per stage in the record; the FS file reaches the runner byte for byte (SHA-256); the spec's field table and code block are real ones on the page, in the email and in the report |
+| `happy` | Gate 1 lists each requirement without a criterion or only partly covered, with the reason, and the report has the table from requirement to test; every gate by its page, Gate 4 released, a lesson kept with edited wording and one added by the submitter; record, events, memory decisions, closing email with the run report summary and the full report attached (every section), cost per stage in the record; the FS file reaches the runner byte for byte (SHA-256); the spec's field table and code block are real ones on the page, in the email and in the report |
 | `questions_reject` | Questions loop; the answers reach analyse; Gate 1 Request changes needs a comment, reaches analyse as feedback (not a note), the next draft is v2 and the record names v1; closed at Gate 3 |
+| `requirements` | A draft without a list of requirements (project name with `[no-list]`): Gate 1 and the report say nothing about it. A list with mistakes (`[wrong-list]`): Gate 1 names each one; rejected there, the report shows the planned table without tests and code |
 | `gate1_reject` | Gate 1 Reject needs a comment; the run closes as `rejected: Gate 1` without building; the page and the email give the reason |
 | `notes` | A note with Approve, Retry, Merged and Released reaches every later stage (build, the retried review, retro, remember), in order, and not the attempt before it; a lesson added at Gate 5 is saved when every proposed one is rejected |
 | `build_loops` | Questions at build; Gate 3 changes requested; Gate 4 UAT failed with a defect count; all lessons rejected, and the as-built spec is filed all the same, once and with the last commit; the change requests of Gates 3 and 4 reach every later build and review, and the retro |

@@ -134,11 +134,20 @@ if stage == "analyse":
     else:
         # a draft that names standard tests: "standard" repairs a wrong name when the runner says so, "wrongstandard" never does
         repaired = mode == "standard" and "cannot run" in argv[1]
+        asked = "The list of requirements" in argv[1]
+        good = [{"id": "REQ-1", "text": "Refuse an amount over the customer's limit.", "criteria": ["AC-1", "AC-2"]},
+                {"id": "REQ-2", "text": "Print the limit on the invoice.", "criteria": [], "reason": "Out of scope, section 6 of the document."}]
+        wrong = [{"id": "REQ-1", "text": "Refuse an amount over the customer's limit.", "criteria": ["AC-1", "AC-9"]},
+                 {"id": "REQ-2", "text": "Print the limit on the invoice.", "criteria": []}]
+        listed = {"requirements": good if mode in ("req", "req-standard") or mode in ("req-fix", "req-forgot") and asked else wrong if mode in ("req-fix", "req-bad") else []}
+        if mode == "req-standard":
+            mode, listed = "standard", listed if asked or "cannot run" in argv[1] else {"requirements": wrong}
+            repaired = "cannot run" in argv[1]
         named = {"standard": "/base:TestPartner" if repaired else "/base:TestPartner, /base:TestNoSuch", "wrongstandard": "/x_none:TestX"}.get(mode)
         reply({"status": "done", "summary": "Credit limit on customers.", "module": "x_credit_limit",
                "ts_draft": (f"- Standard tests: {named}\n\n" if named else "") + "# TS\n\n## Acceptance criteria\n\n- AC-1 Given a limit, when the amount is under it, then it passes.\n"
                            "- AC-2 Given a limit, when the amount is over it, then it is refused.\n",
-               "acceptance_criteria": ["AC-1 under the limit passes", "AC-2 over the limit is refused"],
+               "acceptance_criteria": ["AC-1 under the limit passes", "AC-2 over the limit is refused"], **(listed if "requirements" in props else {}),
                "category": {"value": mode[4:] if mode.startswith("fits") else "enhancement", "reason": "Changes how sales orders behave."}})
 elif stage == "build":
     depends = {"oca": ["base", "partner_ext"], "newer": ["base", "partner_new"], "unlisted": ["base", "sale_extra_thing"],
@@ -261,7 +270,10 @@ elif stage == "review":
         text = text.replace("return True", "return None")
     open(path, "w").write(text.replace("    def x_check_credit(self, amount):\n",
                                        "    def x_check_credit(self, amount):\n        \"\"\"Refuses amounts over the limit.\"\"\"\n"))
-    reply({"status": "done", "summary": "One finding, fixed.", "report": "- Missing docstring on x_check_credit: fixed."}, cost=0.61)
+    reply({"status": "done", "summary": "One finding, fixed.", "report": "- Missing docstring on x_check_credit: fixed.",
+           **({"code": [{"id": "AC-1", "places": ["models/res_partner.py: ResPartner.x_check_credit"]},
+                        {"id": "AC-2", "places": ["repo/x_credit_limit/models/res_partner.py: ResPartner.no_such", "models/none.py: x", "tests/test_credit_limit.py: test_ac2_over_limit"]}]}
+              if "code" in props else {})}, cost=0.61)
 elif stage == "retro":
     reply({"status": "done", "summary": "Built as specified.", "ts_asbuilt": "# TS as built\n\nNo differences.",
            "release_notes": "- Customers have a credit limit.",
@@ -408,6 +420,9 @@ def request(run_id, stage, oca=None, edition="community", version="20.0", **inp)
     errors = app.schema_errors(req["client_profile"], app.REQUEST_SCHEMA["properties"]["client_profile"])
     assert not errors, errors                     # the profile n8n sends must pass the contract
     return req
+
+
+DOCUMENTS = [{"kind": "FS", "name": "FS credit limit.md", "bytes": 1200, "sha256": "0" * 64}]
 
 
 def make_oca(repo, modules, branch="20.0", bare=None):
@@ -566,9 +581,11 @@ class Stages(unittest.TestCase):
         self.assertFalse(sh("git", "-C", os.path.join(ws, "repo"), "config", "--get-regexp", "credential|token|url",
                             cwd=ws) .count("ghs_"), "the token is never written to .git/config")
 
-        scenario()
-        r = self.run_stage(request(run, "analyse", answers="1. EUR\n2. Sales managers"))
+        scenario(analyse="req")
+        r = self.run_stage({**request(run, "analyse", answers="1. EUR\n2. Sales managers"), "documents": DOCUMENTS})
         self.assertEqual(r["status"], "done")
+        self.assertEqual([(x["id"], x["criteria"]) for x in r["details"]["requirements"]], [("REQ-1", ["AC-1", "AC-2"]), ("REQ-2", [])])
+        scenario()
         self.assertIn("--resume", calls()[-1]["argv"], "answers continue the analyse session")
         self.assertEqual(r["details"]["module"], MODULE)
         self.assertEqual(r["details"]["category"]["value"], "enhancement")
@@ -616,6 +633,13 @@ class Stages(unittest.TestCase):
         self.assertIn("Missing docstring", pr["body"])
         self.assertIn("## Tests written first", pr["body"])
         self.assertIn("| AC-2 | `TestCreditLimit.test_ac2_over_limit` | `ValueError: Invalid field 'x_credit_limit'", pr["body"])
+        self.assertIn("## From requirement to test", pr["body"])
+        self.assertIn("| **REQ-1** Refuse an amount over the customer's limit. | AC-1 | Test: `TestCreditLimit.test_ac1_under_limit`<br>Code: "
+                      "`x_credit_limit/models/res_partner.py: ResPartner.x_check_credit` |", pr["body"])
+        self.assertIn("| **REQ-1** | AC-2 | Test: `TestCreditLimit.test_ac2_over_limit`<br>Code: `x_credit_limit/models/res_partner.py` |", pr["body"],
+                      "a name that is not in the file, a file that is not there and a test are not shown as code")
+        self.assertIn("| **REQ-2** Print the limit on the invoice.<br>**Not covered:** Out of scope, section 6 of the document. | **None** | - |", pr["body"])
+        self.assertEqual([[c["id"] for c in x["criteria"]] for x in r["details"]["traceability"]], [["AC-1", "AC-2"], []])
         self.assertNotIn("OCA dependencies", pr["body"])
         self.assertIn("review fixes", self.remote_log("acme-co/acme-addons", f"run/{run}"))
         self.assertIn({"contents": "write", "pull_requests": "write"}, [t[1] for t in GH.tokens])
@@ -1582,6 +1606,63 @@ class Stages(unittest.TestCase):
         self.assertEqual(r["status"], "failed")
         self.assertTrue(r["error"]["retryable"])
         self.assertIn("no standard module x_none", r["error"]["message"])
+
+    def test_9h_the_list_of_requirements(self):
+        """A list that is missing or wrong goes back to the agent once. After that the run goes on: Gate 1 says what is wrong."""
+        def analyse(number, mode, documents=DOCUMENTS):
+            scenario(analyse=mode)
+            before, run = len(calls()), f"R-20261225-06{number:02d}"
+            r = self.run_stage({**request(run, "analyse"), "documents": documents})
+            self.assertEqual(r["status"], "done", r.get("error"))
+            with open(os.path.join(TMP, "work", run, "report", "ts_draft_v1.md"), encoding="utf-8") as f:
+                self.assertEqual(f.read(), r["details"]["ts_draft"], "Gate 1 shows the draft that the build reads")
+            self.assertEqual(set(re.findall(r"\bAC-(\d+)\b", r["details"]["ts_draft"])), {"1", "2"}, "no other criterion than the draft's own")
+            return r, len(calls()) - before
+        r, n = analyse(1, "req")
+        self.assertEqual(n, 1, "a good list costs nothing extra")
+        self.assertNotIn("requirements_problems", r["details"])
+        self.assertIn("## Requirements and acceptance criteria", r["details"]["ts_draft"])
+        self.assertIn("| REQ-2 | Print the limit on the invoice. | **None** | Out of scope, section 6 of the document. |", r["details"]["ts_draft"])
+        for number, mode in ((2, "req-fix"), (3, "req-forgot"), (4, "req-standard")):
+            with self.subTest(mode=mode):
+                r, n = analyse(number, mode)
+                self.assertEqual((n, r["cost_usd"]), (2, 1.0), "one round of corrections, also for two kinds of mistakes")
+                self.assertNotIn("requirements_problems", r["details"])
+                self.assertEqual([x["id"] for x in r["details"]["requirements"]], ["REQ-1", "REQ-2"])
+        self.assertIn("Standard tests: /base:TestPartner\n", r["details"]["ts_draft"])
+        r, n = analyse(5, "req-bad")
+        self.assertEqual(n, 2)
+        self.assertEqual(r["details"]["requirements_problems"], ["REQ-1 names AC-9, which the specification does not have",
+                         "REQ-2 has no acceptance criterion and no reason", "AC-2: no requirement leads to it"])
+        asked = calls()[-1]["argv"][1]
+        self.assertTrue(all(p in asked for p in r["details"]["requirements_problems"]), "the agent is told what is wrong")
+        r, n = analyse(6, "done")
+        self.assertEqual((n, r["details"]["requirements"]), (2, []))
+        self.assertIn("no list of requirements", r["details"]["requirements_problems"][0])
+        self.assertNotIn("Requirements and acceptance criteria", r["details"]["ts_draft"])
+        # a run without a specification document: nothing is asked, nothing is shown
+        r, n = analyse(7, "done", [])
+        self.assertEqual(n, 1)
+        self.assertFalse([k for k in r["details"] if k.startswith("requirements")])
+
+    def test_9i_the_table_in_the_pull_request(self):
+        """Of a run whose spec has no table (approved before there was one): as before. A secret in a requirement stays out."""
+        old, new, token = "R-20261225-0611", "R-20261225-0612", MADE_UP
+        with self.without_checks():
+            for run in (old, new):
+                ws = self.prepared(run)
+                scenario()
+                if run == new:
+                    with open(os.path.join(ws, "run.json"), "w") as f:
+                        json.dump({"module": MODULE, "requirements": [{"id": "REQ-1", "text": f"Log in with ghp_{token}", "criteria": ["AC-1"], "reason": ""}]}, f)
+                self.assertEqual(self.run_stage(request(run, "build"))["status"], "done")
+                r = self.run_stage(request(run, "review"))
+                self.assertEqual(r["status"], "done", r.get("error"))
+                body = GH.pulls[r["pull_request"]["number"]]["body"]
+                self.assertEqual("## From requirement to test" in body, run == new)
+                self.assertEqual("traceability" in (r.get("details") or {}), run == new)
+        self.assertNotIn(token, body)
+        self.assertIn("| **REQ-1** Log in with [removed by the secret scan] | AC-1 |", body)
 
     def test_9f_time_for_the_checks(self):
         """The agent may wait for a full Gate 2 run, and the runner keeps time for its own."""
