@@ -176,7 +176,7 @@ def build(request, outcome):
     files = [f"{module}/__manifest__.py", f"{module}/models/sale_order.py", f"{module}/tests/test_credit_limit.py"]
     if outcome == "failed":
         result = failed("build", "Gate 2 checks still failing after 5 attempts")
-        result.update(branch=branch, files_changed=files, checks={
+        result.update(branch=branch, files_changed=files, details={"simulated": True, "agent_checks": 5}, checks={
             "lint": {"ok": True, "summary": "0 issues"},
             "conventions": {"ok": True, "summary": "no broken rules, no minor notes"},
             "install": {"ok": True, "summary": "installed in a fresh database"},
@@ -203,7 +203,7 @@ def build(request, outcome):
             "summary": f"Built {module} on branch {branch}; all Gate 2 checks passed (simulated)."
                        + (" " + " ".join(x for x in extra if x and not x.startswith("#")) if extra else ""),
             "checks": build_checks(),
-            "details": {"simulated": True, "module": module,
+            "details": {"simulated": True, "module": module, "agent_checks": 2,
                         **({"oca_dependencies": oca_dependencies(request)} if oca_dependencies(request) else {})}}
 
 

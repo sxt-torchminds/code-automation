@@ -165,8 +165,15 @@ The person who submits a run decides everything about it. The admins (`admin_ema
 
 `ca_runs` holds the status, stage, rounds, one column per gate (every decision, oldest first, with who, when and the
 comment, and at Gate 1 the draft version it judged), the Gate 2 checks (of the final commit, with the reviewer's fixes), branch, commit, pull request, files changed, the client's OCA repositories and the OCA modules the change depends on (`oca_repos`, `oca_dependencies`), agent session, cost (total, per stage, the run's limit), agent minutes, the open gate, the run's Google Drive folder, and links to the n8n
-execution. `closing` is filled only while a stopped run is being closed. Together with `ca_run_events` it gives the framework's metrics: approvals at first submission, rounds,
-time to decision, UAT defects, cost per run, lessons kept.
+execution. `closing` is filled only while a stopped run is being closed.
+
+Three columns serve the comparison of runs (`runner/README.md`, Which code ran). `runner_versions`: every version of the runner that worked on the run, with
+its stages, for example `v1.0.0 (65c3f31eecac): analyse, build · v1.1.0 (0f9e8d7c6b5a): build, review`. `build_checks_each`: how often the agent ran the
+full Gate 2 checks in each build attempt, for example `3 · 1`, and `build_checks`: the total. When a value is not known the text says `not recorded` and the
+total is empty, never 0. They are empty in runs from before 2026-12-25, whose reports say `not recorded`.
+
+`ca_runs` and `ca_run_events` together give the framework's metrics: approvals at first submission, rounds,
+time to decision, UAT defects, cost per run, build attempts to green, lessons kept.
 
 **How long n8n keeps the documents.** A run's execution holds the uploaded documents. n8n deletes finished executions by
 its own setting, `EXECUTIONS_DATA_MAX_AGE` (n8n's default: 336 hours, 14 days; not set on the laptop, so the default
@@ -486,7 +493,7 @@ decision pages, sends GitHub webhook deliveries signed with the app's webhook se
 record through the n8n API. `python n8n/tests/run_tests_extra.py` (about 55 minutes) covers the rarer paths: a merge that is not
 verified, by all three ways it is learned (record, log, Gate 4 page, admin email), and one that cannot be checked at that moment; who
 gets which email, every expiry, results the simulation cannot give, size limits, a stage waiting in the runner's queue,
-n8n waking a run too early (below), and stopped runs: n8n's Retry, a stage that had just ended, a runner that does not answer, a mail server that is away, the daily email about lost runs and a refused API key. Run one suite at a time. The runner has its own tests (runner README, Tests).
+n8n waking a run too early (below), runs that two versions of the runner worked on, and stopped runs: n8n's Retry, a record from before the version was kept, a stage that had just ended, a runner that does not answer, a mail server that is away, the daily email about lost runs and a refused API key. Run one suite at a time. The runner has its own tests (runner README, Tests).
 
 The agent's Markdown (spec drafts, findings, release notes) is turned into HTML by one file, `n8n/markdown.js`, which
 `build_workflows.py` puts into the nodes that need it: one parser, with one style for pages and emails and one for

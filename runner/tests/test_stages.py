@@ -246,6 +246,11 @@ elif stage == "build":
             f.write("[core]\n\tfsmonitor = " + os.getcwd() + "/planted.sh\n")
     if mode == "nothing":
         import shutil; shutil.rmtree(M)
+    for how in sc.get("checks", []):                          # the agent runs the checks itself: full, quick, or the tests without the code
+        import subprocess
+        first = re.search(r"python3 \S+ .* --before \S+", argv[1]).group(0).split()
+        end = first.index("--report")
+        subprocess.run({"full": first[:end], "quick": first[:end] + ["--skip-install"], "before": first}[how], capture_output=True)
     reply({"status": "done", "summary": "Built the credit limit with two tests." + (" repaired api.py" if any("api.py" in x for x in found) else ""), "report": "- model field and check\n"}, cost=2.25)
 elif stage == "review":
     path = M + "/models/res_partner.py"
@@ -355,7 +360,7 @@ GH = FakeGitHub()
 
 def helpers():
     names = ("GIT_CREDENTIAL_HELPER", "StageError", "GitHubError", "GitHubNotSetUp", "failure", "repo_name",
-             "run_process", "base_env", "stage_timeout_seconds", "db_password", "not_stopped", "pause")
+             "run_process", "base_env", "stage_timeout_seconds", "db_password", "not_stopped", "pause", "keep")
     h = type("H", (), {n: (staticmethod(getattr(app, n)) if callable(getattr(app, n)) and not isinstance(getattr(app, n), type)
                            else getattr(app, n)) for n in names})
     h.base_env = staticmethod(lambda: {**app.base_env(), "CHECK_LIBRARY_ROOT": REFS_ROOT})
@@ -1479,6 +1484,24 @@ class Stages(unittest.TestCase):
         self.assertEqual(seen["env"]["BASH_DEFAULT_TIMEOUT_MS"], str(stages.CHECK_SECONDS * 1000))
         self.assertEqual(seen["env"]["BASH_MAX_TIMEOUT_MS"], str(stages.CHECK_SECONDS * 1000))
         self.assertGreater(stages.CHECK_SECONDS, 1500 + 1200 + 600 + 600 - 1, "longer than all steps of the checks together")
+
+
+    def test_9g_checks_run_by_the_agent(self):
+        """The sandbox counts the agent's full checks, apart from its quick ones, the test-first ones and the runner's own."""
+        run = "R-20261225-0901"
+        scenario()
+        self.run_stage(request(run, "analyse"))
+        for checks, expected in ((["full", "quick", "before", "full"], 2), (["full"], 1), ([], 0)):
+            with self.subTest(checks=checks):
+                scenario(checks=checks)
+                req = request(run, "build")
+                req["request_id"] = f"{run}-build-{expected}"
+                job = {"request": req, "started_at": app.now_iso(), "runner_version": "dev (x)", "agent_checks": 0}
+                result = app.make_result(job, self.table["build"][1](job))
+                self.assertEqual(result["status"], "done", result.get("error"))
+                if not os.environ.get("ODOO_CHECK_URL"):
+                    expected = None                            # no sandbox to count
+                self.assertEqual((result["details"]["agent_checks"], result["runner_version"]), (expected, "dev (x)"))
 
 
 class TestFirst(Stages):

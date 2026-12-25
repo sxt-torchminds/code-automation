@@ -76,6 +76,7 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import code_version
 import refs_sync
 import secret_scan
 import simulate
@@ -87,7 +88,8 @@ JOBS_DIR = os.environ.get("JOBS_DIR", "/work/jobs")
 GITHUB_APP_DIR = os.environ.get("GITHUB_APP_DIR", "/run/github-app")
 GITHUB_API_URL = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
 PORT = int(os.environ.get("PORT", "8000"))
-VERSION = os.environ.get("FRAMEWORK_VERSION", "dev")
+VERSION = os.environ.get("FRAMEWORK_VERSION", "dev")                         # also names the images
+RUNNER_VERSION = code_version.full(VERSION)                                  # exactly which code this is
 N8N_PUBLIC_URL = os.environ.get("N8N_PUBLIC_URL", "").rstrip("/")
 N8N_INTERNAL_URL = os.environ.get("N8N_INTERNAL_URL", "").rstrip("/")
 MAX_PARALLEL_JOBS = int(os.environ.get("MAX_PARALLEL_JOBS", "1"))
@@ -1032,7 +1034,7 @@ def selftest():
     checks = {"claude": check_claude(), "github": check_github(), "egress": check_egress(), "test_db": check_database(),
               "gate2_sandbox": check_sandbox(), "odoo_versions": check_odoo_versions(),
               "agent_settings": check_agent_settings(), "secret_scan": check_secret_scan(), "oca_refs": check_oca_refs()}
-    result = {"ok": all(c["ok"] for c in checks.values()), "version": VERSION, **checks}
+    result = {"ok": all(c["ok"] for c in checks.values()), "version": VERSION, "runner_version": RUNNER_VERSION, **checks}
     log("selftest", ok=result["ok"], **{name: c["ok"] for name, c in checks.items()})
     return result
 
@@ -1086,6 +1088,12 @@ def set_state(job, state, **fields):
     with LOCK:
         job.update(state=state, updated_at=now_iso(), **fields)
         save_job(job)
+
+
+def keep(job, **fields):
+    """Saves something a stage found out while it works, so that it outlives an interruption."""
+    with LOCK:                                               # the state as it is now: a stop or a shutdown may just have ended the job
+        set_state(job, job.get("state", "running"), **fields)
 
 
 def stops_dir():
@@ -1194,7 +1202,9 @@ def job_summary(job):
             "cost_usd": result.get("cost_usd"), "cost_complete": details.get("cost_complete") is not False,
             "duration_seconds": result.get("duration_seconds"), "branch": result.get("branch"), "commit": result.get("commit"),
             "push_unsure": details.get("push_unsure") is True, "pull_request": (result.get("pull_request") or {}).get("url"),
-            "session_id": result.get("session_id")}
+            "session_id": result.get("session_id"),
+            "runner_version": (job.get("runner_version") or "not recorded") if job.get("started_at") else None,
+            "agent_checks": details.get("agent_checks", job.get("agent_checks")) if job["request"]["stage"] == "build" and job.get("started_at") else None}
 
 
 def active_count():
@@ -1366,10 +1376,15 @@ def make_result(job, fields):
     duration = None
     if started:
         duration = round((datetime.fromisoformat(finished) - datetime.fromisoformat(started)).total_seconds(), 1)
+    # A stage that another runner had started (this one found it after a restart) was that one's work.
+    version = job.get("runner_version") or ("not recorded" if started else RUNNER_VERSION)
+    if request["stage"] == "build":
+        known = job.get("agent_checks", None if started and not job.get("runner_version") else 0)
+        fields = {**fields, "details": {"agent_checks": known, **(fields.get("details") or {})}}
     result = {"contract_version": CONTRACT_VERSION, "request_id": request["request_id"],
               "run_id": request["run_id"], "stage": request["stage"], "started_at": started,
               "finished_at": finished, "duration_seconds": duration, "cost_usd": job.get("cost_usd"),
-              "runner_version": VERSION, **({"agent": job["agent"]} if job.get("agent") else {}), **fields}
+              "runner_version": version, **({"agent": job["agent"]} if job.get("agent") else {}), **fields}
     errors = schema_errors(result, RESULT_SCHEMA)
     if errors:
         log("invalid_result", request_id=request["request_id"], errors=errors[:10])
@@ -1402,7 +1417,7 @@ def finish(job, fields):
 
 def run_job(job):
     request = job["request"]
-    set_state(job, "running", started_at=now_iso())
+    set_state(job, "running", started_at=now_iso(), runner_version=RUNNER_VERSION)
     simulated = bool(request.get("simulate")) and request["stage"] in SIMULATED_STAGES
     log("job_started", request_id=request["request_id"], run_id=request["run_id"], stage=request["stage"],
         client=request["client"], timeout_minutes=stage_timeout_seconds(request) // 60, simulated=simulated)
@@ -1645,7 +1660,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/health":
             with LOCK:
                 states = [j["state"] for j in JOBS.values()]
-            return self.reply(200, {"ok": True, "version": VERSION,
+            return self.reply(200, {"ok": True, "version": VERSION, "runner_version": RUNNER_VERSION,
                                     "jobs": {"running": states.count("running"), "queued": states.count("queued")}})
         if not self.authorised():
             return self.reply(401, {"error": "missing or wrong X-Runner-Token"})
@@ -1784,7 +1799,7 @@ def startup_check():
 # the stages work in the background, so they can wait for GitHub to come back
 STAGES.update(stages.make(type("RunnerHelpers", (), {k: staticmethod(v) if callable(v) and not isinstance(v, type) else v
     for k, v in {"WORK_DIR": WORK_DIR, "JOBS_DIR": JOBS_DIR, "GIT_CREDENTIAL_HELPER": GIT_CREDENTIAL_HELPER, "StageError": StageError,
-                 "GitHubError": GitHubError, "GitHubNotSetUp": GitHubNotSetUp, "log": log, "failure": failure,
+                 "GitHubError": GitHubError, "GitHubNotSetUp": GitHubNotSetUp, "log": log, "failure": failure, "keep": keep,
                  "GITHUB_RETRY_DELAYS": GITHUB_RETRY_DELAYS,
                  "github": functools.partial(github, delays=GITHUB_RETRY_DELAYS),
                  "installation_for": functools.partial(installation_for, delays=GITHUB_RETRY_DELAYS),
@@ -1813,5 +1828,5 @@ if __name__ == "__main__":
         github_app = f"app {app_config()['app_id']}"
     except GitHubError as e:
         github_app = f"not set up ({e})"
-    log("started", port=PORT, version=VERSION, max_parallel_jobs=MAX_PARALLEL_JOBS, github_app=github_app)
+    log("started", port=PORT, version=RUNNER_VERSION, max_parallel_jobs=MAX_PARALLEL_JOBS, github_app=github_app)
     Server(("0.0.0.0", PORT), Handler).serve_forever()

@@ -6,10 +6,13 @@ nothing that code could misuse: no GitHub App key, no Claude credential, no runn
 any run. The caller sends a copy of what one check needs; the answer and the Odoo log go back over HTTP.
 
     GET  /health   {"ok": true, "series": "20.0", "isolated": true}
+    GET  /checks/<caller>   {"started": "…", "full": 2}: how many full checks started for this caller (see "caller" below) since
+                   this server started, which "started" names: another value means that the count began again at zero
     POST /check    a compressed tar -> {"code": n, "stdout": "...", "stderr": "...", "log": "..." or null}
 
       request.json   {"module": "x_credit_limit", "skip_install": false, "existed": true: the base branch has it already}, or with
-                     "before_code": true: the files are the module without the change, with the new tests; what each test did there is reported
+                     "before_code": true: the files are the module without the change, with the new tests; what each test did there is reported.
+                     "caller": "R-…-build-1" (optional): count this check for this stage, unless it is a quick one or "before_code"
       repo/          the client's repository, without .git
       base/          the module as it is on the base branch, when it is there
       ts.md          the approved technical spec (optional)
@@ -60,6 +63,9 @@ MAX_LOG_BYTES = 20_000_000
 READ_TIMEOUT = 60                                # seconds without a byte of the upload
 KEEP_ENV = ("PATH", "LANG", "LC_ALL", "TZ", "ODOO_SERIES", "ODOO_ADDONS", "ODOO_TEST_DB_HOST", "ODOO_TEST_DB_USER",
             "COVERAGE_NEEDED", "CHECK_INSTALL_TIMEOUT", "CHECK_UPGRADE_TIMEOUT", "CHECK_STANDARD_TIMEOUT")
+STARTED = os.urandom(8).hex()                    # this server's own count, see GET /checks
+COUNTS, COUNTING, MAX_COUNTS = collections.OrderedDict(), threading.Lock(), 1000
+CALLER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,149}")
 QUEUE, TURN = collections.deque(), threading.Condition()     # one check at a time, in the order they came
 
 
@@ -80,6 +86,14 @@ def hung_up(connection):
     poll = select.poll()
     poll.register(connection, select.POLLRDHUP)
     return bool(poll.poll(0))
+
+
+def count(caller):
+    """One more full check of this caller. The callers used last are remembered."""
+    with COUNTING:
+        COUNTS[caller] = COUNTS.pop(caller, 0) + 1
+        while len(COUNTS) > MAX_COUNTS:
+            COUNTS.popitem(last=False)
 
 
 class Turn:
@@ -273,6 +287,7 @@ def run_check(archive, gone=lambda: False):
                 request = json.load(f)
             module, quick = request["module"], request.get("skip_install") is True
             before, existed = request.get("before_code") is True, request.get("existed") is True
+            caller = request.get("caller")
             assert isinstance(module, str) and module and not module.startswith("-")
         except (OSError, ValueError, KeyError, TypeError, AssertionError):
             raise BadRequest("request.json with a module name is required")
@@ -287,6 +302,8 @@ def run_check(archive, gone=lambda: False):
         env.update(HOME=home, PGPASSWORD=password(), CHECK_DB_PREFIX=db_prefix)
         if gone():
             raise CallerGone()
+        if not quick and not before and isinstance(caller, str) and CALLER.fullmatch(caller):
+            count(caller)
         log("check_started", module=module, quick=quick, before_code=before)
         started = time.monotonic()
         # files, not pipes: a process that the module's code left running would keep a pipe open, and this check waiting
@@ -363,6 +380,9 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/health":
             return self.reply(200, {"ok": True, "series": os.environ.get("ODOO_SERIES", "20.0"), "isolated": isolated(),
                                     "lint": lint_versions()})
+        if self.path.startswith("/checks/"):
+            with COUNTING:
+                return self.reply(200, {"started": STARTED, "full": COUNTS.get(self.path[len("/checks/"):], 0)})
         self.reply(404, {"error": "not found"})
 
     def do_POST(self):

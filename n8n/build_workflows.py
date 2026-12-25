@@ -152,6 +152,10 @@ TABLES = {
         # OCA: the client's OCA repositories for this run (at intake, plus any approved at Gate 1), and the OCA modules
         # the change depends on with the commit Gate 2 installed ("partner_firstname (OCA/partner-contact 9c28e78...)")
         ("oca_repos", "string"), ("oca_dependencies", "string"),
+        # What the metrics need: every version of the runner that worked on the run, with its stages ("v1.0.0 (65c3f31eecac):
+        # analyse, build · v1.1.0 (…): review"), and how often the agent ran the full Gate 2 checks in the builds, counted by the
+        # sandbox: in all, and per build attempt ("3 · 1"). Empty in runs from before this was recorded, or when a count is unknown.
+        ("runner_versions", "string"), ("build_checks", "number"), ("build_checks_each", "string"),
         # Only while a run whose execution ended in n8n is being closed (JSON: stopping, to send, sending); empty again once
         # its closing email is sent. Changed only by updates that name the old value, so there is one email.
         ("closing", "string"),
@@ -198,7 +202,7 @@ STATE_COLUMNS = ["status", "stage", "category", "rounds_analyse", "rounds_build"
                  "gate5", "branch", "pr_url", "commit", "session_id", "summary", "cost_usd", "cost_limit_usd",
                  "cost_by_stage", "agent_minutes", "files_changed", "pending_gate",
                  "gate_token", "gate_page", "resume_url", "pending_since", "gate_expires_at", "reminded_at",
-                 "finished_at", "oca_repos", "oca_dependencies"]
+                 "finished_at", "oca_repos", "oca_dependencies", "runner_versions", "build_checks", "build_checks_each"]
 
 
 # The intake form's client list comes from ca_clients. A Form Trigger's options are fixed in the workflow, so
@@ -369,6 +373,28 @@ ${note ? `<p style="color:#6b7280;font-size:9pt">${esc(note)}</p>` : ''}
 ${body}
 </body></html>`;
 }
+// Which versions of the runner worked on the run, and how often the agent ran the full Gate 2 checks in its builds, as text
+// in the run's record. Both come from the runner's results. What a result does not say is "not recorded", never a guess.
+const NOT_RECORDED = 'not recorded';
+const readList = (text) => String(text ?? '').split(' · ').filter(Boolean);
+function addVersion(text, version, stage) {          // "v1 (abc): analyse, build · v2 (def): review"
+  const list = readList(text).map((x) => { const at = x.lastIndexOf(': '); return { v: x.slice(0, at), stages: x.slice(at + 2).split(', ') }; });
+  const v = String(version || NOT_RECORDED).replace(/ · /g, ' ').slice(0, 200);
+  let x = list.find((y) => y.v === v);
+  if (!x) list.push(x = { v, stages: [] });
+  if (!x.stages.includes(stage)) x.stages.push(stage);
+  return list.map((y) => `${y.v}: ${y.stages.join(', ')}`).join(' · ');
+}
+const addBuildChecks = (text, n) => [...readList(text), Number.isInteger(n) ? String(n) : NOT_RECORDED].join(' · ');
+const sumBuildChecks = (text) => { const l = readList(text); return l.length && !l.includes(NOT_RECORDED) ? l.reduce((n, x) => n + Number(x), 0) : null; };
+// The run report's rows. A run from before this was recorded says so.
+const recordRows = (row) => {
+  const versions = readList(row?.runner_versions), each = readList(row?.build_checks_each);
+  return [['Runner version', esc(versions.length ? versions.map((x) => versions.length > 1 ? x : x.slice(0, x.lastIndexOf(': '))).join(' · ') : NOT_RECORDED)],
+    ['Checks run by the agent', esc(!versions.length ? NOT_RECORDED : !each.length ? 'no build'
+      : each.length === 1 ? (each[0] === NOT_RECORDED ? NOT_RECORDED : `${each[0]} in the build`)
+      : `${sumBuildChecks(row.build_checks_each) ?? 'total ' + NOT_RECORDED} in ${each.length} builds (${each.join(' · ')})`)]];
+};
 """.replace("__PALETTE__", json.dumps(C)).replace("__MARKDOWN__", MARKDOWN_JS.strip())
 
 # Every run of a node in this execution, oldest first. Used by the state machine and the notices.
@@ -1351,6 +1377,9 @@ const reviewDone = doneOf('review');
 const finishStatus = { done: 'done', closed: 'closed: not merged', expired: `expired: ${GATE_NAMES[next.gate] ?? ''}`,
   gate1_rejected: 'rejected: Gate 1',
   failed: next.gate2_failed ? 'failed: Gate 2' : next.cost_limit ? 'failed: cost limit' : `failed: ${next.stage}` }[next.finish];
+// Every attempt that reached the runner, also one that gave no result: what is not known is said, not left out.
+const ran = results.filter((r) => r.stage && !r.send_error);
+const buildChecks = ran.filter((r) => r.stage === 'build').reduce((t, r) => addBuildChecks(t, r.body?.details?.agent_checks), '');
 const row = {
   status: next.action === 'stage' ? STATUS[next.stage] : next.action === 'gate' ? `waiting: ${GATE_NAMES[next.gate]}` : finishStatus,
   stage: all.filter((s) => s.action === 'stage').at(-1)?.stage ?? 'analyse',
@@ -1374,6 +1403,8 @@ const row = {
   finished_at: next.action === 'finish' ? now : null,
   oca_repos: ocaNow().join(', '),
   oca_dependencies: ocaDepsOf(results).map((d) => `${d.module} (OCA/${d.repo} ${String(d.commit ?? '').slice(0, 12)})`).join(', ').slice(0, 4000),
+  runner_versions: ran.reduce((t, r) => addVersion(t, r.body?.runner_version, r.stage), ''),
+  build_checks: sumBuildChecks(buildChecks), build_checks_each: buildChecks,
 };
 return [{ json: { ...next, row, events } }];
 """.replace("__WAIT__", json.dumps(STAGE_WAIT_MINUTES)).replace("__CATEGORIES__", json.dumps(CATEGORIES))
@@ -1640,7 +1671,7 @@ if (finishing) {
       ['Started', esc(when(run.started_at))], ['Finished', esc(when($now.toISO()))], ['Lead time', esc(lead)], ['Agent time', agentTime],
       ['Agent cost', esc(usdText(cost, run.mode))], ['Pull request', pr ? `<a href="${esc(pr)}">${esc(pr)}</a>` : 'none'],
       ['Branch', esc(row?.branch || 'none')], ['Commit', esc(row?.commit || 'none')], ['Memory commit', esc(rememberB?.commit ?? 'none')],
-      ['Rounds', row ? `analyse ${row.rounds_analyse}, build ${row.rounds_build}` : ''],
+      ['Rounds', row ? `analyse ${row.rounds_analyse}, build ${row.rounds_build}` : ''], ...recordRows(row),
       ...(ocaRepos.length || ocaDeps.length ? [['OCA dependencies', esc(ocaDepsText || 'none')]] : [])],
     note: run.mode !== 'live' ? 'Test run: the agent was simulated.' : '', body: docBody }) };
 }
@@ -3316,12 +3347,20 @@ const sent = known.filter((e) => e.kind === 'stage sent').at(-1);
 const underWay = !!sent && !known.some((e) => e.kind === 'stage result' && e.request_id === sent.request_id);
 const notes = [];
 let cost = Number(row.cost_usd) || 0, minutes = Number(row.agent_minutes) || 0, open = false;
-let { branch, commit, pr_url } = row;
+let { branch, commit, pr_url, runner_versions, build_checks_each } = row;
+if (!runner_versions) for (const e of known.filter((x) => x.kind === 'stage result' && x.outcome !== 'refused')) {
+  runner_versions = addVersion(runner_versions, '', e.stage);                      // stages from before the version was recorded
+  if (e.stage === 'build') build_checks_each = addBuildChecks(build_checks_each);
+}
 const byStage = new Map(String(row.cost_by_stage ?? '').split(' · ').map((x) => x.match(/^(\S+) ([\d.]+)$/)).filter(Boolean).map((m) => [m[1], Number(m[2])]));
 for (const j of jobs) {
   const usd = Number(j.cost_usd) || 0;
   cost += usd; minutes += (Number(j.duration_seconds) || 0) / 60;
   if (usd || byStage.has(j.stage)) byStage.set(j.stage, (byStage.get(j.stage) ?? 0) + usd);
+  if (j.started_at) {
+    runner_versions = addVersion(runner_versions, j.runner_version, j.stage);
+    if (j.stage === 'build') build_checks_each = addBuildChecks(build_checks_each, j.agent_checks);
+  }
   branch = j.branch || branch; commit = j.commit || commit; pr_url = j.pull_request || pr_url;
   if (!j.stopped && j.state !== 'running') notes.push(`The ${j.stage} stage had just ended (${j.status === 'done' ? 'done' : j.status === 'needs_input' ? 'with questions' : 'failed'}) when the run was stopped. Its cost, branch and pull request are in this record.`);
   else if (j.state === 'running') { open = true; notes.push(`The runner could not end the ${j.stage} stage within an hour. An admin should look at the runner: the stage may still cost money.`); }
@@ -3349,7 +3388,7 @@ const events = [
 ];
 return [{ json: { go: 'close', run_id: row.run_id, events, row: { status, summary, finished_at: v.now, cost_usd: cost,
   cost_by_stage: [...byStage].map(([k, n]) => `${k} ${n.toFixed(2)}`).join(' · '), agent_minutes: Math.round(minutes * 10) / 10, branch: branch ?? '', commit: commit ?? '',
-  pr_url: pr_url ?? '' },
+  pr_url: pr_url ?? '', runner_versions: runner_versions ?? '', build_checks: sumBuildChecks(build_checks_each), build_checks_each: build_checks_each ?? '' },
   closing: JSON.stringify({ state: 'to send', since, kind: v.kind, by: v.by, why: v.why, stopped_at: v.stopped_at, was: row.status, where: whereOf(row), notes, cost_open: open }) } }];
 """
 
@@ -3406,7 +3445,7 @@ const report = { html: docHtml({ kicker: 'Run report', title: row.project, rows:
     ['Requested by', esc(row.requested_by || 'not given (API)')], ['Decisions by', esc(row.approver)], ['Started', esc(when(row.started_at))], ['Closed', esc(when(row.finished_at))],
     ['Lead time', esc(lead)], ['Agent time', `${Number(row.agent_minutes) || 0} min`], ['Agent cost', esc(costText)],
     ['Pull request', row.pr_url ? `<a href="${esc(row.pr_url)}">${esc(row.pr_url)}</a>` : 'none'], ['Branch', esc(row.branch || 'none')], ['Commit', esc(row.commit || 'none')],
-    ['Rounds', `analyse ${row.rounds_analyse ?? 0}, build ${row.rounds_build ?? 0}`], ...(row.oca_dependencies ? [['OCA dependencies', esc(row.oca_dependencies)]] : [])],
+    ['Rounds', `analyse ${row.rounds_analyse ?? 0}, build ${row.rounds_build ?? 0}`], ...recordRows(row), ...(row.oca_dependencies ? [['OCA dependencies', esc(row.oca_dependencies)]] : [])],
   note: test ? 'Test run: the agent was simulated.' : '',
   body: `<h2>Summary</h2><p>${esc(what)}</p>` + (c.notes ?? []).map((n) => `<p>${esc(n)}</p>`).join('') + `<p>${esc(left)}</p>`
     + `<h2>What changed</h2>` + (files.length ? `<ul>${files.map((f) => `<li>${MD_DOC.code(esc(f))}</li>`).join('')}</ul>` : '<p>No code was changed.</p>')
@@ -3572,7 +3611,8 @@ return $input.all().map((i) => i.json).filter((r) => r?.run_id && String(r.n8n_e
     wf.add("Close the run", "n8n-nodes-base.dataTable", 1.1, {
         "resource": "row", "operation": "update", "dataTableId": table("ca_runs"), "matchType": "allConditions", "filters": still_open,
         "columns": mapping("ca_runs", {**{k: f"={{{{ {e}.row.{k} }}}}" for k in ("status", "summary", "finished_at", "cost_usd", "cost_by_stage",
-                                                                               "agent_minutes", "branch", "commit", "pr_url")},
+                                                                               "agent_minutes", "branch", "commit", "pr_url",
+                                                                               "runner_versions", "build_checks", "build_checks_each")},
                                        "pending_gate": "", "gate_token": "", "gate_page": "", "resume_url": "", "closing": f"={{{{ {e}.closing }}}}"}),
         "options": {}}, (4080, Y - 340), alwaysOutputData=True,
         notes="One UPDATE that works only while the run is open: of two checks at the same moment, one closes it.")

@@ -36,7 +36,8 @@ by hand); tested on the laptop with simulated runs and a scripted stand-in for C
 and confirmed at Gate 1, and the agent gets its guide (`playbooks/README.md`, The categories). A live run with a printed form passed.
 
 **Update, 2026-12-25:** G is built and tested on the laptop: Gate 2 upgrades main's version with data in it, tests the client's dependent modules, and
-runs the standard tests the spec names. The rest is open.
+runs the standard tests the spec names. J is built and tested on the laptop too: the run record names the code that worked on a run and how often the
+agent ran the checks. The first Git tag is still to be made. The rest is open.
 
 ## 1. The order I recommend
 
@@ -168,6 +169,8 @@ mention requirement IDs. Add the table to the spec draft (FS-xx to AC-n) and com
 - How often the agent ran Gate 2 inside the build is not counted, so "build attempts to green" is unknown. The document says the data is collected.
 - The README says the server always runs a tagged version, but this repository has no Git tag.
 - **Fix now, even though the golden set comes later:** two columns, a counter, and the first tag. Data not recorded today cannot be recovered.
+- **Fixed 2026-12-25, except the tag** (`runner/README.md`, Which code ran): `ca_runs` has `runner_versions`, `build_checks` and `build_checks_each`. The version is the
+  Git commit in the image, with a fingerprint of changes not committed, because `FRAMEWORK_VERSION` is `dev` for all of them. The sandbox counts the checks.
 
 ### K. Small: no automatic tests for this repository
 
@@ -236,7 +239,7 @@ USD 350, while the two live runs cost about USD 2 each, so it will not notice a 
 | Odoo documentation | Partial | Partial | Optional |
 | Memory | Met | Met | |
 | Security | Beyond | Partial | Strong design, except A |
-| Run record | Met | Partial | Version and attempts missing (J) |
+| Run record | Met | Partial | Version and attempts are recorded since 2026-12-25 (J); the first tag is missing |
 | Golden set | Gap | Gap | |
 
 Without the teammates' two: 9 met or beyond, 13 partly, 3 missing.

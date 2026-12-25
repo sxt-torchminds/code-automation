@@ -342,12 +342,13 @@ def t_contract_refused():
 
 def t_delivered():
     """Results the simulation cannot give, delivered to the waiting run while the runner is busy: retries used up; the
-    retro asks a question; no lessons; the memory step fails for good; a build without checks; and a result n8n
+    retro asks a question; no lessons; the memory step fails for good; a build without checks; a build interrupted by an update of
+    the runner, so that two versions worked on the run; and a result n8n
     cannot use, which crashes the run: CA – error alert closes it and emails the team."""
-    no_lessons, asks, forget, no_checks = (start("sim-pass", f"Delivered: {w}") for w in
-                                           ("no lessons", "retro asks", "memory fails", "no checks"))
+    no_lessons, asks, forget, no_checks, versions = (start("sim-pass", f"Delivered: {w}") for w in
+                                                     ("no lessons", "retro asks", "memory fails", "no checks", "two versions"))
     together(lambda: to_gate4(no_lessons), lambda: to_gate4(asks), lambda: to_gate4(forget),
-             lambda: wait_for(no_checks, "waiting: Gate 1"))
+             lambda: wait_for(no_checks, "waiting: Gate 1"), lambda: wait_for(versions, "waiting: Gate 1"))
     decide(forget, "gate4", {"outcome": "Released", "defects": "0", "comment": ""})
     wait_for(forget, "waiting: Gate 5")
     busy = [start("sim-slow", f"Delivered: keeps the runner busy {i}") for i in (1, 2)]        # 2 x 135 seconds
@@ -396,6 +397,25 @@ def t_delivered():
         deliver(no_checks, "build", 1, "done", branch=f"run/{no_checks}", commit="abc1234")
         row = wait_for(no_checks, "failed: Gate 2")
         check("reported no Gate 2 checks" in row["summary"], row["summary"])
+        check(row["build_checks"] is None and row["build_checks_each"] == "not recorded", f"a missing count: {row['build_checks']} / {row['build_checks_each']}")
+
+    def two_versions():
+        decide(versions, "gate1", {"decision": "Approve", "comment": ""})
+        deliver(versions, "build", 1, "failed", runner_version="v1.0.0 (0123456789ab)", details={"agent_checks": 3},
+                error={"code": "interrupted", "message": "The runner was stopped or restarted.", "retryable": True})
+        decide(versions, "retry", {"decision": "Retry", "comment": ""})
+        passed = {"tests": {"ok": True, "summary": "2 of 2 passed"}}
+        deliver(versions, "build", 2, "done", runner_version="v1.1.0 (ba9876543210)", details={"agent_checks": 1}, checks=passed, branch=f"run/{versions}",
+                commit="abc1234")
+        deliver(versions, "review", 1, "done", runner_version="v1.1.0 (ba9876543210)", checks=passed, commit="abc1234",
+                pull_request={"url": "https://github.com/test-owner/x/pull/1", "number": 1})
+        wait_for(versions, "waiting: Gate 3")
+        decide(versions, "gate3", {"outcome": "Closed without merging", "comment": "Enough."})
+        row = wait_for(versions, "closed: not merged")
+        check(row["runner_versions"] == f"{t.runner_version()}: analyse · v1.0.0 (0123456789ab): build · v1.1.0 (ba9876543210): build, review", row["runner_versions"])
+        check((row["build_checks"], row["build_checks_each"]) == (4, "3 · 1"), f"checks: {row['build_checks']} / {row['build_checks_each']}")
+        report = strip(t.attachment_text(t.mail_waiting(versions, "closed at Gate 3"), f"{versions} run report.html"))
+        check("v1.0.0 (0123456789ab): build · v1.1.0 (ba9876543210): build, review" in report and "4 in 2 builds (3 · 1)" in report, report[:900])
 
     def crash():
         run = start("sim-pass", "Delivered: unusable result")
@@ -414,7 +434,7 @@ def t_delivered():
               "the submitter's crash email")
 
     try:
-        together(retries, lessons_none, retro_asks, memory_fails, without_checks, crash)
+        together(retries, lessons_none, retro_asks, memory_fails, without_checks, two_versions, crash)
         late = [j for j in busy if t.runner_job(f"{j}-analyse-1")["state"] not in ("queued", "running")]
         check(len(late) < 2, "the runner was free before the results were delivered: run this scenario again")
     finally:
@@ -601,8 +621,23 @@ def t_stop_retry():
     check(run_row(run)["status"] == "waiting: Gate 1" and not mails(run, "stopped in n8n"), "a run started again with Retry was closed")
     for e in again():
         t.api("POST", f"/executions/{e}/stop")
+    set_run(run, runner_versions=None, build_checks=None, build_checks_each=None)        # a record from before these were kept
     t.look_for_stops()
-    t.one_closing(run)
+    _, report = t.one_closing(run)
+    check("Runner version not recorded" in report and "Checks run by the agent no build" in report, report[:900])
+
+
+def t_stop_older_record():
+    """A run from before the version and the checks were recorded is stopped: its record and report say so, for each stage it had."""
+    run = start("sim-pass", "Stopped, older record")
+    to_gate3(run)
+    set_run(run, runner_versions=None, build_checks=None, build_checks_each=None)
+    t.stop_in_n8n(run)
+    t.look_for_stops()
+    _, report = t.one_closing(run)
+    row = run_row(run)
+    check((row["runner_versions"], row["build_checks"], row["build_checks_each"]) == ("not recorded: analyse, build, review", None, "not recorded"), f"{row}")
+    check("Runner version not recorded" in report and "Checks run by the agent not recorded" in report, report[:900])
 
 
 def t_stop_just_ended():
@@ -622,6 +657,8 @@ def t_stop_just_ended():
     check("analyse stage had just ended (done)" in text and "USD 0.84" in text and "at least" not in text, text[:900])
     row = run_row(run)
     check(row["cost_usd"] == 0.84 and row["cost_by_stage"] == "analyse 0.84" and "USD 0.84" in report, f"{row['cost_usd']} {row['cost_by_stage']}")
+    check(row["runner_versions"] == f"{t.runner_version()}: analyse" and row["build_checks"] is None and "Checks run by the agent no build" in report,
+          f"{row['runner_versions']} / {row['build_checks']}")
     t.one_closing(front)
 
 
@@ -761,7 +798,7 @@ def set_api_key(value):
 SCENARIOS = {f.__name__[2:]: f for f in [t_recipients, t_queue, t_early_timer, t_build_round_limit, t_github_closed, t_merge_not_verified,
                                          t_intake_checks, t_double_click,
                                          t_gate4_off_no_limit, t_expiries, t_contract_refused, t_delivered,
-                                         t_stop_retry, t_stop_just_ended, t_stop_silent_runner, t_stop_mail_fails, t_stop_daily_email]}
+                                         t_stop_retry, t_stop_older_record, t_stop_just_ended, t_stop_silent_runner, t_stop_mail_fails, t_stop_daily_email]}
 ALONE = {"queue", "early_timer", "gate4_off_no_limit", "expiries", "contract_refused", "delivered", "stop_just_ended", "stop_silent_runner", "stop_mail_fails",
          "stop_daily_email"}   # change settings or clients, or fill the runner
 

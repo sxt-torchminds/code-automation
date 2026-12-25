@@ -11,6 +11,8 @@ n8n calls it over HTTP inside Docker (`http://runner:8000`); no port is publishe
 | `stages.py` | The real stages: analyse, build, review, retro (Claude Code, headless) and remember |
 | `prompts/` | Built-in instructions for each stage, used where `playbooks/<category>/` has none ([prompts/README.md](prompts/README.md)) |
 | `check_server.py` | The Gate 2 sandboxes (services `odoo-check` for 20.0, `odoo-check-16` for 16.0): run `adapters/odoo/check.py` on a copy of the files, away from every secret and every run's workspace |
+| `code_version.py` | Which code is in the image: the Git commit, and whether the files differ from it (below, Which code ran). The image build runs it |
+| `agent_checks.py` | How often the agent ran the full Gate 2 checks in a build, as the sandbox counted it (below) |
 | `git_guard.py` | The image's `git` command: refuses the options that would let the agent's read-only Git commands write a file or read outside the repository, then starts the real Git |
 | `secret_scan.py`, `secret-scan.toml` | The secret scan before anything goes to GitHub, and its rules (below) |
 | `refs_sync.py` | The shared library (service `oca-sync`): clones and updates OCA repositories per Odoo version, and Odoo Enterprise when a token is given, into the `refs` volume |
@@ -20,7 +22,7 @@ n8n calls it over HTTP inside Docker (`http://runner:8000`); no port is publishe
 
 | Call | Token | What it does |
 |---|---|---|
-| `GET /health` | no | `{"ok": true, "jobs": {"running": n, "queued": n}}`; used by the Docker healthcheck |
+| `GET /health` | no | `{"ok": true, "version": "dev", "runner_version": "dev (65c3f31eecac)", "jobs": {"running": n, "queued": n}}`; used by the Docker healthcheck |
 | `POST /selftest` | yes | Checks Claude, the GitHub App (accepted by GitHub, where it is installed), the egress allowlist, each version's Gate 2 sandbox (`gate2_sandbox`: healthy and isolated) and Odoo source (`odoo_versions`), the test database, the stage settings, the secret scanner (`secret_scan`: it must find a made-up token), and the library per version (`oca_refs`, with Enterprise: held, not configured, or its problem) |
 | `POST /stage` | yes | Starts a stage job (`contract/request.schema.json`). Answers `202` at once |
 | `GET /jobs/<request_id>` | yes | State and result of one job, for troubleshooting |
@@ -229,6 +231,19 @@ order they were made), needs a test that failed before its code was written.
   (criterion, test, how it failed, whether it changed later); the logs `report/check-tests-<build>.log` and `check-…-first-<n>.log`.
 - **What it does not prove:** that a test is a good one. The reviewer is told to judge that.
 
+**Which code ran, and how often the agent checked** (`code_version.py`, `agent_checks.py`). Two facts for the run record (`ca_runs`, `n8n/README.md`),
+so that runs before and after a change of the framework can be compared.
+
+- **`runner_version`** in every result: `FRAMEWORK_VERSION` and the code in the image, for example `v1.0.0 (65c3f31eecac)`. When the files differ from the
+  commit it says `dev (65c3f31eecac + uncommitted changes 3fa21b9c)`; the second number is a fingerprint of the files, so two builds with it were made from
+  the same files. The image build finds this out by itself, from the repository it is built in: nothing to set, and `FRAMEWORK_VERSION` and the image names
+  stay as they are. What is not in the image (documentation of the runner, its tests, n8n) does not count. A folder without Git builds too: `commit not known`.
+- **An interrupted stage** keeps the version that worked on it, also when a newer runner reports it. A stage an older runner had started is `not recorded`.
+- **`details.agent_checks`** of a build: how often the agent ran the full checks itself. The sandbox counts, not the agent: its calls carry the
+  stage's id. Not counted: quick checks (`--skip-install`), the check of the tests without the code (`--before`), and the runner's own final check. The runner
+  reads the count every 3 seconds and keeps it in the job file, so an interrupted build still reports it. When the sandbox does not answer, it
+  is `null`, never a number that may be wrong. This never stops a build.
+
 **Upgrade and regression** (`adapters/odoo/regression.py`, `odoo_side.py`). A new installation does not show what a change does to a client who
 has the module already. So three more checks run once the module installs and its own tests pass:
 
@@ -392,6 +407,10 @@ Stopping a run, with real processes and the runner's own web service, in a throw
 the steps of a real stage and to a Gate 2 check is in the stages' tests (`StopRun`, `Sandbox.test_a_check_nobody_waits_for_is_ended`):
 
     docker run --rm --init --network none --entrypoint python3 -e RUNNER_DIR=/runner -v "$PWD/runner/tests:/t:ro" code-automation/runner:dev /t/test_stop.py
+
+What the run record says (which code ran, the agent's checks), in a throwaway container (seconds):
+
+    docker run --rm --init --network none --entrypoint python3 -e RUNNER_DIR=/runner -v "$PWD/runner/tests:/t:ro" -v "$PWD/runner/Dockerfile:/Dockerfile:ro" code-automation/runner:dev /t/test_run_record.py
 
 The lint, with the real tools, once per Odoo version (under a minute each; no running stack needed):
 

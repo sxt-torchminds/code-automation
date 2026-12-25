@@ -15,8 +15,8 @@ FROM odoo:16.0@sha256:0f36a5002a200bb1649771c2cb9403ca5392d7ac4bb23f9ad500b339df
 # ---- Stage 3: the secret scanner (one program without dependencies), from its project's own image, v2.0.3 ----
 FROM ghcr.io/betterleaks/betterleaks:v2.0.3@sha256:71cbc4c4a4e5778ee99f178c0ddd1cfd5c7df2619c95b159fe3514e0dab27cf3 AS betterleaks
 
-# ---- Stage 4: the runner ----
-FROM odoo:20.0@sha256:6db78f0b6876775dca62bd693b847e589b0c6b9c49ff5dea3a805c0f614d0655
+# ---- Stage 4: what the runner is built on ----
+FROM odoo:20.0@sha256:6db78f0b6876775dca62bd693b847e589b0c6b9c49ff5dea3a805c0f614d0655 AS base
 
 USER root
 ENV DEBIAN_FRONTEND=noninteractive \
@@ -35,6 +35,20 @@ RUN apt-get update \
  && apt-get update \
  && apt-get install -y --no-install-recommends gh \
  && rm -rf /var/lib/apt/lists/*
+
+# ---- Stage 5: which code this is (runner/code_version.py): the Git commit, and whether these files differ from it ----
+# Only its answer goes into the image, never the repository. ".gi[t]": a folder without .git builds too, as "commit not known".
+FROM base AS code-version
+COPY runner/code_version.py .gi[t] /git/
+COPY .gitignore .gitattributes /src/
+COPY contract/ /src/contract/
+COPY runner/ /src/runner/
+COPY adapters/ /src/adapters/
+COPY playbooks/ /src/playbooks/
+RUN python3 /git/code_version.py /git /src | tee /CODE_VERSION
+
+# ---- Stage 6: the runner ----
+FROM base
 
 # Gate 2 tools, each in its own virtual environment, so the system Python that Odoo runs on is never changed
 # (pip into the system Python would replace packages Odoo depends on):
@@ -70,12 +84,14 @@ RUN mkdir -p /home/runner/.claude /work /refs \
  && chown -R odoo:odoo /home/runner /work /refs
 COPY contract/request.schema.json contract/result.schema.json /runner/contract/
 COPY runner/app.py runner/simulate.py runner/stages.py runner/check_server.py runner/refs_sync.py \
-     runner/secret_scan.py runner/secret-scan.toml /runner/
+     runner/secret_scan.py runner/secret-scan.toml runner/code_version.py runner/agent_checks.py /runner/
 # The image's "git" checks the options of the agent's read-only commands, then starts the real one (/usr/bin/git)
 COPY --chmod=755 runner/git_guard.py /usr/local/bin/git
 COPY runner/prompts/ /runner/prompts/
 COPY adapters/ /runner/adapters/
 COPY playbooks/ /runner/playbooks/
+
+COPY --from=code-version /CODE_VERSION /runner/CODE_VERSION
 
 ARG FRAMEWORK_VERSION=dev
 ENV FRAMEWORK_VERSION=${FRAMEWORK_VERSION}

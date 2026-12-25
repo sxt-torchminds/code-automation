@@ -50,6 +50,7 @@ built-in prompts in runner/prompts/. Conventions: adapters/odoo/rules/ and playb
 Model and effort per stage: STAGE_DEFAULTS (Opus, high effort, for analyse, build and review; Sonnet, medium, for the retro), overridable with STAGE_MODEL_* / STAGE_EFFORT_*. Each stage's spend is capped by Claude Code (--max-budget-usd, STAGE_BUDGET_USD);
 n8n caps the whole run (max_run_cost_usd).
 """
+import contextlib
 import glob
 import hashlib
 import json
@@ -64,6 +65,7 @@ import zipfile
 import zlib
 from datetime import datetime
 
+import agent_checks
 import refs_sync
 import secret_scan
 
@@ -847,7 +849,12 @@ Rules:
         h.log("agent_started", request_id=r["request_id"], stage=stage, resume=bool(resume),
               budget_usd=budget, model=STAGE_MODEL[stage], effort=STAGE_EFFORT[stage])
         job["agent_running"] = True                 # stopped now, what this call cost stays unknown
-        code, out, err = h.run_process(job, argv, env, timeout, cwd=workspace(r))
+        # In a build, the sandbox counts how often the agent runs the checks (agent_checks.py).
+        counted = stage == "build"
+        if counted:
+            env[agent_checks.CALLER] = r["request_id"]
+        with agent_checks.Watch(job, env.get("ODOO_CHECK_URL", ""), h.keep) if counted else contextlib.nullcontext():
+            code, out, err = h.run_process(job, argv, env, timeout, cwd=workspace(r))
         job["agent_running"] = False
         clean_git_settings(f["repo"], remote(f["code_repo"]))       # before the runner's next Git command
         try:

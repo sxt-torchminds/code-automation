@@ -428,12 +428,24 @@ def t_happy():
                  "/models/sale_order.py", "USD 4.23", "Opus&nbsp;5.5,&nbsp;high", "Model"):
         check(part in report, f"the run report lacks {part!r}")
     check_formatted(report, "the run report")
+    # which code worked on the run, and how often the agent ran the checks in the build
+    now = runner_version()
+    check(row["runner_versions"] == f"{now}: analyse, build, review, retro, remember", f"versions: {row['runner_versions']}")
+    check((row["build_checks"], row["build_checks_each"]) == (2, "2"), f"checks: {row['build_checks']} / {row['build_checks_each']}")
+    check(f"Runner version {now}" in strip(report) and "Checks run by the agent 2 in the build" in strip(report), f"the report lacks them: {strip(report)[:900]}")
     # the document arrived intact on the runner
     _, sha = spec_doc()
     out = subprocess.run(["docker", "exec", RUNNER_CONTAINER, "sh", "-c", f"sha256sum /work/{run}/spec/FS-*"],
                          capture_output=True, text=True).stdout
     check(sha in out, f"document checksum on the runner does not match ({out.strip()[:80]})")
     return run
+
+
+def runner_version():
+    """What the running runner says about its own code."""
+    out = subprocess.run(["docker", "exec", RUNNER_CONTAINER, "python3", "-c",
+                          "import urllib.request as u; print(u.urlopen('http://127.0.0.1:8000/health').read().decode())"], capture_output=True, text=True).stdout
+    return json.loads(out)["runner_version"]
 
 
 def t_questions_reject():
@@ -679,6 +691,7 @@ def t_gate2_retry():
     row = wait_for(run, "waiting: Gate 3")
     check(row["gate2"].startswith("passed") and "try again" in row["gate2"] and "manager group" in row["gate2"], row["gate2"])
     check(row["rounds_build"] == 1, f"a try counted as a round: {row['rounds_build']}")
+    check((row["build_checks"], row["build_checks_each"]) == (7, "5 · 2"), f"checks: {row['build_checks']} / {row['build_checks_each']}")
     sent = runner_request(f"{run}-build-2")["input"]
     back = sent["feedback"][-1]
     check(back["gate"] == "gate2" and back["decided_by"] == f"requester@{TEST_DOMAIN}", f"feedback {back}")

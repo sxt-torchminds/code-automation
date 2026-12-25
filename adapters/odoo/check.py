@@ -1082,7 +1082,8 @@ def ask_sandbox(url, o, request, fill):
     with tempfile.TemporaryFile() as body:
         try:
             bundle = Bundle(body)
-            bundle.text("request.json", json.dumps({"module": o.module, **request}))
+            caller = {"caller": os.environ["CHECK_CALLER"]} if os.environ.get("CHECK_CALLER") else {}     # the agent's calls: counted there
+            bundle.text("request.json", json.dumps({"module": o.module, **request, **caller}))
             if o.ts and os.path.isfile(o.ts):
                 with open(o.ts, encoding="utf-8", errors="replace") as f:
                     bundle.text("ts.md", f.read())
