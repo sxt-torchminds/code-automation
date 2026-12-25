@@ -31,7 +31,7 @@ that would break it is replaced by `failed` / `invalid_output`.
 | `build` | Gate 1 approved; Gate 2 failed and a person chose Try again; Gate 3 changes requested; Gate 4 UAT failed; questions answered | `resume_session` (the analyse session), `answers`, `feedback` (Gate 3, with the review's line comments on a live run; Gate 4, with the UAT defect count; after Try again also gate `gate2`, whose comment lists the failed checks, one per line) |
 | `review` | Gate 2 passed | `feedback`: every Gate 3 and Gate 4 change request so far, as the build got it. They count like the approved spec |
 | `retro` | Gate 3 merged (and Gate 4 released, when Gate 4 is on) | `feedback`, as for `review` |
-| `remember` | Gate 5, at least one lesson kept | `entries`: the kept lessons with final wording, level, evidence, curator and source run |
+| `remember` | Gate 5 (also when it expired), or the retro when it proposed no lesson; not when there is neither a kept lesson nor an as-built spec | `entries`: the kept lessons with final wording, level, evidence, curator and source run (may be empty). `as_built`: the retro's as-built spec with what its header names: `text`, `module`, `module_version`, `pull_request`, `commit` (the merged one). Only `text` is required; without `as_built` only the lessons are filed |
 
 Any stage may also get `notes`: what people wrote with an answer that sent nothing back (Approve, Merged, Released,
 Retry, Try again, Gate 5), oldest first, as `{gate, outcome, note, decided_by, at}`. The agent should follow them; they are
@@ -63,7 +63,8 @@ Gate 3, in the run record and in the run report; without them, the build's.
 
 n8n reads `cost_usd`, `duration_seconds`, `files_changed`, `report` (review), and `details.ts_asbuilt` and
 `details.release_notes` (retro) into the run report and the run record. Simulated results carry sample costs, which
-n8n labels as such.
+n8n labels as such. `retro` also reports `details.module` and `details.module_version` (as merged), and `remember` where it filed the spec
+(`details.spec`, a path in the memory repository).
 
 `memory_candidates` from `retro` carry `id`, `statement`, `evidence`, `level` (client, project) and `sensitive`
 (holds client data). There is no level above the client: every client's memory is its own. A lesson the submitter

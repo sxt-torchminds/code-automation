@@ -37,7 +37,8 @@ and confirmed at Gate 1, and the agent gets its guide (`playbooks/README.md`, Th
 
 **Update, 2026-12-25:** G is built and tested on the laptop: Gate 2 upgrades main's version with data in it, tests the client's dependent modules, and
 runs the standard tests the spec names. J is built and tested on the laptop too: the run record names the code that worked on a run and how often the
-agent ran the checks. The first Git tag is `v1.0.0`. M is built and tested on the laptop too: every OCA repository of a client is fixed at one commit. The rest is open.
+agent ran the checks. The first Git tag is `v1.0.0`. M is built and tested on the laptop too: every OCA repository of a client is fixed at one commit. H is built and tested on the laptop: the as-built spec is
+kept in the client's memory. The rest is open.
 
 ## 1. The order I recommend
 
@@ -157,6 +158,10 @@ Do this before their delivery, with a small dummy playbook as the test.
 - **Framework:** "As-built TS committed". Later runs cannot read it.
 - **Fix:** let the `remember` stage also commit it to the memory repository, for example `projects/<project>/specs/<run>.md`. Today that stage
   runs only when a lesson is kept, so it must then run every time.
+- **Fixed 2026-12-25** (`runner/README.md`, As-built specs): `remember` files every as-built spec in the client's memory repository, also when no
+  lesson is kept, and `projects/specs.md` lists them, so a later run opens only the ones about its module. Two runs that push at once lose nothing. A
+  push that fails is shown to the person, and the run report still has the lessons and the spec. Not covered: the specs of runs that ended before
+  this date, or that are stopped in n8n before this step, are not added, and the spec is not in the client's code repository. Not yet seen with the real Claude or on a real client's memory.
 
 ### I. Small: no link from requirement to test
 
@@ -237,7 +242,7 @@ USD 350, while the two live runs cost about USD 2 each, so it will not notice a 
 | AI review and pull request | Met | Met | |
 | Gate 3 in GitHub | Met | Partial | Reviewer and commit not checked (C) |
 | Gate 4 | Met | Partial | Repair after a squash merge (D) |
-| Deploy and as-built | Partial | Partial | Release notes exist; the spec is not committed (H) |
+| Deploy and as-built | Partial | Partial | Release notes exist; the spec is kept since 2026-12-25 (H) |
 | Category playbooks | Gap | Teammates | Connection needed (F) |
 | Knowledge graph | Gap | Teammates | Connection needed (F) |
 | Odoo source, OCA, version rules | Met | Met | OCA commits fixed since 2026-12-25 (M) |

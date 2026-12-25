@@ -102,7 +102,7 @@ Job files are deleted 30 days after delivery (see Workspace, Cleanup).
 | `build` | Two steps in one agent session, on branch `run/<run-id>`. **Tests:** the agent writes only the tests; the runner proves that they fail without the change, commits and pushes them. **Code:** the agent writes the module and runs the Gate 2 checks itself until they pass (at most five full runs); then the runner runs them once more, commits and pushes. See Tests first | edits `repo/` only | USD 70 |
 | `review` | A second agent (new session) reviews the change against the spec and fixes small things; the runner keeps the fixes only if Gate 2 still passes, then opens (or updates) the pull request with the checks, the review and the spec | edits `repo/` only | USD 45 |
 | `retro` | After the merge: as-built spec, release notes, at most five lessons for the client's memory | reads only | USD 35 |
-| `remember` | Appends the lessons kept or added at Gate 5 to the memory repo (`client/` or `projects/<project>/lessons.md`) and commits | no | - |
+| `remember` | Files the lessons kept or added at Gate 5 (`client/` or `projects/<project>/lessons.md`) and the run's as-built spec in the memory repo, in one commit. See As-built specs | no | - |
 
 The caps are Claude Code's `--max-budget-usd` per stage (`STAGE_BUDGET_ANALYSE`, `_BUILD`, `_REVIEW`, `_RETRO`); n8n's
 cost limit (`max_run_cost_usd`, USD 350) covers the whole run. A stage that hits its cap fails with the cost kept, and
@@ -129,6 +129,19 @@ set, replaces the default model of every stage without a `STAGE_MODEL_` of its o
 Claude model is a deliberate change, tested before it reaches a client; an alias (`opus`) follows the latest instead.
 The self-test lists each stage's settings (`agent_settings`), each result carries the model and effort the stage
 ran with (`agent`), and the run report shows them per stage.
+
+**As-built specs.** The client's memory repository keeps the as-built spec of every run that reaches the end, also when no lesson is kept:
+
+- `projects/<project>/specs/<run-id>.md`: the spec as the retro wrote it, under a short header (run, date, project, client, module and its
+  version, Odoo version and edition, category, pull request, commit). A value that is not known says `not recorded`.
+- `projects/specs.md`: one line per spec, newest first, made again from the headers each time. When a later run changed the same module,
+  the older line names that run and says that the later one counts. Text people write above the marked line stays.
+- **What a run reads:** `CLAUDE.md` names the list and tells the agent to search it for its module and open only the specs it needs. The specs are
+  records, not instructions. They are part of the memory clone, but nothing puts them in front of the agent.
+- **Secrets:** the scan takes them out of the spec and its header first, as for the lessons.
+- **Two pushes at once:** when another run or a person pushed in between, the runner starts again from their state (at most 6 times, then a retry is
+  offered). A push GitHub refuses for another reason fails the stage with that reason. The run report holds the lessons and the spec in every case.
+- **Sent twice:** a retry files no lesson twice, and the same run's spec replaces its earlier one.
 
 **The run's workspace**, `/work/<run-id>/`, carries the run across gates (days apart):
 
@@ -305,7 +318,7 @@ before the push. The scanner is Betterleaks, the successor of gitleaks by the sa
 | What goes to GitHub | When a secret is found |
 |---|---|
 | The module's code: as the Gate 2 check `secrets`, which the agent sees and can repair, and again on exactly the files of the commit before every push | The push does not happen. The build fails Gate 2 and names file, line and rule; no branch or commit is reported. The files stay in the run's workspace, and the next build of the run goes on from them (unless the run branch on GitHub has moved since). Tests that were pushed before stay on GitHub. A reviewer's fix with a secret is dropped like one that breaks Gate 2 |
-| The pull request's title and text (they quote the spec), commit messages, the lessons for the memory repository | The value is replaced by `[removed by the secret scan]`; the rest is sent |
+| The pull request's title and text (they quote the spec), commit messages, the lessons and the as-built spec for the memory repository | The value is replaced by `[removed by the secret scan]`; the rest is sent |
 
 - **Stops a push:** a credential of a known kind anywhere; a password, key or token that looks real outside tests and
   demo data, including Odoo's own places (`res.users` passwords, `ir.config_parameter`, `set_param`); any of the
@@ -427,6 +440,11 @@ The fixed commits of OCA repositories: the library, the clean-up and the runner'
 GitHub, in a throwaway container (seconds). What a run does with them is in the stages' tests (`Stages.test_7_oca_client`, `7a`, `7b`):
 
     docker run --rm --init --network none --entrypoint python3 -e RUNNER_DIR=/runner -v "$PWD/runner/tests:/t:ro" code-automation/runner:dev /t/test_oca_pins.py
+
+What `remember` writes to the client's memory repository (lessons, as-built specs, their list; two pushes at once, a refused push), with a local
+git repository in place of GitHub, in a throwaway container (seconds). That the next run finds the spec is in the stages' tests (`Stages.test_2g`):
+
+    docker run --rm --init --network none --entrypoint python3 -e RUNNER_DIR=/runner -v "$PWD/runner/tests:/t:ro" code-automation/runner:dev /t/test_memory.py
 
 What the run record says (which code ran, the agent's checks), in a throwaway container (seconds):
 

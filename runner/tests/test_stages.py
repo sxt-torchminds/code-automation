@@ -558,6 +558,7 @@ class Stages(unittest.TestCase):
             text = fh.read()
         self.assertIn("This client runs no OCA repositories", text)
         self.assertNotIn("## Odoo Enterprise", text, "a Community client gets no Enterprise rule")
+        self.assertNotIn("specs.md", text, "no as-built spec in the memory yet: CLAUDE.md does not speak of any")
         with open(os.path.join(ws, "oca.json")) as fh:
             data = json.load(fh)
         self.assertEqual((data["repos"], data["edition"]), ([], "community"))
@@ -631,6 +632,7 @@ class Stages(unittest.TestCase):
                          "there is no level above the client")
         self.assertEqual(cands["M3"]["level"], "project")
         self.assertEqual(r["details"]["release_notes"], "- Customers have a credit limit.")
+        self.assertEqual((r["details"]["module"], r["details"]["module_version"]), (MODULE, ""), "not merged in this test: no version")
         self.assertTrue(os.path.exists(os.path.join(ws, "report", "ts_asbuilt.md")))
 
         r = self.run_stage(request(run, "remember", entries=[
@@ -836,6 +838,40 @@ class Stages(unittest.TestCase):
         self.assertIn("The sandbox takes [removed by the secret scan] as key.", text)
         self.assertIn("Ask Ana first.", text)
         self.assertNotIn(token, text)
+
+    def test_2g_the_next_run_finds_the_spec(self):
+        """The retro names the module and the version that was merged; remember files the spec; the next run is told where the list
+        is, and to open only what it needs. (What remember writes in every other case: test_memory.py.)"""
+        run, url = "R-20261220-0027", "https://github.com/our-co/{}.git"
+        make_remote("our-co/spec-addons", {"x_spec_probe/__manifest__.py": repr({"name": "Probe", "version": "20.0.1.2.0"})})
+        make_remote("our-co/memory-spec", {"client/conventions.md": "# Conventions\n"})
+        GH.installed |= {"our-co/spec-addons", "our-co/memory-spec"}
+        self.addCleanup(GH.installed.difference_update, {"our-co/spec-addons", "our-co/memory-spec"})
+
+        def req(run_id, stage, **inp):
+            out = request(run_id, stage, **inp)
+            out["client_profile"].update(code_repo=url.format("spec-addons"), memory_repo=url.format("memory-spec"))
+            return out
+        ws = self.prepared(run)
+        with open(os.path.join(ws, "run.json"), "w") as f:
+            json.dump({"module": "x_spec_probe"}, f)
+        scenario()
+        r = self.run_stage(req(run, "retro"))
+        self.assertEqual((r["details"]["module"], r["details"]["module_version"]), ("x_spec_probe", "20.0.1.2.0"))
+        with open(os.path.join(ws, "CLAUDE.md")) as fh:
+            self.assertNotIn("specs.md", fh.read())
+        d = r["details"]
+        r = self.run_stage(req(run, "remember", entries=[], as_built={"text": d["ts_asbuilt"], "module": d["module"], "module_version": d["module_version"]}))
+        self.assertEqual((r["status"], r["details"]["spec"]), ("done", f"projects/customer-credit-limit/specs/{run}.md"), r.get("error"))
+        self.run_stage(req("R-20261220-0028", "analyse"))
+        last = calls()[-1]
+        with open(os.path.join(last["cwd"], "CLAUDE.md")) as fh:
+            text = fh.read()
+        self.assertIn("memory/projects/specs.md lists the as-built specs", text)
+        self.assertIn("Never read them all", text)
+        self.assertNotIn("No differences.", text + json.dumps(last["argv"]), "the spec itself is not put in front of the agent")
+        with open(os.path.join(last["cwd"], "memory", "projects", "specs.md")) as fh:
+            self.assertIn("- `x_spec_probe 20.0.1.2.0` ·", fh.read())
 
     def test_2a_planted_git_settings_never_run(self):
         """A program named in the clone's Git settings by the agent does not run in the runner, and the setting is gone."""

@@ -494,6 +494,16 @@ const ocaReposOf = (run, decisions, results) => {
   return ocaEntries([...(run.oca_repos ?? []), ...ocaDecisionsOf(decisions).filter((o) => o.added)])
     .map((e) => e.commit ? e : { ...e, commit: seen.filter((s) => s.repo === e.repo).at(-1)?.commit ?? '' });
 };
+// The run's as-built spec as the retro wrote it, with what its header in the client's memory names (remember files it). Null when
+// the retro wrote none. The commit: the merged one (Gate 3), else the last one Gate 2 checked.
+const asBuiltOf = (decisions, results) => {
+  const done = (stage) => results.filter((r) => r.stage === stage && r.body?.status === 'done').at(-1)?.body;
+  const retro = done('retro'), review = done('review'), text = String(retro?.details?.ts_asbuilt ?? '');
+  if (!text.trim()) return null;
+  const merged = decisions.filter((d) => d.gate === 'gate3' && d.answer?.outcome === 'Merged').at(-1)?.answer.merge_check?.commit;
+  return { text, module: retro.details.module || done('analyse')?.details?.module || '', module_version: retro.details.module_version ?? '',
+    pull_request: review?.pull_request?.url ?? '', commit: merged || review?.commit || done('build')?.commit || '' };
+};
 const history = () => ({
   steps: runsOf('Continue'),                                     // every transition the machine took
   results: runsOf('Stage result').filter((r) => !r.keep_waiting),        // every stage result (or its absence)
@@ -1268,9 +1278,10 @@ function toStage(stage, cause, extra) {
       : `The ${stage} stage needed more than ${run.max_rounds} rounds (max_rounds in ca_settings). Read the comments in the decisions below, then start a new run.` });
   }
   // The cost limit is checked before each stage is sent: a stage already running is never cut off (the runner
-  // caps each stage on its own), but no new one starts once the run has reached its limit.
+  // caps each stage on its own), but no new one starts once the run has reached its limit. Remember calls no agent, so
+  // it costs nothing and never waits for money.
   const limit = limitNow();
-  if (limit > 0 && spent() >= limit) {
+  if (limit > 0 && spent() >= limit && stage !== 'remember') {
     return toGate('budget', { stage, cause, extra: extra ?? null, spent: spent(), limit, by_stage: byStage(),
       summary: `The run has spent USD ${spent().toFixed(2)} of its USD ${limit.toFixed(2)} cost limit, so the ${stage} stage was not started.` });
   }
@@ -1294,6 +1305,17 @@ function toFinish(finish, info = {}) {
   ev('run finished', { outcome: finish, stage: info.stage ?? '', gate: info.gate ?? '', detail: info.reason ?? '' });
   return { action: 'finish', finish, ...info };
 }
+// After the retro and Gate 5: the lessons kept and the as-built spec go to the client's memory repository, the spec also when no
+// lesson is kept. Only a run with neither ends here.
+const NO_LESSONS = { none: 'No lessons were proposed.', rejected: 'Every proposed lesson was rejected at Gate 5.' };
+function toRemember(cause, entries, why) {
+  const as_built = asBuiltOf(decisions, results);
+  return entries.length || as_built ? toStage('remember', cause, { entries, ...(as_built ? { as_built } : {}) }) : toFinish('done', { reason: why });
+}
+// What the closing email starts with when remember filed the spec alone.
+const lessonsWere = () => (sendsOf('remember').at(-1)?.request?.input?.entries ?? []).length ? ''
+  : `${decisions.some((d) => d.gate === 'gate5' && d.answer) ? NO_LESSONS.rejected : NO_LESSONS.none} `;
+const expiredText = (g) => `${GATE_NAMES[g] ?? g} was not answered within ${run.expiry_hours} hours, so the run was closed.`;
 const checksText = (checks) => Object.entries(checks ?? {}).map(([n, c]) => `${n} ${c.ok ? 'ok' : 'FAILED'} (${c.summary})`).join('; ');
 
 let next;
@@ -1348,9 +1370,13 @@ if (inp.kind === 'start') {
       oca_dependencies: b.details?.oca_dependencies ?? build?.details?.oca_dependencies ?? [] });
   } else if (st === 'retro') {
     const candidates = b.memory_candidates ?? [];
-    next = candidates.length ? toGate('gate5', { stage: st, summary: b.summary, candidates }) : toFinish('done', { reason: 'No lessons were proposed.' });
+    next = candidates.length ? toGate('gate5', { stage: st, summary: b.summary, candidates, spec: !!asBuiltOf(decisions, results) })
+      : toRemember('retro done', [], NO_LESSONS.none);
   } else {
-    next = toFinish('done', { reason: b.summary });
+    // Gate 5 expired: the spec is filed all the same, then the run ends as expired.
+    const g5 = decisions.filter((d) => d.gate === 'gate5').at(-1);
+    next = g5 && !g5.answer ? toFinish('expired', { gate: 'gate5', reason: `${expiredText('gate5')} No lesson was kept. ${b.summary}` })
+      : toFinish('done', { reason: `${lessonsWere()}${b.summary}` });
   }
 } else if (inp.kind === 'decision') {
   const g = inp.gate, a = inp.answer;
@@ -1362,7 +1388,8 @@ if (inp.kind === 'start') {
       ? toFinish('failed', { stage: 'build', gate2_failed: true, failing: inp.ctx.failing, reason: `${inp.ctx.reason} Nobody decided at Gate 2 before the link expired.` })
       : g === 'budget'
       ? toFinish('failed', { stage: inp.ctx.stage, cost_limit: true, reason: `${inp.ctx.summary} Nobody raised the limit before the link expired.` })
-      : toFinish('expired', { gate: g, reason: `${GATE_NAMES[g] ?? g} was not answered within ${run.expiry_hours} hours, so the run was closed.` });
+      : g === 'gate5' && asBuiltOf(decisions, results) ? toRemember('Gate 5 expired', [])
+      : toFinish('expired', { gate: g, reason: expiredText(g) });
   } else {
     ev('gate decided', { gate: g, stage: inp.ctx?.stage ?? '', outcome: a.label, actor: a.actor ?? '', detail: a.comment || a.answers || '' });
     if (g === 'gate1' && a.category && a.category.toLowerCase() !== inp.ctx?.category)
@@ -1398,10 +1425,8 @@ if (inp.kind === 'start') {
     } else if (g === 'gate4') next = a.outcome === 'Released' ? toStage('retro', 'Gate 4 released') : toStage('build', 'Gate 4 UAT failed');
     else if (g === 'gate5') {
       const kept = (a.lessons ?? []).filter((l) => l.decision === 'Keep');
-      next = kept.length
-        ? toStage('remember', 'Gate 5', { entries: kept.map((l) => ({ id: l.id, statement: l.statement, level: l.level,
-            evidence: l.evidence, sensitive: l.sensitive, edited: l.edited, added: !!l.added, curator: a.actor, source_run: run.run_id })) })
-        : toFinish('done', { reason: 'Every proposed lesson was rejected at Gate 5.' });
+      next = toRemember('Gate 5', kept.map((l) => ({ id: l.id, statement: l.statement, level: l.level,
+        evidence: l.evidence, sensitive: l.sensitive, edited: l.edited, added: !!l.added, curator: a.actor, source_run: run.run_id })), NO_LESSONS.rejected);
     } else if (g === 'budget') {
       if (a.decision === 'Continue') {
         ev('cost limit raised', { gate: g, stage: inp.ctx.stage, actor: a.actor ?? '', outcome: `USD ${Number(a.new_limit).toFixed(2)}`,
@@ -1565,7 +1590,8 @@ if (gate === 'questions') {
 } else if (gate === 'gate5') {
   const lessons = (ctx.candidates ?? []).map((l) => ({ ...l, level: l.level === 'project' ? 'project' : 'client' }));
   page = { kicker: 'Gate 5 · memory', title: 'Decide what the agent remembers',
-    intro: 'The agent proposes these lessons. Keep, edit or reject each one, and set its level. You can add a lesson of your own. Only what you keep or add is committed to the client\'s memory repo and used in its later runs.',
+    intro: 'The agent proposes these lessons. Keep, edit or reject each one, and set its level. You can add a lesson of your own. Only the lessons you keep or add are committed to the client\'s memory repo and used in its later runs.'
+      + (ctx.spec ? ' The as-built specification of this run is saved there too, whatever you decide here.' : ''),
     content_html: callout(md(ctx.summary), C.accent, C.accent_soft),
     email_html: callout(md(ctx.summary), C.accent, C.accent_soft)
       + dataTable(['Lesson', 'Level', 'Statement', 'Evidence'], lessons.map((l) => [`<strong>${esc(l.id)}</strong>${l.sensitive ? '<br>' + badge('client data', C.warn, C.warn_soft) : ''}`, esc(l.level), esc(l.statement), esc(l.evidence ?? '')])),
@@ -1691,6 +1717,12 @@ const costHtml = figures.length
 const ocaDeps = ocaDepsOf(results), ocaRepos = ocaReposOf(run, decisions, results);
 const ocaDepsText = ocaDeps.map((d) => `${d.module} (OCA/${d.repo} ${String(d.commit ?? '').slice(0, 12)})`).join(', ');
 const STATUS_WORDS = { done: 'Done', gate1_rejected: 'Rejected at Gate 1', closed: 'Closed at Gate 3 without merging', expired: 'Expired', failed: 'Failed' };
+// The as-built spec: where remember filed it in the client's memory, or why it is only in this report. '' before the retro.
+const specFile = rememberB?.details?.spec ?? '';
+const specUrl = specFile && run.mode === 'live' && /^https:\/\/github\.com\//.test(run.memory_repo ?? '') && rememberB.commit
+  ? `${String(run.memory_repo).replace(/\.git$/, '')}/blob/${rememberB.commit}/${specFile}` : '';
+const specHtml = !retroB ? '' : specFile ? (specUrl ? `<a href="${esc(specUrl)}" style="color:${C.accent}">${esc(specFile)}</a>` : `<code>${esc(specFile)}</code>`) + ' in the client\'s memory'
+  : retroB.details?.ts_asbuilt ? 'only in the run report: not saved to the client\'s memory' : 'the retro wrote none';
 let report = null;
 if (finishing) {
   const g5 = decisions.filter((d) => d.gate === 'gate5' && d.answer).at(-1)?.answer;
@@ -1706,7 +1738,7 @@ if (finishing) {
         + docTable(['Module', 'Repository', 'Commit', 'Licence', 'How'], ocaDeps.map((d) => [esc(d.module), `OCA/${esc(d.repo)}`,
           MD_DOC.code(esc(String(d.commit ?? '').slice(0, 12))), esc(d.license || '?'), d.direct ? 'direct' : 'needed by another dependency']))
       : `<p>The change depends on no OCA module.</p>`)
-      + `<p>The client's OCA repositories for this run: ${ocaRepos.length ? ocaRepos.map((r) => `OCA/${esc(r.repo)}${r.commit ? ` at ${MD_DOC.code(esc(ocaShort(r.commit)))}` : ''}`).join(', ') : 'none'}. Every stage used these commits.</p>`
+      + `<p>The client's OCA repositories for this run: ${ocaRepos.length ? ocaRepos.map((r) => `OCA/${esc(r.repo)}${r.commit ? ` at ${MD_DOC.code(esc(ocaShort(r.commit)))}` : ''}`).join(', ') + '. Every stage used these commits' : 'none'}.</p>`
       + (ocaDecided.length ? `<h3>Proposed at Gate 1</h3>` + docTable(['Repository', 'Modules', 'Decision', 'By'], ocaDecided.map((o) => [`OCA/${esc(o.repo)}`,
           esc(o.modules.join(', ')), o.added ? 'Added to the client' : 'Not added', esc(o.decided_by)])) : '');
   const docBody = `<h2>Summary</h2><p>${esc(j.reason || 'Done.')}</p>`
@@ -1725,7 +1757,7 @@ if (finishing) {
       ['Outcome', `<b>${esc(STATUS_WORDS[notice] ?? row?.status ?? notice)}</b>`], ['Requested by', esc(run.requested_by || 'not given (API)')], ['Decisions by', esc(run.approver)],
       ['Started', esc(when(run.started_at))], ['Finished', esc(when($now.toISO()))], ['Lead time', esc(lead)], ['Agent time', agentTime],
       ['Agent cost', esc(usdText(cost, run.mode))], ['Pull request', pr ? `<a href="${esc(pr)}">${esc(pr)}</a>` : 'none'],
-      ['Branch', esc(row?.branch || 'none')], ['Commit', esc(row?.commit || 'none')], ['Memory commit', esc(rememberB?.commit ?? 'none')],
+      ['Branch', esc(row?.branch || 'none')], ['Commit', esc(row?.commit || 'none')], ['Memory commit', esc(rememberB?.commit ?? 'none')], ['As-built specification', specHtml],
       ['Rounds', row ? `analyse ${row.rounds_analyse}, build ${row.rounds_build}` : ''], ...recordRows(row),
       ...(ocaRepos.length || ocaDeps.length ? [['OCA dependencies', esc(ocaDepsText || 'none')]] : [])],
     note: run.mode !== 'live' ? 'Test run: the agent was simulated.' : '', body: docBody }) };
@@ -1752,6 +1784,7 @@ if (notice === 'started') {
       ['Files changed', files.length ? `${files.length}: ${files.slice(0, 6).map((f) => `<code>${esc(f)}</code>`).join(', ')}${files.length > 6 ? ' …' : ''}` : 'none'],
       ['Lessons kept', esc(kept.map((l) => `${l.id} (${l.level}${l.added ? ', added' : l.edited ? ', edited' : ''})`).join(', ') || 'none')],
       ...(ocaRepos.length || ocaDeps.length ? [['OCA dependencies', ocaDeps.length ? ocaDeps.map((d) => `<code>${esc(d.module)}</code> (OCA/${esc(d.repo)} <code>${esc(String(d.commit ?? '').slice(0, 12))}</code>)`).join(', ') : 'none']] : []),
+      ['As-built specification', specHtml],
       ['Memory commit', esc(remembered?.commit ?? 'none')],
       ['Rounds', `analyse ${$('Next step').last().json.row.rounds_analyse}, build ${$('Next step').last().json.row.rounds_build}`],
       ['Lead time', esc(lead)],
@@ -1768,13 +1801,16 @@ if (notice === 'started') {
     body: callout(esc(j.reason), C.warn, C.warn_soft) + costHtml + decisionsHtml };
 } else if (notice === 'expired') {
   n = { kicker: 'Run expired', title: `Nobody answered ${GATE_NAMES[j.gate] ?? 'the gate'} in time`,
-    intro: 'The decision link expired, so the run was closed. Start a new run if the change is still needed.',
+    intro: j.gate === 'gate5' ? 'Nobody decided about the proposed lessons in time, so none was kept. The change itself is finished: you do not have to do anything. The proposed lessons are in the Gate 5 email, if you still want to add one to the client\'s memory by hand.'
+      : 'The decision link expired, so the run was closed. Start a new run if the change is still needed.',
     body: callout(esc(j.reason), C.warn, C.warn_soft) + costHtml + decisionsHtml };
 } else {
   const failing = j.failing ?? [];
   n = { kicker: 'Run failed',
     title: j.gate2_failed ? 'The change failed Gate 2 (automated checks)' : j.cost_limit ? 'The run stopped at its cost limit' : `The run stopped at the ${j.stage} stage`,
-    intro: 'Read the reason below before starting the run again.',
+    intro: j.stage === 'remember' && !j.gate2_failed && !j.cost_limit
+      ? 'The change itself is finished: only the client\'s memory was not updated. The lessons and the as-built specification are in the attached run report, so nothing is lost. Do not start the run again for this: solve the reason below and add them to the client\'s memory repository by hand.'
+      : 'Read the reason below before starting the run again.',
     body: callout(esc(j.reason), C.bad, C.bad_soft)
       + (failing.length ? `<div style="font-weight:600;margin:16px 0 8px">Gate 2: failing checks</div>` + dataTable(['Check', 'Details'], failing.map(([c, s]) => [esc(c.replace(/_/g, ' ')), esc(s)])) : '') + costHtml + decisionsHtml };
 }

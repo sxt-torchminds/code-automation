@@ -154,7 +154,11 @@ def t_expiries():
     def gate5():
         to_gate4(g5)
         decide(g5, "gate4", {"outcome": "Released", "defects": "0", "comment": ""})
-        ends(g5, "expired: Gate 5", "was not answered within", "Nobody answered Gate 5")
+        # the as-built spec does not wait for a decision about the lessons
+        ends(g5, "expired: Gate 5", "No lesson was kept. The as-built spec was committed", "Nobody answered Gate 5")
+        check(t.runner_request(f"{g5}-remember-1")["input"]["entries"] == [], "a lesson nobody kept was filed")
+        text = strip(mail_html(t.mail_waiting(g5, "Nobody answered Gate 5")))
+        check("The change itself is finished" in text and "Start a new run" not in text, f"the Gate 5 expiry email: {text[:600]}")
 
     def gate4():
         to_gate4(g4)
@@ -369,9 +373,17 @@ def t_delivered():
 
     def lessons_none():
         decide(no_lessons, "gate4", {"outcome": "Released", "defects": "0", "comment": ""})
+        # an older retro result, without the module and its version: analyse named the module. The spec is filed without Gate 5
         deliver(no_lessons, "retro", 1, "done", memory_candidates=[], details={"release_notes": "- x", "ts_asbuilt": "# x"})
+        wait_for(no_lessons, "remembering")
+        sent = t.runner_request(f"{no_lessons}-remember-1")["input"]
+        check(sent["entries"] == [] and sent["as_built"]["text"] == "# x" and sent["as_built"]["module"].startswith("x_")
+              and sent["as_built"]["module_version"] == "", f"remember got {sent}")
+        deliver(no_lessons, "remember", 1, "done", summary="The as-built spec was committed to a/b (abc1234).", commit="abc1234",
+                details={"entries": 0, "spec": "projects/x/specs/y.md"})
         row = wait_for(no_lessons, "done")
-        check("No lessons were proposed" in row["summary"] and not row["gate5"], row["summary"])
+        check(row["summary"] == "No lessons were proposed. The as-built spec was committed to a/b (abc1234)." and not row["gate5"], row["summary"])
+        check("projects/x/specs/y.md in the client's memory" in strip(mail_html(t.mail_waiting(no_lessons, "The run is complete", 60))), "the closing email")
 
     def retro_asks():
         decide(asks, "gate4", {"outcome": "Released", "defects": "0", "comment": ""})
@@ -381,16 +393,29 @@ def t_delivered():
         check(t.runner_request(f"{asks}-retro-2")["input"]["answers"] == "1. Yes, by email.", "the retro did not get the answer")
         deliver(asks, "retro", 2, "done", memory_candidates=[lesson("M1")], details={})
         wait_for(asks, "waiting: Gate 5")
+        msg, link = t.decision_link(asks, "gate5")
+        check("saved there too" not in mail_html(msg) + http("GET", link)[1], "Gate 5 speaks of a spec the retro did not write")
         decide(asks, "gate5", {"M1__decision": "Reject", "M1__level": "client", "M1__statement": "x"})
-        wait_for(asks, "done")
+        row = wait_for(asks, "done")                              # nothing to file: no memory step, as before
+        check(row["summary"] == "Every proposed lesson was rejected at Gate 5." and not any(k[1] == "remember" for k in kinds(asks)), row["summary"])
+        check("As-built specification the retro wrote none" in strip(mail_html(t.mail_waiting(asks, "The run is complete", 60))), "the closing email")
 
     def memory_fails():
         decide(forget, "gate5", {"M1__decision": "Keep", "M1__level": "client", "M1__statement": "x",
                                  "M2__decision": "Reject", "M2__level": "client", "M2__statement": "y"})
-        deliver(forget, "remember", 1, "failed", error={"code": "stage_error", "message": "The memory repo is archived.", "retryable": False})
+        # a push that lost against others: the person can retry, and the retry sends the same lessons and spec
+        deliver(forget, "remember", 1, "failed", error={"code": "stage_error", "message": "It kept changing.", "retryable": True})
+        decide(forget, "retry", {"decision": "Retry", "comment": ""})
+        first, again = (t.runner_request(f"{forget}-remember-{i}")["input"] for i in (1, 2))
+        check([e["id"] for e in again["entries"]] == ["M1"] and again["as_built"] == first["as_built"] and first["as_built"]["text"], f"the retry sent {again}")
+        deliver(forget, "remember", 2, "failed", error={"code": "stage_error", "message": "The memory repo is archived.", "retryable": False})
         row = wait_for(forget, "failed: remember")
         check("The memory repo is archived." in row["summary"], row["summary"])
-        check(t.mail_waiting(forget, "stopped at the remember stage", 60), "no failure email")
+        mail = t.mail_waiting(forget, "stopped at the remember stage", 60)
+        check("nothing is lost" in strip(mail_html(mail)) and "Do not start the run again" in strip(mail_html(mail)), "the email does not say what to do")
+        report = strip(t.attachment_text(mail, f"{forget} run report.html"))
+        check("only in the run report: not saved to the client's memory" in report and "Lessons (Gate 5)" in report and "As-built technical specification" in report,
+              f"the report lacks what was not saved: {report[:900]}")
 
     def without_checks():
         decide(no_checks, "gate1", {"decision": "Approve", "comment": ""})
@@ -561,7 +586,9 @@ def t_early_timer():
         run = start("sim-slow", f"Early timer: {'stage' if approve_at_once else 'gate'} {delay}")
         t.runner_request(f"{run}-analyse-1")
         t0 = time.time()
-        time.sleep(LIMIT - 20)                                     # n8n sets its timers once a minute, up to 70 s ahead
+        # n8n sets its timers once a minute, up to 70 s ahead. A decision takes about 15 s from here and must not come in the
+        # moment the timer wakes the run: n8n would refuse it (the page then asks to open the link again).
+        time.sleep(LIMIT - (29 if approve_at_once else 20))
         deliver(run, "analyse", 1, "done", details={"module": "x_early", "ts_draft": "# Early", "acceptance_criteria": ["AC-1 x"]})
         wait_for(run, "waiting: Gate 1", timeout=30)
         if approve_at_once:
@@ -736,21 +763,6 @@ def t_stop_mail_fails():
     check(text.count("at least USD 0.84") == 2 and "what the stopped stage still cost is not included" in text, f"an unknown cost: {text[:1200]}")
 
 
-def lost_run(title):
-    """An open run whose execution n8n deleted. The check of every 5 minutes also runs by itself: when it comes between the
-    stop and the deletion, it sees a stopped run and closes it, as it should; then another run is made."""
-    for _ in range(3):
-        run = start("sim-pass", title)
-        execution = wait_for(run, "waiting: Gate 1")["execution_id"]
-        t.api("POST", f"/executions/{execution}/stop")
-        t.api("DELETE", f"/executions/{execution}")
-        time.sleep(15)
-        if run_row(run)["status"] == "waiting: Gate 1":
-            return run
-        wait_for(run, "stopped", timeout=60)
-    raise t.Fail(f"{title}: the check of every 5 minutes closed three runs before n8n had deleted them")
-
-
 def t_stop_daily_email():
     """Once a day one email for all runs n8n lost, however many; when n8n refuses the API key it says that instead."""
     found = lambda: [m for m in json.loads(http("GET", f"{t.MAILPIT}/api/v1/search?" + urllib.parse.urlencode(
@@ -767,7 +779,7 @@ def t_stop_daily_email():
         check(len(new) == 1 and t.to_of(new[0]) == sorted(t.admins()), f"{len(new)} emails")
         return mail_html(new[0])
 
-    one, two = lost_run("Lost: one"), lost_run("Lost: two")
+    one, two = t.lost_run("Lost: one"), t.lost_run("Lost: two")
     print("       stop_daily_email: waits 5 minutes (a run that just changed is not listed yet)", flush=True)
     time.sleep(310)
     seen = len(found())

@@ -390,6 +390,7 @@ def t_happy():
     check(levels == ["client", "project"], f"the Gate 5 levels are {levels}")
     check("Add your own lesson" in page and "lobal" not in strip(page) and "lobal" not in strip(mail_html(msg)),
           "the Gate 5 page or email still speaks of a global level, or lacks the submitter's own lesson")
+    check(all("as-built specification of this run is saved there too" in strip(x) for x in (page, mail_html(msg))), "Gate 5 does not say that the spec is saved")
     row = to_gate5_and_done(run, own_lesson="  Dates are shown as DD/MM/YYYY.\nAlso in reports.  ", own_level="project")
     check(row["gate5"].startswith("1 of 2 kept, 1 added"), f"gate5: {row['gate5']}")
     check(row["gate1"].startswith("approved") and "merged" in row["gate3"] and "released" in row["gate4"], f"gate columns: {row}")
@@ -408,6 +409,12 @@ def t_happy():
     check([(e["id"], e["level"], e["added"]) for e in entries] == [("M2", "project", False), ("OWN1", "project", True)]
           and entries[1]["statement"].replace("\r\n", "\n") == "Dates are shown as DD/MM/YYYY.\nAlso in reports." and entries[1]["curator"],
           f"remember entries: {entries}")
+    # the as-built spec goes with the lessons, with what its header in the client's memory names
+    spec = runner_request(f"{run}-remember-1")["input"]["as_built"]
+    check(spec["text"].startswith("# As-built spec: Happy path") and {k: spec[k] for k in ("module_version", "pull_request", "commit")}
+          == {"module_version": "20.0.1.0.0", "pull_request": row["pr_url"], "commit": row["commit"]} and spec["module"], f"as-built spec: {spec}")
+    spec_file = f"projects/happy-path/specs/{run}.md"
+    check(row["summary"] == "2 lessons and the as-built spec committed to the memory repo (simulated).", row["summary"])
     check(any(k[0] == "stage sent" and k[1] == "remember" for k in kinds(run)), "remember not sent")
     remember = [e for e in events(run) if e["kind"] == "stage result" and e["stage"] == "remember"]
     check(remember and remember[-1]["outcome"] == "done", "remember result")
@@ -415,6 +422,7 @@ def t_happy():
     check(done, "no done email")
     body = strip(mail_html(done[-1]))
     check("M2 (project, edited), OWN1 (project, added)" in body and "Gate 4" in body, "done email lacks lessons or decisions")
+    check(f"As-built specification {spec_file} in the client's memory" in body, f"the done email does not say where the spec is: {body[:1500]}")
     # the run report: figures in the record, a summary in the email, the full report attached
     check(row["cost_usd"] == 4.23 and row["cost_by_stage"] == "analyse 0.84 · build 2.37 · review 0.61 · retro 0.33 · remember 0.08",
           f"cost figures: {row['cost_usd']} / {row['cost_by_stage']}")
@@ -428,6 +436,7 @@ def t_happy():
                  "/models/sale_order.py", "USD 4.23", "Opus&nbsp;5.5,&nbsp;high", "Model"):
         check(part in report, f"the run report lacks {part!r}")
     check_formatted(report, "the run report")
+    check(f"As-built specification {spec_file} in the client's memory" in strip(report), f"the report does not say where the spec is: {strip(report)[:1200]}")
     # which code worked on the run, and how often the agent ran the checks in the build
     now = runner_version()
     check(row["runner_versions"] == f"{now}: analyse, build, review, retro, remember", f"versions: {row['runner_versions']}")
@@ -610,7 +619,11 @@ def t_build_loops():
     decide(run, "gate4", {"outcome": "Released", "defects": "0", "comment": ""})
     wait_for(run, "waiting: Gate 5")
     row = to_gate5_and_done(run, keep=())
-    check("rejected" in row["summary"], f"summary: {row['summary']}")
+    check(row["summary"] == "Every proposed lesson was rejected at Gate 5. The as-built spec was committed to the memory repo (simulated).", f"summary: {row['summary']}")
+    sent = [k for k in kinds(run) if k[0] == "stage sent" and k[1] in ("retro", "remember")]
+    remember = runner_request(f"{run}-remember-1")["input"]
+    check(len(sent) == 2 and remember["entries"] == [] and remember["as_built"]["commit"] == row["commit"],
+          f"after a failed UAT, one retro and one spec, of the last commit: {sent} {remember}")
     # what people asked for after Gate 1 reaches the build, and the review and the retro after it
     asked = lambda request_id: [(f["gate"], f["outcome"]) for f in runner_request(request_id)["input"].get("feedback", [])]
     gate3, gate4 = ("gate3", "Changes requested"), ("gate4", "UAT failed")
@@ -628,7 +641,7 @@ def t_round_limit():
         decide(run, "gate1", {"decision": "Request changes", "comment": f"Round {i + 1}: not yet."})
     row = wait_for(run, "failed: analyse")
     check("after 3 rounds" in row["summary"], row["summary"])
-    check(mails(run, "stopped at the analyse stage"), "no failure email")
+    check(mail_waiting(run, "stopped at the analyse stage", 60), "no failure email")
 
 
 def to_gate2(run):
@@ -773,7 +786,7 @@ def t_live_preflight():
         row = wait_for(run, "failed: analyse", timeout=240)
         check("is not installed on test-owner/" in row["summary"], row["summary"])
         check(not row.get("cost_usd"), f"a cost was recorded: {row.get('cost_usd')}")
-        check(mails(run, "stopped at the analyse stage"), "no failure email")
+        check(mail_waiting(run, "stopped at the analyse stage", 60), "no failure email")
     finally:
         delete_client(key)
 
@@ -875,6 +888,7 @@ def t_github():
     check(any(k[0] == "github event ignored" for k in kinds(run)), "ignored event not logged")
     decide(run, "gate4", {"outcome": "Released", "defects": "1", "comment": "One minor defect."})
     to_gate5_and_done(run)
+    check(runner_request(f"{run}-remember-1")["input"]["as_built"]["commit"] == commit, "the as-built spec does not name the merged commit")
     check("dev-b" in run_row(run)["gate3"], "GitHub actor not recorded")
 
 
@@ -934,12 +948,17 @@ def t_cost_limit():
     _, page = decide(go, "budget", {"decision": "Continue", "new_limit": "3", "comment": ""}, expect=400)
     check("must be more than 3.21" in page, "a limit below the amount spent was accepted")
     decide(go, "budget", {"decision": "Continue", "new_limit": "", "comment": ""}, expect=400)
-    decide(go, "budget", {"decision": "Continue", "new_limit": "20", "comment": "Large change; approved by the PM."})
+    decide(go, "budget", {"decision": "Continue", "new_limit": "4", "comment": "Large change; approved by the PM."})
     wait_for(go, "waiting: Gate 3")
-    check(any(k[0] == "cost limit raised" and k[3] == "USD 20.00" for k in kinds(go)), f"not logged: {kinds(go)}")
+    check(any(k[0] == "cost limit raised" and k[3] == "USD 4.00" for k in kinds(go)), f"not logged: {kinds(go)}")
     check(notes_of(f"{go}-review-1")[-1][2] == "Large change; approved by the PM.", "the comment did not reach the agent")
-    check(run_row(go)["cost_limit_usd"] == 20, f"limit in the record: {run_row(go)['cost_limit_usd']}")
-    close(go)
+    check(run_row(go)["cost_limit_usd"] == 4, f"limit in the record: {run_row(go)['cost_limit_usd']}")
+    # the retro takes the run past the limit (USD 4.15): remember calls no agent, so the lessons and the spec are filed all the same
+    decide(go, "gate3", {"outcome": "Merged", "comment": ""})
+    wait_for(go, "waiting: Gate 4")
+    decide(go, "gate4", {"outcome": "Released", "defects": "0", "comment": ""})
+    row = to_gate5_and_done(go)
+    check(row["cost_usd"] == 4.23 and len([k for k in kinds(go) if k[0] == "gate opened" and k[2] == "budget"]) == 1, f"{row['cost_usd']} {kinds(go)}")
     # reached when a person asks for another build after a failed Gate 2: Continue sends that build, still the same round
     to_gate2(gate2)
     decide(gate2, "gate2", {"decision": "Try again", "comment": "Once more."})
@@ -1094,17 +1113,29 @@ except urllib.error.HTTPError as e: print(e.code, e.read().decode())"""
     check(out.startswith("409") and "was stopped in n8n" in out, f"a later stage: {out[:300]}")
 
 
+def lost_run(title, while_waiting=lambda run: None):
+    """An open run whose execution n8n deleted. The check of every 5 minutes also runs by itself: when it comes between the
+    stop and the deletion, it sees a stopped run and closes it, as it should; then another run is made."""
+    for _ in range(3):
+        run = start("sim-pass", title)
+        execution = wait_for(run, "waiting: Gate 1")["execution_id"]
+        while_waiting(run)
+        api("POST", f"/executions/{execution}/stop")
+        api("DELETE", f"/executions/{execution}")
+        time.sleep(15)
+        if run_row(run)["status"] == "waiting: Gate 1":
+            return run
+        wait_for(run, "stopped", timeout=60)
+    raise Fail(f"{title}: the check of every 5 minutes closed three runs before n8n had deleted them")
+
+
 def t_stopped_not():
     """What must stay open: a run started again with n8n's Retry, and a run n8n deleted. The deleted one is closed by an
     admin, with the same single closing email; until then it is in the one daily email."""
-    lost, crashed = start("sim-pass", "Deleted in n8n"), start("sim-pass", "Deleted in n8n, too")
-    for r in (lost, crashed):
-        wait_for(r, "waiting: Gate 1")
+    lost = lost_run("Deleted in n8n", lambda run: check(close_run(run, closed_by="admin@code-automation.test")[1]["state"] == "open",
+                                                        "an admin could close a waiting run"))
+    crashed = lost_run("Deleted in n8n, too")
     _, link = decision_link(lost, "gate1")
-    check(close_run(lost, closed_by="admin@code-automation.test")[1]["state"] == "open", "an admin could close a waiting run")
-    for r in (lost, crashed):
-        stop_in_n8n(r)
-        api("DELETE", f"/executions/{run_row(r)['execution_id']}")
     code, body = close_run(lost)
     check(code == 409 and body["state"] == "lost" and "deleted" in body["message"], f"{code} {body}")
     look_for_stops()
@@ -1610,6 +1641,8 @@ def t_oca_gate1():
         check(not [m for m in client_mails(key) if "OCA repositories changed" in m["Subject"]],
               "the admins were emailed although nothing was added")
         close(run)
+        report = strip(attachment_text(mail_waiting(run, "closed"), f"{run} run report.html"))
+        check("OCA repositories for this run: none." in report and "Every stage used these commits" not in report, "the report speaks of commits of no repository")
         # 2. added
         run = start("sim-pass", "Partner names again [oca]", client=key)
         wait_for(run, "waiting: Gate 1")

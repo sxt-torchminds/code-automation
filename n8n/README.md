@@ -82,12 +82,13 @@ had its full time since it started.
 | | Test runs: the submitter records it on the decision page. Live runs: GitHub reports it (Workflow B); the page stays as a manual fallback |
 | | Live runs: a review with comments on lines of code passes those comments to the build with the review's summary |
 | Gate 3 merged | **Gate 4** (`gate4_enabled`): Released → retro; UAT failed + defects + comment → build with the feedback, on a run branch started again from the merged base branch, then a new pull request (`runner/README.md`, The run branch after a merge) |
-| retro done | **Gate 5**: keep, edit (wording, level: client or project) or reject each lesson, and optionally add one → `remember` with the kept and added ones, or done when there is none |
+| retro done | **Gate 5**: keep, edit (wording, level: client or project) or reject each lesson, and optionally add one → `remember` with the kept and added ones and the as-built spec. No lesson proposed: `remember` at once, without a gate |
+| Gate 5 decided, or no lesson proposed | `remember` files the lessons and the as-built spec in the client's memory repo → done. It runs for the spec alone too, also when Gate 5 expired (the run then ends as expired); a run with neither is done at once |
 | a temporary failure, or no result in time | **Retry** gate: Retry (same input, new attempt) or Stop. At most 2 retries per stage |
 | a permanent failure | run failed |
 | a gate not answered within `gate_expiry_hours` | run expired; at Retry, Cost limit and a failed Gate 2: run failed, with the reason (a reminder is sent first, after `reminder_hours`) |
 | more than `max_rounds` attempts at analyse or build | run failed (retries, answered questions and tries after a failed Gate 2 do not count as rounds) |
-| the run's agent cost has reached its limit (`max_run_cost_usd`) when a stage is due | **Cost limit** gate: Continue with a higher limit for this run (more than already spent) → that stage; Stop → `failed: cost limit` |
+| the run's agent cost has reached its limit (`max_run_cost_usd`) when a stage is due | **Cost limit** gate: Continue with a higher limit for this run (more than already spent) → that stage; Stop → `failed: cost limit`. `remember` calls no agent, so it never waits for money |
 
 **A failed Gate 2.** Nobody can pass a failed check by hand: the only way to the review is a build whose checks all pass.
 The email and the page show every check, the branch, the cost so far and the tries left.
@@ -379,7 +380,9 @@ cost by stage, every decision) and the full report as an attachment: a web page,
 when Google Drive is on. The report holds the run's facts and outcome, lead time and agent time, the files changed and
 the Gate 2 checks, every decision with its comment, the model and effort, attempts, time and cost per stage (from the
 runner's result, `agent`; see `runner/README.md`, "Stages"), the Gate 5 lessons, the review
-findings, the release notes and the as-built spec. `ca_runs` keeps the figures (`cost_usd`, `cost_by_stage`,
+findings, the release notes and the as-built spec. The email and the report also say where the as-built spec is kept in the client's memory
+repository (a link to that commit on a live run), or that it is only in the report. When `remember` fails, the run ends as `failed: remember`: the
+change is finished, and the email says that the lessons and the spec are in the attached report. `ca_runs` keeps the figures (`cost_usd`, `cost_by_stage`,
 `agent_minutes`, `files_changed`) for the metrics. On test runs the costs are sample figures and say so.
 
 ## GitHub events
@@ -513,7 +516,7 @@ Each scenario starts a real run through the Intake API, reads the real emails in
 decision pages, sends GitHub webhook deliveries signed with the app's webhook secret (as GitHub does) and checks the
 record through the n8n API. `python n8n/tests/run_tests_extra.py` (about 55 minutes) covers the rarer paths: a merge that is not
 verified, by all three ways it is learned (record, log, Gate 4 page, admin email), and one that cannot be checked at that moment; who
-gets which email, every expiry, results the simulation cannot give, size limits, a stage waiting in the runner's queue,
+gets which email, every expiry (the as-built spec is filed although nobody answered Gate 5), results the simulation cannot give (among them a retro without a spec, and a memory repository that refuses), size limits, a stage waiting in the runner's queue,
 n8n waking a run too early (below), runs that two versions of the runner worked on, and stopped runs: n8n's Retry, a record from before the version was kept, a stage that had just ended, a runner that does not answer, a mail server that is away, the daily email about lost runs and a refused API key. Run one suite at a time. The runner has its own tests (runner README, Tests).
 
 The agent's Markdown (spec drafts, findings, release notes) is turned into HTML by one file, `n8n/markdown.js`, which
@@ -535,7 +538,7 @@ node n8n/tests/test_markdown.js [file.md ...]
 | `questions_reject` | Questions loop; the answers reach analyse; Gate 1 Request changes needs a comment, reaches analyse as feedback (not a note), the next draft is v2 and the record names v1; closed at Gate 3 |
 | `gate1_reject` | Gate 1 Reject needs a comment; the run closes as `rejected: Gate 1` without building; the page and the email give the reason |
 | `notes` | A note with Approve, Retry, Merged and Released reaches every later stage (build, the retried review, retro, remember), in order, and not the attempt before it; a lesson added at Gate 5 is saved when every proposed one is rejected |
-| `build_loops` | Questions at build; Gate 3 changes requested; Gate 4 UAT failed with a defect count; all lessons rejected; the change requests of Gates 3 and 4 reach every later build and review, and the retro |
+| `build_loops` | Questions at build; Gate 3 changes requested; Gate 4 UAT failed with a defect count; all lessons rejected, and the as-built spec is filed all the same, once and with the last commit; the change requests of Gates 3 and 4 reach every later build and review, and the retro |
 | `round_limit` | A fourth spec round fails the run with the reason |
 | `gate2_fail` | Failing checks open the Gate 2 decision: email and page list them with the branch, cost and tries left; the admins get a copy without links; an answer without a decision is refused. Stop ends the run with the reason, the cost by stage and a run report showing the failed checks. Try again twice, then the run ends by itself; the tries are not rounds and every note reaches the build |
 | `gate2_retry` | Try again: the build continues its session with the failed checks and the note, passes, and the run goes on to review; a later change request is a new round without the old failures |
@@ -545,7 +548,7 @@ node n8n/tests/test_markdown.js [file.md ...]
 | `live_preflight` | Live mode reaches the real runner stages: for a client whose repository the GitHub App cannot reach, analyse stops before Claude is called (nothing spent) and the run fails with the plain reason |
 | `security` | API token required; every bad field reported; forged, other-gate and used links refused; the resume URL alone cannot wake a run; bad answers re-shown; a level other than client or project refused |
 | `github_missed` | Missed deliveries (the merge check of the extra scenario `merge_not_verified` covers unapproved merges): a gate opened moments ago and an open pull request are left alone; a change request found on GitHub (with its line comment) decides Gate 3, recorded as found by the check and logged as caught up; the merge is then found at once with Check GitHub now |
-| `cost_limit` | The limit reached before review opens the Cost limit gate (review not sent); a limit at or below the amount spent, or none, is refused; Continue goes on with the new limit (logged, the comment reaches the agent); Stop ends as `failed: cost limit` with an email; reached when a person asks for another build after a failed Gate 2, Continue sends that build with what failed |
+| `cost_limit` | The limit reached before review opens the Cost limit gate (review not sent); a limit at or below the amount spent, or none, is refused; Continue goes on with the new limit (logged, the comment reaches the agent); Stop ends as `failed: cost limit` with an email; reached when a person asks for another build after a failed Gate 2, Continue sends that build with what failed; past the limit after the retro, the lessons and the spec are still filed |
 | `github` | The Gate 3 page offers no hand-made outcome, and a Merged posted to it anyway is refused while the pull request is open; GitHub's ping answered; unsigned, wrongly signed and malformed deliveries refused (401); events from other repos, other branches, unknown runs and approvals ignored and logged; changes requested (with the review's line comments, simulated) and merge wake the run; a late event is ignored |
 | `stopped` | Stopped at Gate 3: closed by the check with nobody answering; one email, one copy, one report with cost, branch and pull request; no reminder; old links show "no longer waiting"; a run that waits is left alone |
 | `stopped_answer` | The old link opened, and two answers with six checks at the same moment: still one email, one copy, one report |

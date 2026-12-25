@@ -16,4 +16,4 @@ for a run of category `<category>`, the runner reads `playbooks/<category>/syste
 The runner adds the run's facts (`CLAUDE.md` in the run's workspace), the conventions (`rules/`, see
 `adapters/README.md` and `playbooks/README.md`), the answers, the feedback of change requests
 and the notes people wrote at the gates. The `remember` stage needs no agent: the runner writes the lessons kept at
-Gate 5 to the memory repository itself.
+Gate 5 and the as-built spec to the memory repository itself.

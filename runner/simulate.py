@@ -268,7 +268,7 @@ def retro(request, outcome):
             "details": {"simulated": True,
                         "ts_asbuilt": f"# As-built spec: {request.get('project', '')}\n\nModule `{module}` as "
                                       "approved at Gate 1; no deviations.\n\n" + "\n".join(data_model(module)),
-                        "release_notes": f"- New module {module}."}}
+                        "release_notes": f"- New module {module}.", "module": module, "module_version": "20.0.1.0.0"}}
 
 
 def remember(request, outcome):
@@ -276,12 +276,17 @@ def remember(request, outcome):
         return failed("remember", "The memory repo could not be updated: push rejected", retryable=True)
     if outcome == "needs_input":
         return asked("remember")
-    entries = (request.get("input") or {}).get("entries") or []
+    inp = request.get("input") or {}
+    entries, built = inp.get("entries") or [], inp.get("as_built")
+    slug = re.sub(r"[^a-z0-9]+", "-", request.get("project", "").lower()).strip("-")[:60] or "project"
+    spec = f"projects/{slug}/specs/{request['run_id']}.md"
+    lessons = f"{len(entries)} lesson{'s' if len(entries) != 1 else ''}" if entries else ""
+    what = f"{lessons} and the as-built spec" if entries and built else lessons or "The as-built spec was"
     return {"status": "done", "commit": "3a7e3f1" + request["run_id"][-6:].replace("-", "0"),
-            "files_changed": sorted({f"{e.get('level', 'client')}/lessons.md" for e in entries}),
-            "summary": f"{len(entries)} lesson{'s' if len(entries) != 1 else ''} committed to the memory repo "
-                       "(simulated).",
-            "details": {"simulated": True, "entries": len(entries)}}
+            "files_changed": sorted({"client/lessons.md" if e.get("level") != "project" else f"projects/{slug}/lessons.md" for e in entries}
+                                    | ({spec, "projects/specs.md"} if built else set())),
+            "summary": f"{what} committed to the memory repo (simulated).",
+            "details": {"simulated": True, "entries": len(entries), **({"spec": spec} if built else {})}}
 
 
 # What a stage of this size typically costs with Claude, so tests can show the run report and reach the cost limit.

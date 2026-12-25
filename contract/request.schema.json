@@ -33,7 +33,7 @@
       "description": "The client as registered in ca_clients when the run started (later edits do not change a running run). Required for every stage but ping.",
       "properties": {
         "code_repo": { "type": "string", "pattern": "^https://github\\.com/[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}\\.git$", "description": "The client's code repository." },
-        "memory_repo": { "type": "string", "pattern": "^https://github\\.com/[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}\\.git$", "description": "The client's memory repository (lessons kept at Gate 5)." },
+        "memory_repo": { "type": "string", "pattern": "^https://github\\.com/[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}\\.git$", "description": "The client's memory repository (lessons kept at Gate 5, as-built specs)." },
         "system": { "enum": ["odoo"] },
         "version": { "type": "string", "pattern": "^[0-9]{1,2}\\.0$", "description": "e.g. 20.0" },
         "edition": { "enum": ["community", "enterprise"] },
@@ -71,7 +71,7 @@
     },
     "stage": {
       "enum": ["ping", "analyse", "build", "review", "retro", "remember"],
-      "description": "ping is a connection test that does not call Claude. remember commits the lessons kept at Gate 5 to the client's memory repo."
+      "description": "ping is a connection test that does not call Claude. remember commits the lessons kept at Gate 5 and the as-built spec to the client's memory repo."
     },
     "resume_url": {
       "type": "string",
@@ -103,7 +103,7 @@
     },
     "input": {
       "type": "object",
-      "description": "Stage input. answers: the human's answers to the stage's questions. feedback: [{gate, outcome, comment, decided_by}] for work sent back to this stage (Gate 1 Request changes, Gate 3 Changes requested, Gate 4 UAT failed; build also: Gate 2 Try again, whose comment lists the failed checks; review and retro: the Gate 3 and Gate 4 change requests the build got). notes: [{gate, outcome, note, decided_by, at}] what people wrote with an answer that sent nothing back, for every later stage. oca_decisions: [{repo, modules, added, decided_by}] the OCA repositories proposed at analyse and decided at Gate 1 (build, review). resume_session: the session of an earlier stage to continue (build continues analyse). entries: the lessons kept or added at Gate 5 (remember): [{id, statement, level: client or project, evidence, sensitive, edited, added, curator, source_run}]. ping takes {\"delay_seconds\": 0-3600}."
+      "description": "Stage input. answers: the human's answers to the stage's questions. feedback: [{gate, outcome, comment, decided_by}] for work sent back to this stage (Gate 1 Request changes, Gate 3 Changes requested, Gate 4 UAT failed; build also: Gate 2 Try again, whose comment lists the failed checks; review and retro: the Gate 3 and Gate 4 change requests the build got). notes: [{gate, outcome, note, decided_by, at}] what people wrote with an answer that sent nothing back, for every later stage. oca_decisions: [{repo, modules, added, decided_by}] the OCA repositories proposed at analyse and decided at Gate 1 (build, review). resume_session: the session of an earlier stage to continue (build continues analyse). entries: the lessons kept or added at Gate 5 (remember): [{id, statement, level: client or project, evidence, sensitive, edited, added, curator, source_run}]; may be empty when as_built is given. as_built: the run's as-built spec for the client's memory (remember): {text (required), module, module_version, pull_request, commit}. ping takes {\"delay_seconds\": 0-3600}."
     },
     "simulate": {
       "enum": ["done", "needs_input", "failed", "slow"],

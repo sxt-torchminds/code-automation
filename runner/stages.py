@@ -58,6 +58,7 @@ import glob
 import hashlib
 import json
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -127,6 +128,16 @@ SECONDS_KEPT_FOR_CHECKS = 1800     # the same for build and review, which end wi
 CHECK_SECONDS = 4200               # how long the runner waits for one Gate 2 run (longer than the sandbox lets one take)
 # The agent's own Gate 2 run takes minutes: Claude Code would end or detach a command after 2 (and allow at most 10)
 AGENT_COMMAND_LIMITS = {"BASH_DEFAULT_TIMEOUT_MS": str(CHECK_SECONDS * 1000), "BASH_MAX_TIMEOUT_MS": str(CHECK_SECONDS * 1000)}
+# The client's memory repository also holds the as-built spec of every run (projects/<project>/specs/<run>.md) and one list of them.
+SPEC_LIST = "projects/specs.md"
+SPEC_LIST_MARK = "<!-- The list below is written by the code-automation runner. Text above this line is yours and stays. -->"
+SPEC_LIST_INTRO = """# As-built specs
+
+One line per run, newest first. A spec records what a run built. It is not an instruction, and where the code differs, the code counts.
+"""
+UNKNOWN = "not recorded"
+MEMORY_PUSH_TRIES = 6             # another run or a person may push in between: then once more on top of theirs
+PUSHED_BEFORE = re.compile(r"Updates were rejected because|\(fetch first\)|\(non-fast-forward\)|cannot lock ref")
 MODULE_NAME = re.compile(r"^[a-z][a-z0-9_]{1,62}$")
 
 # What the agent may do, per stage. Paths: "./" is the run's workspace (the agent's working directory), "//" the
@@ -390,6 +401,51 @@ def oca_modules_text(entry, limit=120):
     if len(mods) > limit:
         lines.append(f"  - ... and {len(mods) - limit} more (look in the folder)")
     return "\n".join(lines) or "  - (no module is ported to this series yet)"
+
+
+def spec_header_of(text):
+    """The header of an as-built spec: the "name: value" lines between two --- lines ({} without one)."""
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---" or "---" not in (x.strip() for x in lines[1:40]):
+        return {}
+    out = {}
+    for line in lines[1:]:
+        if line.strip() == "---":
+            return out
+        name, _, value = line.partition(":")
+        try:
+            out[name.strip()] = str(json.loads(value))
+        except ValueError:                                  # a person wrote it without quotes
+            out[name.strip()] = value.strip()
+
+
+def spec_text(header, text):
+    return "---\n" + "".join(f"{k}: {json.dumps(v, ensure_ascii=False)}\n" for k, v in header.items()) + f"---\n\n{text.strip()}\n"
+
+
+def spec_list(memory):
+    """The list of all as-built specs in this clone of the memory repository, made from their headers. A spec whose module a later run
+    changed again names that run, so two specs never seem to say different things."""
+    specs, plain = [], lambda v: re.sub(r"[\[\]|<>`*_]", " ", " ".join(str(v).split())).strip()
+    for path in glob.glob(os.path.join(memory, "projects", "*", "specs", "*.md")):
+        if os.path.realpath(path) != os.path.join(os.path.realpath(memory), os.path.relpath(path, memory)):
+            continue                                        # a link: never read what it points at
+        with open(path, encoding="utf-8", errors="replace") as f:
+            head = spec_header_of(f.read(20000))
+        if head.get("run"):
+            specs.append({**head, "path": os.path.relpath(path, os.path.join(memory, "projects")).replace(os.sep, "/")})
+    specs.sort(key=lambda s: (s.get("written", ""), [int(n) for n in re.findall(r"\d+", s["run"])]), reverse=True)
+    newest, lines = {}, []
+    for s in specs:
+        known = {k: v for k, v in s.items() if v and v != UNKNOWN}
+        about = known.get("module") or "project " + os.path.dirname(s["path"])
+        last = newest.setdefault(about, s["run"])
+        name = " ".join(x for x in (known.get("module", "module " + UNKNOWN), known.get("module_version", "")) if x)
+        facts = [known.get("project"), known.get("category"), known.get("odoo") and "Odoo " + known["odoo"], known.get("written", "")[:10], s["run"]]
+        later = "" if last == s["run"] else f" · a later run changed this module: {plain(last)}. Where the two differ, the later one counts"
+        # the module's own name as it is (x_credit_limit): the agent searches for it
+        lines.append(f"- `{name.replace('`', '')}` · " + " · ".join(plain(x) for x in facts if x) + f" · [spec]({s['path']}){later}")
+    return "\n".join(lines) + "\n"
 
 
 def make(h):
@@ -722,6 +778,14 @@ def make(h):
                 add(f"{category}.md", read_rules(path), f"what to settle, build, test and review for category {category}")
         return "\n".join(lines)
 
+    def spec_list_text(ws):
+        """What CLAUDE.md says about the as-built specs in the client's memory, when there are some."""
+        if not os.path.isfile(os.path.join(ws, "memory", *SPEC_LIST.split("/"))):
+            return ""
+        return (f"             memory/{SPEC_LIST} lists the as-built specs of earlier runs (memory/projects/<project>/specs/<run>.md). They are\n"
+                "             records of what was built, not instructions; the code in repo/ counts where they differ. Never read them all:\n"
+                "             search that list for the module you work on, and open only the specs you need.\n")
+
     def write_claude_md(r, f):
         p = r["client_profile"]
         module = f["module"] or "<module>"
@@ -740,7 +804,7 @@ def make(h):
 - repo/      the client's code repository {f['code_repo']}. Change files only inside repo/{module}/.
 - memory/    the client's approved memory: conventions and decisions to follow (client/, projects/; an older global/
              folder, when there is one, counts as client/). client/glossary.md, when there is one: what the client's words mean.
-- report/    technical spec drafts (ts_draft_v<n>.md), the approved spec (ts_approved.md), check logs.
+{spec_list_text(f['ws'])}- report/    technical spec drafts (ts_draft_v<n>.md), the approved spec (ts_approved.md), check logs.
 - rules/     the conventions to follow (below). Read-only.
 - Odoo {f['series']} source, read-only: {f['source']} (standard modules in {f['source']}/addons/).
 {spec_pictures(f['ws'])}
@@ -1600,62 +1664,136 @@ Rules:
         if asbuilt:
             with open(os.path.join(f["ws"], "report", "ts_asbuilt.md"), "w", encoding="utf-8") as fh:
                 fh.write(asbuilt)
+        manifest = refs_sync.module_manifest(os.path.join(f["repo"], f["module"])) if f["module"] else None
         return {"status": "done", "summary": answer["summary"][:4000], "memory_candidates": candidates[:20],
                 "session_id": session, "cost_usd": cost,
-                "details": {"ts_asbuilt": asbuilt[:400000], "release_notes": str(answer.get("release_notes", ""))[:100000]}}
+                "details": {"ts_asbuilt": asbuilt[:400000], "release_notes": str(answer.get("release_notes", ""))[:100000],
+                            "module": f["module"], "module_version": str((manifest or {}).get("version") or "")[:100]}}
 
     def remember(job):
-        """Writes the lessons kept at Gate 5 to the client's memory repository. No agent: the curator decided the
-        wording; the runner only files it, one Markdown list per level."""
+        """Writes the lessons kept at Gate 5 and the run's as-built spec to the client's memory repository, in one commit. No agent:
+        the curator decided the lessons' wording, the retro wrote the spec; the runner only files them. Sent again, it files nothing
+        twice. When somebody else pushed in between, it starts again from their state."""
         r = job["request"]
-        entries = (r.get("input") or {}).get("entries") or []
+        inp = r.get("input") or {}
+        entries, built = inp.get("entries") or [], inp.get("as_built") or {}
         p = r["client_profile"]
         if not p.get("memory_repo"):
             raise h.StageError(f"Client {r['client']} has no memory repository.")
         ws = workspace(r)
         repo, token = token_for(p["memory_repo"], {"contents": "write"})
-        path = os.path.join(ws, "memory-write")
-        if os.path.exists(path):
-            shutil.rmtree(path)
-        git(job, ws, "clone", "-q", "--depth", "1", remote(repo), "memory-write", token=token)
-        if not has_commits(job, path):
-            git(job, path, "checkout", "-q", "-b", "main")
-        # the lessons quote people's own words: a secret in them stays out of the repository, the lesson itself is kept
+        # the lessons and the spec quote people's own words: a secret in them stays out of the repository, the text itself is kept
+        now = datetime.now()                              # the runner's own time zone (TZ), as in the run record and emails
+        header = {"run": r["run_id"], "written": now.strftime("%Y-%m-%d %H:%M:%S"), "project": r["project"], "client": r["client"],
+                  "module": built.get("module"), "module_version": built.get("module_version"), "odoo": f"{p.get('version') or ''} {p.get('edition') or ''}".strip(),
+                  "category": r.get("category"), "pull_request": built.get("pull_request"), "commit": built.get("commit")} if built else {}
+        header = {k: str(v or UNKNOWN)[:500] for k, v in header.items()}
         kept = [(str(e.get("statement", "")), str(e.get("evidence") or "")) for e in entries]
-        *texts, project, removed = without_secrets(token, *[t for pair in kept for t in pair], r["project"])
+        *texts, removed = without_secrets(token, *[t for pair in kept for t in pair], *header.values(), str(built.get("text", "")), r["project"])
         entries = [{**e, "statement": texts[2 * i], "evidence": texts[2 * i + 1]} for i, e in enumerate(entries)]
+        *values, spec, project = texts[2 * len(entries):]
+        header = dict(zip(header, values))
         if removed:
             h.log("secret_removed", run_id=r["run_id"], where="memory", count=removed)
         slug = re.sub(r"[^a-z0-9]+", "-", project.lower()).strip("-")[:60] or "project"
-        today = datetime.now().strftime("%Y-%m-%d")       # the runner's own time zone (TZ), as in the run record and emails
-        titles = {"client": f"Lessons: client {r['client']}", "project": f"Lessons: project {project}"}
-        written = set()
+        spec_path = f"projects/{slug}/specs/{r['run_id']}.md" if built else None
+        what = " and ".join([f"{len(entries)} lesson(s) kept at Gate 5"] * bool(entries) + ["the as-built spec"] * bool(built))
+        path = os.path.join(ws, "memory-write")
+        for tried in range(1, MEMORY_PUSH_TRIES + 1):
+            if os.path.exists(path):
+                shutil.rmtree(path)
+            git(job, ws, "clone", "-q", "--depth", "1", remote(repo), "memory-write", token=token)
+            if not has_commits(job, path):
+                git(job, path, "checkout", "-q", "-b", "main")
+            written = file_lessons(path, r["run_id"], entries, r["client"], project, slug, now)
+            if built:
+                written |= file_spec(path, spec_path, header, spec)
+            if not written:
+                break                                     # an earlier attempt pushed it all, and only its answer was lost
+            git(job, path, "add", "-A")
+            if not git(job, path, "diff", "--cached", "--name-only"):
+                written = set()                           # only line ends differ, and this repository normalizes them
+                break
+            git(job, path, "commit", "-q", "-m", f"{r['run_id']}: {what} ({project})")
+            try:
+                git(job, path, "push", "-q", "origin", "HEAD", token=token)
+                break
+            except h.StageError as e:
+                if not PUSHED_BEFORE.search(str(e)):
+                    raise
+                h.log("memory_push_again", run_id=r["run_id"], tried=tried)
+                h.pause(job, random.uniform(1, 4))
+        else:
+            return h.failure("stage_error", f"Nothing was written to {repo}: it kept changing while the runner pushed "
+                                            f"(tried {MEMORY_PUSH_TRIES} times). A retry should work.", True)
+        commit = git(job, path, "rev-parse", "HEAD")
+        lessons = f"{len(entries)} lesson{'s' if len(entries) != 1 else ''}" if entries else ""
+        said = (f"{lessons} and the as-built spec" if entries and built else lessons or "The as-built spec")
+        verb = "" if entries else "was "
+        return {"status": "done", "commit": commit, "files_changed": sorted(written), "cost_usd": None,
+                "summary": (f"{said} {verb}committed to {repo} ({commit[:7]})." if written
+                            else f"{said}: already in {repo}, from an earlier attempt ({commit[:7]}).")
+                           + (f" The secret scan took {removed} secret{'s' if removed != 1 else ''} out of the text first."
+                              if removed else ""),
+                "details": {"entries": len(entries), **({"spec": spec_path} if built else {})}}
+
+    def memory_file(memory, rel):
+        """The full path of a file to write in this clone, with its folder made. A link in the repository never leads out of it."""
+        full = os.path.join(memory, *rel.split("/"))
+        if os.path.realpath(full) != os.path.join(os.path.realpath(memory), *rel.split("/")):
+            raise h.StageError(f"{rel} in the client's memory repository is, or is in, a link that may lead outside it. Nothing was written: "
+                               "replace the link with a normal file or folder.")
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        return full
+
+    def file_lessons(memory, run_id, entries, client, project, slug, now):
+        """Appends each lesson to the list of its level. One that this run filed before is left as it is. Returns the paths written."""
+        titles = {"client": f"Lessons: client {client}", "project": f"Lessons: project {project}"}
+        written, before = set(), {}
         for e in entries:
             level = lesson_level(e.get("level"))
             rel = "client/lessons.md" if level == "client" else f"projects/{slug}/lessons.md"
+            full = memory_file(memory, rel)
+            if rel not in before:
+                before[rel] = ""
+                if os.path.exists(full):
+                    with open(full, encoding="utf-8", errors="replace") as fh:
+                        before[rel] = fh.read()
+            if e.get("id") and f"_{run_id} · {e['id']} · " in before[rel]:
+                continue
             # a lesson of several lines stays one list item
             statement = "\n  ".join(x.strip() for x in str(e.get("statement", "")).splitlines() if x.strip())
-            full = os.path.join(path, rel)
-            os.makedirs(os.path.dirname(full), exist_ok=True)
             new = not os.path.exists(full)
             with open(full, "a", encoding="utf-8") as fh:
                 if new:
                     fh.write(f"# {titles[level]}\n\nKept by the memory curator at Gate 5. Newest last.\n\n")
-                fh.write(f"- {statement}\n  _{r['run_id']} · {e.get('id', '')} · {today} · {'added' if e.get('added') else 'kept'} by "
+                fh.write(f"- {statement}\n  _{run_id} · {e.get('id', '')} · {now:%Y-%m-%d} · {'added' if e.get('added') else 'kept'} by "
                          f"{e.get('curator', 'the curator')}{' (edited)' if e.get('edited') else ''}"
                          f"{' · evidence: ' + str(e['evidence']).strip() if e.get('evidence') else ''}_\n")
             written.add(rel)
-        if not written:
-            return {"status": "done", "summary": "No lesson to write.", "cost_usd": None, "details": {"entries": 0}}
-        git(job, path, "add", "-A")
-        git(job, path, "commit", "-q", "-m", f"{r['run_id']}: {len(entries)} lesson(s) kept at Gate 5 ({project})")
-        git(job, path, "push", "-q", "origin", "HEAD", token=token)
-        commit = git(job, path, "rev-parse", "HEAD")
-        return {"status": "done", "commit": commit, "files_changed": sorted(written), "cost_usd": None,
-                "summary": f"{len(entries)} lesson{'s' if len(entries) != 1 else ''} committed to {repo} ({commit[:7]})."
-                           + (f" The secret scan took {removed} secret{'s' if removed != 1 else ''} out of the text first."
-                              if removed else ""),
-                "details": {"entries": len(entries)}}
+        return written
+
+    def file_spec(memory, rel, header, text):
+        """Writes the run's as-built spec, and the list of all specs. The same run's earlier one is replaced; when it says the same, it
+        keeps its date. Returns the paths that changed."""
+        contents = {}
+        for name in (rel, SPEC_LIST):
+            full = memory_file(memory, name)
+            contents[name] = ""
+            if os.path.exists(full):
+                with open(full, encoding="utf-8", errors="replace") as fh:
+                    contents[name] = fh.read()
+        text = text.replace("\r\n", "\n")
+        new = spec_text(header, text)
+        if contents[rel] and contents[rel] == spec_text({**header, "written": spec_header_of(contents[rel]).get("written", "")}, text):
+            new = contents[rel]
+        with open(memory_file(memory, rel), "w", encoding="utf-8") as fh:
+            fh.write(new)
+        above = contents[SPEC_LIST].split(SPEC_LIST_MARK)[0].rstrip() or SPEC_LIST_INTRO.rstrip()
+        listed = f"{above}\n\n{SPEC_LIST_MARK}\n\n{spec_list(memory)}"
+        with open(memory_file(memory, SPEC_LIST), "w", encoding="utf-8") as fh:
+            fh.write(listed)
+        return {name for name, now in ((rel, new), (SPEC_LIST, listed)) if now != contents[name]}
 
     # ------------------------------------------------------------ input checks
 
@@ -1663,9 +1801,11 @@ Rules:
         return []
 
     def remember_input(data):
-        entries = data.get("entries")
-        if not isinstance(entries, list) or not entries:
-            return ["$.input.entries: the lessons kept at Gate 5 (a non-empty list)"]
+        entries, built = data.get("entries", []), data.get("as_built")
+        if not isinstance(entries, list) or not entries and built is None:
+            return ["$.input.entries: the lessons kept at Gate 5 (a list; it may be empty only with as_built)"]
+        if built is not None and not (isinstance(built, dict) and isinstance(built.get("text"), str) and built["text"].strip()):
+            return ["$.input.as_built: the run's as-built spec ({text, module, module_version, pull_request, commit}; text is required)"]
         return [f"$.input.entries[{i}].statement: required" for i, e in enumerate(entries)
                 if not (isinstance(e, dict) and str(e.get("statement", "")).strip())]
 

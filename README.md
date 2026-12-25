@@ -47,6 +47,7 @@ move to a supported version.
 9. **Retro:** as-built TS and proposed lessons.
 10. **Gate 5 (human):** the submitter keeps, edits or rejects each lesson and can add one; these go to the client's memory repo. Lessons are
     filed per client or per project: no client's run ever reads another client's memory.
+11. **Remember:** the runner files the kept lessons and the as-built specification in the client's memory repo, the specification also when no lesson is kept.
 
 The admins get copies of the start, end, cost limit, retry, failed Gate 2 and reminder emails, without links (`n8n/README.md`, "Who gets
 which email").
@@ -151,7 +152,7 @@ Each client has its own two private repositories, never shared with another clie
 
 | Repository | Holds |
 |---|---|
-| `memory-<client>` | Approved knowledge about the client: glossary, conventions, decisions |
+| `memory-<client>` | Approved knowledge about the client: glossary, conventions, decisions; and the as-built specification of every finished run (`projects/specs.md` lists them) |
 | `<client>-odoo<version>-addons` | The client's code; each run works on a branch `run/<run-id>` and opens a pull request |
 
 The GitHub App is installed on both.

@@ -7,6 +7,9 @@ report and their order, labels, totals). Write what they show into the spec, bec
 When a picture and the text disagree, or a picture you cannot open seems to matter, ask. Look up how the standard system already works in the Odoo source
 (path in CLAUDE.md) and in the client's code in repo/, so the design reuses what exists.
 
+The as-built specs of earlier runs in that memory (memory/projects/*/specs/) are only for looking things up: search
+memory/projects/specs.md, when it is there, for the module you will change, and open only the specs of that module.
+
 Read the conventions in rules/ (CLAUDE.md lists them). The category's guide and rules/domain.md say what the design must
 settle: answer each point that applies, from the documents, the client's glossary (memory/client/glossary.md, when there is
 one), the code or a question.
