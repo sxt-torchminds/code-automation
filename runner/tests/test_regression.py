@@ -54,6 +54,7 @@ class Rules(unittest.TestCase):
         for text in ("", "- Data removed on purpose: none", "x_old is removed"):
             self.assertEqual(read(text), set())
 
+    @unittest.skipUnless(os.path.isdir(SOURCE), "Odoo's source is not here (scripts/ci.py on GitHub)")
     def test_standard_tests_in_the_source(self):
         there = lambda *item: regression.not_there([SOURCE], item)      # noqa: E731
         self.assertEqual(there("base", "TestPartner", ""), "")

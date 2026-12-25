@@ -1,0 +1,12 @@
+# What the runner's suites need on a plain Ubuntu 24.04 (scripts/ci.py install): the versions of the runner image, whose Python is the same.
+# Every file of these versions for Python 3.12 on Linux x86_64, with its checksum from PyPI.
+cffi==1.16.0 \
+    --hash=sha256:e715596e683d2ce000574bae5d07bd522c781a822866c20495e52520564f0969
+cryptography==41.0.7 \
+    --hash=sha256:43f2552a2378b44869fe8827aa19e69512e3245a219104438692385b0ee119d1 \
+    --hash=sha256:841df4caa01008bad253bce2a6f7b47f86dc9f08df4b433c404def869f590a15
+lxml==5.2.1 \
+    --hash=sha256:59689a75ba8d7ffca577aefd017d08d659d86ad4585ccc73e43edbfc7476781a \
+    --hash=sha256:f0a1bc63a465b6d72569a9bba9f2ef0334c4e03958e043da1920299100bc7c08
+pycparser==2.21 \
+    --hash=sha256:8ee45429555515e1f6b185e78100aea234072576aa43ab53aefcae078162fca9

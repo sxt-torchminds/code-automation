@@ -1,0 +1,44 @@
+# What this checks, and how to run it by hand: README.md, "Automatic checks". The checks themselves are in scripts/ci.py.
+name: n8n workflows
+
+on:
+  push:
+    paths: &paths
+      - "n8n/**"
+      - "contract/**"
+      - "adapters/**.py"
+      - "runner/**.py"
+      - "scripts/**"
+      - ".github/workflows/n8n-workflows.yml"
+      - "!**/README.md"
+  pull_request:
+    paths: *paths
+  workflow_dispatch:
+
+# Reading the code is all it may do. There is no secret in this workflow, and none is needed.
+permissions:
+  contents: read
+
+# A newer push to the same branch cancels the older run
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  workflows:
+    name: The workflows match the script and can be read
+    # Every push also goes to the backup repository: the checks run in the main one only
+    if: ${{ !endsWith(github.repository, '-backup') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      # Actions are fixed to a full commit; the comment is its version. Change both together.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version: "22.24.0"  # as in the runner image
+          package-manager-cache: false
+      - name: Check the n8n workflows
+        run: python3 scripts/ci.py workflows

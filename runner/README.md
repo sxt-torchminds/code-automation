@@ -423,7 +423,8 @@ it received (documents with their checksums, answers, gate feedback, the continu
 n8n sent the right input. Every simulated result carries `details.simulated: true`, "(simulated)" in its summary, and
 a sample `cost_usd`.
 
-**Tests.** All run inside the runner, on any host. Gate 2's rules, the copy a sandbox gets, the agent's Git and the
+**Tests.** GitHub runs those that need no Odoo for every push (`README.md`, Automatic checks; by hand all at once: `scripts/ci.py runner`). Alone, and
+the ones that need Odoo: all run inside the runner, on any host. Gate 2's rules, the copy a sandbox gets, the agent's Git and the
 clone's settings (under a minute):
 
     docker cp runner/tests/test_gate2.py code-automation-runner-1:/tmp/test_gate2.py

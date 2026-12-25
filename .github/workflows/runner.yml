@@ -1,0 +1,43 @@
+# What this checks, and how to run it by hand: README.md, "Automatic checks". The checks themselves are in scripts/ci.py.
+name: Runner and Gate 2
+
+on:
+  push:
+    paths: &paths
+      - "runner/**"
+      - "adapters/**"
+      - "playbooks/**"
+      - "contract/**"
+      - "scripts/ci.py"
+      - "scripts/ci-requirements.txt"
+      - ".github/workflows/runner.yml"
+      - "!**/README.md"
+  pull_request:
+    paths: *paths
+  workflow_dispatch:
+
+# Reading the code is all it may do. There is no secret in this workflow, and none is needed.
+permissions:
+  contents: read
+
+# A newer push to the same branch cancels the older run
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  runner:
+    name: The runner and Gate 2 pass their tests
+    # Every push also goes to the backup repository: the checks run in the main one only
+    if: ${{ !endsWith(github.repository, '-backup') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      # Actions are fixed to a full commit; the comment is its version. Change both together.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned tools
+        run: python3 scripts/ci.py install
+      - name: Run the suites that need no Odoo
+        run: python3 scripts/ci.py runner

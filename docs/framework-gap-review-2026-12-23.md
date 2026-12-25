@@ -40,6 +40,9 @@ runs the standard tests the spec names. J is built and tested on the laptop too:
 agent ran the checks. The first Git tag is `v1.0.0`. M is built and tested on the laptop too: every OCA repository of a client is fixed at one commit. H is built and tested on the laptop: the as-built spec is
 kept in the client's memory. The rest is open.
 
+**Update, 2026-12-26:** I is built and tested on the laptop: a table follows every requirement to its criteria, tests and code. K is built: GitHub runs the
+tests that need no Odoo and no secret for every push and pull request.
+
 ## 1. The order I recommend
 
 | Step | What | Size | Why here |
@@ -185,6 +188,10 @@ mention requirement IDs. Add the table to the spec draft (FS-xx to AC-n) and com
 
 The test suites are good, but are started by hand. Add GitHub Actions for the parts that need no secrets: the Gate 2 script's own tests,
 the GitHub App tests, the Markdown test, and "the generated workflows match `build_workflows.py`".
+- **Fixed 2026-12-26** (`README.md`, Automatic checks): two GitHub Actions workflows run `scripts/ci.py` for every push and pull request: all runner suites that need
+  no Odoo, 17 of the 60 stage tests (with the check that the categories agree everywhere), the generated workflows and their expressions. The same
+  command runs on a laptop. Not covered: whatever needs Odoo, n8n or the real Claude, and the lint on Odoo 16.0's older Python. A red check cannot block a
+  merge on GitHub Free with private repositories.
 
 ### L. Check before go-live: the Claude credential
 

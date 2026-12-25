@@ -1567,7 +1567,7 @@ class Stages(unittest.TestCase):
         the playbook name the same ones. The agent's suggestion reaches n8n; one that does not exist never does."""
         with open(os.path.join(os.environ["CONTRACT_DIR"], "request.schema.json"), encoding="utf-8") as fh:
             contract = json.load(fh)["properties"]["category"]["enum"]
-        self.assertEqual([*stages.CATEGORIES, "auto"], contract)
+        self.assertEqual([*stages.CATEGORIES, "auto"], contract, "runner/stages.py (CATEGORIES) and contract/request.schema.json do not name the same categories")
         for category in ("enhancement", "report", "form"):
             self.assertIn(category, stages.CATEGORIES)
         self.assertEqual(stages.SCHEMAS["analyse"]["properties"]["category"]["properties"]["value"]["enum"], list(stages.CATEGORIES))
@@ -1576,8 +1576,8 @@ class Stages(unittest.TestCase):
         real = os.path.join(RUNNER, "playbooks")
         real = real if os.path.isdir(real) else os.path.join(os.path.dirname(RUNNER), "playbooks")
         for category in stages.CATEGORIES:
-            self.assertIn(f"**{category}**", prompt, "the agent is told what the category means")
-            self.assertTrue(os.path.isfile(os.path.join(real, category, "guide.md")), category)
+            self.assertIn(f"**{category}**", prompt, "runner/prompts/analyse.md does not tell the agent what this category means")
+            self.assertTrue(os.path.isfile(os.path.join(real, category, "guide.md")), f"playbooks/{category}/guide.md is missing")
         for n, (asked, answered, expected) in enumerate((("auto", "form", "form"), ("report", "form", "form"),
                                                          ("form", "workflow", "form"), ("auto", "workflow", "enhancement"))):
             with self.subTest(asked=asked, answered=answered):
