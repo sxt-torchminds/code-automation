@@ -23,7 +23,7 @@ The same design is generated in two layouts, which can run side by side on one n
 | | `split` (standard) | `single` (for comparison) |
 |---|---|---|
 | Workflows | the six above | **CA – all-in-one**: the same six parts as labelled sections of one canvas (about 300 nodes) |
-| Web addresses | `/form/ca-new-run`, `/form/ca-add-client`, `/form/ca-client-oca`, `/form/ca-close-run`, `/webhook/ca/...` | `/form/ca-all-new-run`, `/form/ca-all-add-client`, `/form/ca-all-client-oca`, `/form/ca-all-close-run`, `/webhook/ca-all/...` |
+| Web addresses | `/form/ca-new-run`, `/form/ca-add-client`, `/form/ca-client-oca`, `/form/ca-update-oca`, `/form/ca-close-run`, `/webhook/ca/...` | `/form/ca-all-new-run`, `/form/ca-all-add-client`, `/form/ca-all-client-oca`, `/form/ca-all-update-oca`, `/form/ca-all-close-run`, `/webhook/ca-all/...` |
 | Error alert | a separate workflow, so it still works when a run workflow is broken | an Error Trigger inside the same workflow (n8n runs it when that workflow fails) |
 | Releasing a change | per part: a new reminder text does not touch running runs | everything at once, so not while any run waits at a gate |
 | Execution list | one kind of execution per list | runs, page views, GitHub events, clients added and the 15-minute checks in one list |
@@ -160,8 +160,9 @@ The person who submits a run decides everything about it. The admins (`admin_ema
 | `ca_runs` | run | at every step (the row is recomputed from the run's history) |
 | `ca_run_events` | event: run started, stage sent, stage result, gate opened, gate decided, gate expired, reminder sent, cost limit raised, document saved / not saved (Google Drive), GitHub event ignored / caught up / check failed, run finished | appended, never changed |
 | `ca_memory_decisions` | lesson decided at Gate 5: kept / kept, edited / rejected / added (the submitter's own, `OWN1`), original and final wording, levels, curator | appended |
+| `ca_client_events` | change to one of a client's OCA repositories: added, removed, commit fixed (for the first time), updated; old and new commit, who, when, the run (Gate 1) | appended, never changed |
 | `ca_settings` | the one settings row | by people |
-| `ca_clients` | client: short name, name, code repo, memory repo, default branch, Odoo version and edition, OCA repositories (`oca_repos`, comma-separated), active, who added or changed it and when | by CA – clients, and by CA – code run when Gate 1 adds an OCA repository; by people for small edits |
+| `ca_clients` | client: short name, name, code repo, memory repo, default branch, Odoo version and edition, OCA repositories (`oca_repos`, comma-separated, each with its commit), active, who added or changed it and when | by CA – clients, and by CA – code run when Gate 1 adds an OCA repository; by people for small edits |
 
 `ca_runs` holds the status, stage, rounds, one column per gate (every decision, oldest first, with who, when and the
 comment, and at Gate 1 the draft version it judged), the Gate 2 checks (of the final commit, with the reviewer's fixes), branch, commit, pull request, files changed, the client's OCA repositories and the OCA modules the change depends on (`oca_repos`, `oca_dependencies`), agent session, cost (total, per stage, the run's limit), agent minutes, the open gate, the run's Google Drive folder, and links to the n8n
@@ -286,7 +287,8 @@ and 16.0: `ODOO_VERSIONS` in `build_workflows.py`), Community or Enterprise; the
 reason. The page then says "Client added" or lists every problem. For an Enterprise client the *Client added* email
 also says whether Odoo Enterprise is available to the checks (it needs a read-only token on the runner,
 `secrets/odoo-enterprise/token`); without it the client's runs are checked with Community only. The **Change OCA
-repositories** form (`/form/ca-client-oca`, same people) replaces a client's OCA list.
+repositories** form (`/form/ca-client-oca`, same people) replaces a client's OCA list, and the **Update OCA versions** form (`/form/ca-update-oca`, same people)
+moves its repositories to other commits.
 
 **Systems:** `POST <n8n>/webhook/ca/clients` with header `X-CA-Admin-Token` (value in `secrets/ca_admin_token`):
 
@@ -305,10 +307,17 @@ repositories** form (`/form/ca-client-oca`, same people) replaces a client's OCA
 | `502` / `503` | GitHub could not be asked (unreachable), or the GitHub App is not set up on the runner yet |
 
 `"oca_repos"` (optional) is a list or comma-separated text of OCA repositories, by name
-(`partner-contact`), `OCA/partner-contact` or GitHub address. `{"action": "set_oca", "client": "acme", "oca_repos":
+(`partner-contact`), `OCA/partner-contact` or GitHub address, each alone (fixed at its current commit) or with the commit production
+runs (`partner-contact@<40 characters>`). `{"action": "set_oca", "client": "acme", "oca_repos":
 "partner-contact, server-ux"}` replaces the list (`200`; an empty list removes them all). Each repository is checked on
 GitHub before it is saved (it exists under OCA and has a branch for the client's Odoo version; `422` with the reason
-otherwise), that version's OCA library fetches it at once, and the admins get an email with the list before and after.
+otherwise), that version's OCA library fetches it at once, and the admins get an email with the list before and after. The commit of a
+repository the client has already does not change this way (`400` when another one is typed).
+
+`{"action": "update_oca", "client": "acme", "oca_repos": "partner-contact@<40 characters>, server-ux"}` moves these repositories to the
+commit given, or to the current one; without `oca_repos`, every repository of the client to its current one. `200` with
+`oca_changes` (`[{repo, commit_before, commit_after}]`), `400` a repository the client does not have or a commit that is not a full one,
+`409` nothing would change, `422` the commit is not on the branch of the client's Odoo version.
 
 `{"action": "deactivate", "client": "acme"}` takes a client off the intake form and refuses new runs for it (`200`);
 runs already started go on, and its history stays. Small edits (name, default branch, version) can be made in the table;
@@ -327,9 +336,21 @@ GitHub App replaces their tokens, so revoke those once the app is installed).
 How OCA modules fit in is described in the root README ("OCA modules"); the runner side in `runner/README.md` ("OCA").
 In n8n:
 
+- **Fixed commits.** `ca_clients.oca_repos` names each repository with its commit: `partner-contact@<40 characters>, server-ux@...`.
+
+  | When | Which commit |
+  |---|---|
+  | A repository is added (Add a client, Change OCA repositories, `set_oca`) | The one typed with it (`partner-contact@<full commit>`), or the current one. A repository the client has already keeps its commit |
+  | Gate 1 adds a proposed one | The one the page showed, for this run and the client |
+  | **Update OCA versions** form (admins; API action `update_oca`) | The one typed, or the current one; empty: every repository to its current one. The only way to move a commit |
+  | Weekly sync | Never moves one. A client from before commits were fixed gets its first one here, and the admins an email |
+
+  A short, unknown or wrong commit (another branch, a fork) is refused with the reason and nothing is saved. Every change is one
+  row in `ca_client_events` (who, when, old and new commit) and an email to the admins with a link that compares the two on GitHub.
 - **The client's list travels with the run.** At intake the client's `oca_repos` go into the run's profile, which
   every stage request carries (`client_profile.oca_repos`, only when the client has some: a client without OCA sends
-  exactly the same request as before). The run's record keeps the list (`ca_runs.oca_repos`).
+  exactly the same request as before). The run keeps the commits it started with, also when an admin updates the client meanwhile.
+  The run's record keeps the list (`ca_runs.oca_repos`); for names without a commit, with the ones the runner fixed at analyse.
 - **Gate 1.** The page shows the client's OCA repositories with the commits the agent read, and any repository the
   agent proposes, with the modules, why, the fallback if it is not added, and whether the runner found it for the
   client's Odoo version.
@@ -344,11 +365,11 @@ In n8n:
   (`ca_runs.oca_dependencies`); the run report also lists the client's repositories and the Gate 1 proposals.
 - **Weekly sync.** CA – scheduler, every Monday at 03:00, asks the runner to update the library once per Odoo version in
   use (20.0 always), each time with the repositories of the active clients on that version (`POST /refs/sync` with
-  `version`; `prune`: problems of repositories no client uses are forgotten; `enterprise: true` when the version has
+  `version`; `prune`: problems of repositories no client uses are forgotten, and copies of commits that no active client and no open run uses are removed; `enterprise: true` when the version has
   Enterprise clients). It emails the admins once, with a section per version ("[OCA library] Repositories need
   attention"), only when a repository could not be synced, an OCA module needs a Python package the image lacks, or a
   configured Odoo Enterprise could not be updated. Run it now: `POST <n8n>/webhook/ca/admin/oca-sync` with `X-CA-Token`
-  (`{"simulate": true}` in tests).
+  (`{"simulate": true}` in tests; it then fixes missing commits only for the clients in `fix_clients`).
 
 ## Run report
 
@@ -535,6 +556,7 @@ node n8n/tests/test_markdown.js [file.md ...]
 | `priority` | With the runner busy, a high-priority stage that arrived later starts before a waiting low-priority one |
 | `expiry` | An unanswered gate: the link says expired and the run closes as expired |
 | `oca_client` | A client's OCA list: bad names and OCA on another Odoo version refused (400); a repository with no branch for the client's version refused with the reason (422) and nothing saved; names cleaned (`OCA/x`, GitHub address, duplicates); saved, in the confirmation email with each check; in every stage request and the run's record; Gate 1 lists it and asks nothing; Gate 3 and the run report list the OCA dependencies; `set_oca` changes it (checked, emailed before and after), refuses an unported one, 404 for an unknown client, empties it, after which runs send no OCA list |
+| `oca_versions` | The commits of a client's OCA repositories: a typed commit is saved; short, unknown and contradicting ones are refused with the reason (400, 422, 409) and nothing is saved; `set_oca` never moves one; `update_oca` moves one or all, with the log, the email and the answer naming old and new; a run keeps the commits it started with, in every stage, its record and its report, also when the client is updated meanwhile; a client without commits: its run uses the ones fixed at analyse, the weekly sync fixes the client once, logged and emailed, and never moves a commit that is there |
 | `oca_gate1` | The agent proposes OCA repositories: Gate 1 shows them, only the one found for the client's version can be added, Approve without the choice is refused; *Do not add* reaches build as a decision, leaves the client unchanged, is logged and emails no one; *Add to the client* saves it to the client (named after the run), emails the admins (before and after, who decided), reaches build and review, is logged and in the run report; the next run starts with it and is not asked again |
 | `oca_sync` | The weekly OCA sync run now: one sync per Odoo version in use, with that version's clients' repositories, in one email with a section per version; a repository a client uses that cannot be synced is emailed to the admins with the reason; nothing to report sends nothing; the webhook needs its token |
 | `odoo16` | An Odoo 16.0 Enterprise client: OCA checked on the 16.0 branch (unported refused with the 16.0 reason), the *Client added* email shows 16.0 and whether Enterprise is available to the checks, runs reach the runner as 16.0 Enterprise with the OCA list, Gate 1 shows the client's OCA and a proposal checked for 16.0, `set_oca` checks on 16.0 |

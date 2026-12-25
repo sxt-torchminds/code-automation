@@ -15,7 +15,7 @@ n8n calls it over HTTP inside Docker (`http://runner:8000`); no port is publishe
 | `agent_checks.py` | How often the agent ran the full Gate 2 checks in a build, as the sandbox counted it (below) |
 | `git_guard.py` | The image's `git` command: refuses the options that would let the agent's read-only Git commands write a file or read outside the repository, then starts the real Git |
 | `secret_scan.py`, `secret-scan.toml` | The secret scan before anything goes to GitHub, and its rules (below) |
-| `refs_sync.py` | The shared library (service `oca-sync`): clones and updates OCA repositories per Odoo version, and Odoo Enterprise when a token is given, into the `refs` volume |
+| `refs_sync.py` | The shared library (service `oca-sync`): clones and updates OCA repositories per Odoo version, keeps a copy of every fixed commit, and Odoo Enterprise when a token is given, into the `refs` volume |
 | `simulate.py` | Sample results for test runs (request field `simulate`): no AI, no repository, no cost |
 
 ## Endpoints
@@ -27,9 +27,9 @@ n8n calls it over HTTP inside Docker (`http://runner:8000`); no port is publishe
 | `POST /stage` | yes | Starts a stage job (`contract/request.schema.json`). Answers `202` at once |
 | `GET /jobs/<request_id>` | yes | State and result of one job, for troubleshooting |
 | `POST /runs/<run_id>/stop` | yes | Stops a run for good: its queued stages never start, its running stage ends with everything it started (Claude, git, the Gate 2 check), and every later stage is refused (`409`). Waits up to 30 s for the stage to end. `200 {run_id, stopped_at, working, jobs}`: which stages were at work, and per job state, cost (`cost_complete: false` when the cost of a cut-off call is unknown), branch and pull request. Safe to repeat. `400` bad ID; `500` the stop could not be saved. Used by CA – scheduler |
-| `POST /clients/check` | yes | `{code_repo, memory_repo, default_branch, oca_repos?, version?, edition?}`: can the app reach both repos with the permissions runs need, is the branch there, does each OCA repository exist with a branch for the client's version (default `20.0`)? For an Enterprise client also `enterprise: {present, commit, problem}` (information, never a refusal). `200 {ok, problems, …, oca_repos}`; `503` when the app is not set up. Used by CA – clients |
-| `POST /refs/check` | yes | `{repos, version?, simulate?}`: does each OCA repository exist on GitHub with a branch for that Odoo version (default `20.0`; `400` for one the runner does not support)? `200 {ok, problems, repos}`. Used by CA – clients (Change OCA repositories) |
-| `POST /refs/sync` | yes | `{repos, version?, all?, wait?, prune?, enterprise?, simulate?}`: that version's OCA library (default `20.0`) fetches or updates these repositories, and with `enterprise: true` that version's Odoo Enterprise (`all`: and every one it holds; `prune`: the list is complete, forget problems of others). `wait: false` answers `202` at once. `200` the report `{synced: {repo: {commit, changed, modules}}, problems: {repo: reason}, python_packages}`; `503` when the library service cannot be reached. Used by CA – clients, CA – code run (Gate 1) and CA – scheduler (weekly) |
+| `POST /clients/check` | yes | `{code_repo, memory_repo, default_branch, oca_repos?, version?, edition?}`: can the app reach both repos with the permissions runs need, is the branch there, does each OCA repository exist with a branch for the client's version (default `20.0`), and any commit named with it on that branch? For an Enterprise client also `enterprise: {present, commit, problem}` (information, never a refusal). `200 {ok, problems, …, oca_repos}`; `503` when the app is not set up. Used by CA – clients |
+| `POST /refs/check` | yes | `{repos, version?, simulate?}`: does each OCA repository exist on GitHub with a branch for that Odoo version (default `20.0`; `400` for one the runner does not support), and is the commit named with it (`partner-contact@<commit>`) on that branch? Each answer has `commit` (the one named, or the current one) and `latest`. `200 {ok, problems, repos}`. Used by CA – clients (Change OCA repositories) |
+| `POST /refs/sync` | yes | `{repos, version?, all?, wait?, prune?, enterprise?, simulate?}`: that version's OCA library (default `20.0`) fetches or updates these repositories, makes a copy of each commit named with one (`partner-contact@<commit>`, several per repository allowed), and with `enterprise: true` that version's Odoo Enterprise (`all`: and every one it holds; `prune`: the list is complete, forget problems of others and remove the fixed copies nobody uses). `wait: false` answers `202` at once. `200` the report `{synced: {repo: {commit, changed, modules}}, problems: {repo: reason}, python_packages}`; `503` when the library service cannot be reached. Used by CA – clients, CA – code run (Gate 1) and CA – scheduler (weekly) |
 | `POST /refs/status` | yes | `{repos?, version?}`: what that version's library holds, and its Enterprise copy (commit and module count per repository, what is missing, Python packages not installed) |
 | `POST /github/verify` | yes | `{signature, body_base64}`: was this webhook delivery signed with the app's webhook secret? `200 {valid}`. Used by CA – GitHub events |
 | `POST /github/pr-status` | yes | `{repo, pull_number, branch, since, commit?, base?, simulate?}`: the pull request now (open, merged, closed; who) and the latest change request submitted after `since` with its line comments; for a merged one also `merge_check: {ok, problems, approved_by, commit, expected}`: approved in a review by a person, on the commit that was merged, which is `commit` (the last one Gate 2 checked), into `base`, with no change request left open. Refused (`409`) when the pull request is not on the run branch. Used by CA – GitHub events (every merge, and the missed-event check) and CA – decision (Check GitHub now) |
@@ -346,9 +346,24 @@ stage needs a repository it does not hold yet, and weekly from CA – scheduler.
 (network `refs-sync`); it holds no secret. `OCA_REFERENCE_REPOS` (`.env`) adds repositories every agent may look up by
 module name, to propose at Gate 1; never a dependency unless the client runs them.
 
+*Fixed commits.* That copy moves with every sync, so nothing is built on it. A client's list names each repository with the commit
+the client runs (`partner-contact@<40 characters>`), and the library holds a copy of exactly that commit at
+`/refs/oca-<version>/pinned/<repo>/<commit>/` (2 to 30 MB, without Git data; `<commit>.json` next to it lists its modules):
+
+- **Every stage of a run uses the same commits.** What the agent reads, what `CLAUDE.md` lists, what Gate 2 installs, the pull
+  request, the record and the report all name them. Two clients may run different commits of one repository at the same time.
+- **A name without a commit** (a client or a run from before commits were fixed) is fixed at the run's first stage, at the
+  commit the library has then. It is kept in the run's `run.json` (`oca_pins`) and reported by analyse (`details.oca.repos`).
+- **Never another commit instead.** A copy that is missing is fetched before the stage starts. A commit that is wrong or that
+  GitHub no longer serves stops the stage with the reason, before Claude is called. It must be on the repository's branch for the
+  Odoo version: GitHub also hands out commits of other branches and of anyone's fork. The branch's history decides (about 1 MB, 2 seconds).
+- **Clean-up.** The weekly sync removes the copies that no active client, no open run and no run with a workspace here uses. It
+  never waits long: while a Gate 2 check reads the library, nothing is removed until the next week. A copy needed again is fetched again.
+- **Not fixed to a commit:** Odoo itself and Odoo Enterprise (the image, or the latest commit of the branch).
+
 For each stage the runner takes the client's OCA repositories from `client_profile.oca_repos` (none: everything is as
-before), fetches any the library does not hold (a repository that cannot be fetched fails the stage with the reason,
-before Claude is called), and then:
+before), at their fixed commits, fetches any copy the library does not hold (one that cannot be fetched fails the stage with
+the reason, before Claude is called), and then:
 
 - gives the agent Read, Glob and Grep on exactly those folders (`--add-dir` per repository; never the whole library);
 - lists them in `CLAUDE.md` with their commit and ported modules, with the rule "depend only on these";
@@ -363,11 +378,11 @@ standard Odoo, then the client's repository, then the client's OCA repositories.
 with what to do, for example "partner_firstname is in OCA repository partner-contact, which is not one of this
 client's OCA repositories (none). Do not depend on it: build what is needed inside x_module, or propose
 partner-contact at Gate 1". A module marked not installable, or one needing a Python package the image lacks, fails
-the same way. For an Enterprise client without the Enterprise source, the message says the module may be an Odoo
+the same way. A module that only a later commit of a client's repository has fails too, and the message says so. For an Enterprise client without the Enterprise source, the message says the module may be an Odoo
 Enterprise module, which the checks cannot install (they have Odoo Community only), and `CLAUDE.md` tells the agent so
 before it designs anything: an Enterprise need becomes an open point at Gate 1. Only the OCA repositories the module needs go on the addons path; coverage and "no change outside the
 module" still judge only the client's module. The self-test's `oca_refs` lists the synced repositories with their
-commits and anything missing.
+commits, the fixed commits held (`fixed_commits`) and anything missing.
 
 **Simulation.** A request with `"simulate": "done" | "needs_input" | "failed" | "slow"` gets a realistic sample result
 of that kind after 2 seconds (`slow`: a `done` result after 135 seconds, to test n8n's wait limit), through the same
@@ -407,6 +422,11 @@ Stopping a run, with real processes and the runner's own web service, in a throw
 the steps of a real stage and to a Gate 2 check is in the stages' tests (`StopRun`, `Sandbox.test_a_check_nobody_waits_for_is_ended`):
 
     docker run --rm --init --network none --entrypoint python3 -e RUNNER_DIR=/runner -v "$PWD/runner/tests:/t:ro" code-automation/runner:dev /t/test_stop.py
+
+The fixed commits of OCA repositories: the library, the clean-up and the runner's `/refs` endpoints, with local git repositories in place of
+GitHub, in a throwaway container (seconds). What a run does with them is in the stages' tests (`Stages.test_7_oca_client`, `7a`, `7b`):
+
+    docker run --rm --init --network none --entrypoint python3 -e RUNNER_DIR=/runner -v "$PWD/runner/tests:/t:ro" code-automation/runner:dev /t/test_oca_pins.py
 
 What the run record says (which code ran, the agent's checks), in a throwaway container (seconds):
 

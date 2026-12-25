@@ -37,7 +37,7 @@ and confirmed at Gate 1, and the agent gets its guide (`playbooks/README.md`, Th
 
 **Update, 2026-12-25:** G is built and tested on the laptop: Gate 2 upgrades main's version with data in it, tests the client's dependent modules, and
 runs the standard tests the spec names. J is built and tested on the laptop too: the run record names the code that worked on a run and how often the
-agent ran the checks. The first Git tag is still to be made. The rest is open.
+agent ran the checks. The first Git tag is `v1.0.0`. M is built and tested on the laptop too: every OCA repository of a client is fixed at one commit. The rest is open.
 
 ## 1. The order I recommend
 
@@ -187,6 +187,11 @@ the GitHub App tests, the Markdown test, and "the generated workflows match `bui
 
 `docs/oca-version-gaps.md` describes it: the library can move between analyse and build, and may differ from production. The solution
 there (a fixed commit per client repository) is right. Do it before the first client with OCA modules.
+- **Fixed 2026-12-25** (`runner/README.md`, Fixed commits): every OCA repository of a client is fixed at a commit, the current one or production's. Every
+  stage of a run reads, installs and names it. Only the admin action "Update OCA versions" moves it, logged and emailed. *Tried* with real OCA
+  repositories on GitHub. A client without commits gets them at the next weekly sync; its runs are fixed at analyse until then. Not
+  covered: Odoo itself and Odoo Enterprise are not fixed to a commit, the commits are not read from the client's own repository, and Python
+  packages (problem 3) are still only reported. Not yet seen with the real Claude.
 
 **Minor points to know:** answered questions do not count as rounds, so only the cost limit ends an endless question loop. The cost limit is
 USD 350, while the two live runs cost about USD 2 each, so it will not notice a run that costs fifty times the usual.
@@ -235,7 +240,7 @@ USD 350, while the two live runs cost about USD 2 each, so it will not notice a 
 | Deploy and as-built | Partial | Partial | Release notes exist; the spec is not committed (H) |
 | Category playbooks | Gap | Teammates | Connection needed (F) |
 | Knowledge graph | Gap | Teammates | Connection needed (F) |
-| Odoo source, OCA, version rules | Met | Met | OCA commits not fixed (M) |
+| Odoo source, OCA, version rules | Met | Met | OCA commits fixed since 2026-12-25 (M) |
 | Odoo documentation | Partial | Partial | Optional |
 | Memory | Met | Met | |
 | Security | Beyond | Partial | Strong design, except A |

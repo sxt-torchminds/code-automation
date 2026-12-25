@@ -41,8 +41,8 @@
           "type": "array",
           "maxItems": 50,
           "uniqueItems": true,
-          "items": { "type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,99}$" },
-          "description": "Optional. The OCA repositories the client runs in production (names, e.g. partner-contact), plus any approved at Gate 1 in this run. The agent may read only these in the shared OCA library and depend only on their modules; Gate 2 installs them. Absent or empty: no OCA, exactly as before."
+          "items": { "type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,99}(@[0-9a-f]{40})?$" },
+          "description": "Optional. The OCA repositories the client runs in production, plus any approved at Gate 1 in this run, each with the commit it is fixed at: partner-contact@<40 characters>. The agent may read only these in the shared OCA library and depend only on their modules; Gate 2 installs them, at exactly that commit in every stage. A name without a commit is allowed: the runner fixes it at the library's commit at the run's first stage, and analyse reports it (details.oca.repos). Absent or empty: no OCA, exactly as before."
         }
       }
     },

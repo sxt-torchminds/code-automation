@@ -61,15 +61,21 @@ Every step is recorded in n8n data tables (`ca_runs`, `ca_run_events`, `ca_memor
   `/refs/oca-<version>/<repo>/` (Docker volume `refs`), with `manifest.json` naming the commit of each. The `oca-sync` service is the only one that
   writes it: at start-up, when a client or a Gate 1 decision needs a new repository, and every Monday (CA – scheduler).
   Python packages that OCA modules need are reported, never installed.
-- **Dependency (install).** Each client lists the OCA repositories it runs in production (`oca_repos` in `ca_clients`).
+- **Dependency (install).** Each client lists the OCA repositories it runs in production, each fixed at one commit
+  (`oca_repos` in `ca_clients`). Every run reads, installs and tests exactly these commits, so a change is tested against what
+  the client runs, and nothing moves in the middle of a run. The weekly update of the library never moves them.
   The agent may read only those, and the client's modules may depend only on standard Odoo, the client's own repository
   and those OCA modules. Gate 2 installs them with the module and fails any other dependency with a clear message.
 
 **Adding OCA repositories for a client:** on the *Add a client* form, or later with the *Change a client's OCA
-repositories* form (admins; the API action `set_oca`). Each repository is checked on GitHub (it exists under OCA and
-has a branch for the client's Odoo version) before it is saved, and the library fetches it at once. During a run the agent may also propose a
+repositories* form (admins; the API action `set_oca`). A new repository is fixed at its current commit, or at the one production
+runs when you type it: `partner-contact@<full commit>` (`git rev-parse HEAD` in its folder there). Each repository is checked on GitHub (it exists under OCA and
+has a branch for the client's Odoo version, with that commit on it) before it is saved, and the library fetches it at once. During a run the agent may also propose a
 repository the client does not run; the submitter decides at Gate 1 (*Add to the client* or *Do not add*). A client
-without OCA repositories works exactly as before. Details: `runner/README.md` ("OCA") and `n8n/README.md` ("OCA").
+without OCA repositories works exactly as before.
+
+**Moving them to other commits:** only with the *Update a client's OCA versions* form (admins; `update_oca`). Old and new
+commit are logged (`ca_client_events`) and emailed. Update production to the same commits. Details: `runner/README.md` ("OCA") and `n8n/README.md` ("OCA").
 
 ## Repository layout
 

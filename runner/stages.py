@@ -18,7 +18,10 @@ run lives in its workspace, so a gate can pause the run for days and the next st
 
 OCA (refs_sync.py): the shared, read-only OCA library is /refs/oca-<series>/<repo>/. The agent may read only the
 repositories the client runs in production (client_profile.oca_repos), and only those may be dependencies (Gate 2
-checks it). A missing one is fetched before the stage starts. A useful module from another OCA repository is proposed
+checks it). Each is fixed at one commit, the client's: every stage of a run reads and installs the library's copy of that
+commit (pinned/<repo>/<commit>/). A repository the request names without a commit (a client of before commits were fixed) is
+fixed at the run's first stage, at the commit the library has then (run.json, oca_pins). A missing copy is fetched before
+the stage starts; another commit is never taken instead. A useful module from another OCA repository is proposed
 at analyse (oca_proposals), checked by the runner, and decided by the approver at Gate 1.
 
 Who does what:
@@ -59,6 +62,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import urllib.parse
 import zipfile
@@ -111,6 +115,9 @@ def enterprise_addons(series=None):
     """One series' Odoo Enterprise modules, e.g. /refs/enterprise-16.0/enterprise (there only when configured)."""
     return os.path.join(refs_sync.enterprise_library(series or ODOO_SERIES, REFS_ROOT), "enterprise")
 MAX_OCA_PROPOSALS = 5
+# Held while a run writes down its fixed commits and looks for their copies, and while the clean-up decides which copies
+# are in use (app.py): so no copy disappears between the two.
+OCA_PINS_LOCK = threading.Lock()
 # Pictures in a Word document (screenshots, mock-ups): the formats the agent can open, and how much is unpacked.
 PICTURES_READABLE = (".png", ".jpg", ".jpeg", ".gif", ".webp")
 MAX_PICTURES, MAX_PICTURE_BYTES, MAX_PICTURES_BYTES = 200, 20_000_000, 100_000_000     # per document
@@ -127,9 +134,9 @@ MODULE_NAME = re.compile(r"^[a-z][a-z0-9_]{1,62}$")
 # /run/secrets, the GitHub App key, the job store, another run's workspace, or OCA repositories the client does not
 # run); editing stays inside the code repository; the only commands are read-only git and the Gate 2 checks.
 # Everything else is refused without asking (--permission-mode dontAsk).
-def oca_dirs(repos, series=None):
-    """The library folders of the client's OCA repositories (the only OCA code the agent may read)."""
-    return [os.path.join(oca_library_path(series), r) for r in repos]
+def oca_dirs(commits, series=None):
+    """The library folders of the client's OCA repositories, {repository: commit}: the only OCA code the agent may read."""
+    return [refs_sync.pin_path(oca_library_path(series), r, c) for r, c in commits.items()]
 
 
 def tools(stage, folders=(), ws="", only=()):
@@ -370,9 +377,9 @@ class OcaUnavailable(Exception):
 
 
 def client_oca(profile):
-    """The client's OCA repositories from the request (client_profile.oca_repos), as clean names."""
+    """The client's OCA repositories from the request (client_profile.oca_repos): {repository: fixed commit, or ''}."""
     try:
-        return refs_sync.repo_list(profile.get("oca_repos") or [])
+        return refs_sync.client_entries(profile.get("oca_repos") or [])
     except ValueError as e:
         raise OcaUnavailable(f"The client's OCA list is wrong: {e}.", False)
 
@@ -524,29 +531,30 @@ def make(h):
         os.makedirs(mem_path, exist_ok=True)
         spec_markdown(job, ws)
         oca = client_oca(p)
-        library = oca_library(job, oca, series)
+        library = oca_library(job, ws, oca, series)
+        commits = {name: entry["commit"] for name, entry in library.items()}
         edition = "enterprise" if str(p.get("edition") or "").lower() == "enterprise" else "community"
         ent = enterprise_copy(job, series, edition)
         with open(os.path.join(ws, "oca.json.tmp"), "w", encoding="utf-8") as fh:     # for the Gate 2 checks
-            json.dump({"series": series, "library": oca_library_path(series), "repos": oca, "edition": edition,
-                       "enterprise": ent["path"]}, fh)
+            json.dump({"series": series, "library": oca_library_path(series), "repos": list(oca),
+                       **({"commits": commits} if commits else {}), "edition": edition, "enterprise": ent["path"]}, fh)
         os.replace(os.path.join(ws, "oca.json.tmp"), os.path.join(ws, "oca.json"))
         enterprise = ent["path"] if edition == "enterprise" else ""
         facts = {"ws": ws, "deadline": deadline, "repo": os.path.join(ws, "repo"), "code_repo": code_repo, "token": code_token, "base": base,
-                 "branch": f"run/{r['run_id']}", "module": state(ws).get("module", ""), "oca": oca,
+                 "branch": f"run/{r['run_id']}", "module": state(ws).get("module", ""), "oca": list(oca),
                  "oca_library": library, "series": series, "source": odoo["source"], "edition": edition,
                  "enterprise": enterprise, "enterprise_commit": ent["commit"] if enterprise else "",
                  "enterprise_problem": ent["problem"],
-                 "folders": [odoo["source"], *oca_dirs(oca, series), *([enterprise] if enterprise else [])]}
+                 "folders": [odoo["source"], *oca_dirs(commits, series), *([enterprise] if enterprise else [])]}
         write_claude_md(r, facts)
         return facts
 
-    def oca_sync(repos, series, probe=False, enterprise=False):
+    def oca_sync(repos, series, probe=False, enterprise=False, pins=()):
         """Asks the library service to fetch these OCA repositories (and with enterprise this series' Odoo Enterprise)
         now, and waits. Returns its report. probe: only trying (a proposal), so a repository that cannot be fetched is
-        not remembered as a problem of the library."""
-        h.log("oca_fetch", repos=repos, series=series, probe=probe, enterprise=enterprise)
-        report = h.oca_sync(repos, probe=probe, series=series, enterprise=enterprise)
+        not remembered as a problem of the library. pins: fixed commits it must have a copy of ("<repo>@<commit>")."""
+        h.log("oca_fetch", repos=repos, series=series, probe=probe, enterprise=enterprise, pins=list(pins))
+        report = h.oca_sync(repos, probe=probe, series=series, enterprise=enterprise, pins=list(pins))
         return report if isinstance(report, dict) else {}
 
     def enterprise_copy(job, series, edition):
@@ -567,29 +575,57 @@ def make(h):
         entry = data["repos"].get("enterprise") or {}
         return {"path": path, "commit": entry.get("commit", ""), "problem": entry.get("problem", "")}
 
-    def oca_library(job, repos, series):
-        """The client's OCA repositories as the library holds them ({repo: manifest entry}). One that is missing is
-        fetched now; one that cannot be fetched stops the stage with the reason (before Claude is called)."""
-        if not repos:
-            return {}
-        lib = oca_library_path(series)
-        data = refs_sync.read_manifest(lib)
-        here = lambda name: name in data["repos"] and os.path.isdir(os.path.join(lib, name))   # noqa: E731
-        missing = [name for name in repos if not here(name)]
-        if missing:
-            report = oca_sync(missing, series)
+    def not_available(why, advice="Remove it from the client's OCA repositories, or choose another one, then start the stage again"):
+        """why: {repository: reason}. The stage stops with it, before Claude is called."""
+        retryable = any("could not be reached" in str(w) for w in why.values())
+        return OcaUnavailable(
+            "The client's OCA repositories could not all be made available: "
+            + "; ".join(f"{name}: {w}" for name, w in why.items())
+            + (". Try again later." if retryable else f". {advice}."), retryable)
+
+    def fixed_commits(job, ws, oca, series):
+        """The commit of each of the run's OCA repositories, the same in every stage: the one the request names, or, for a
+        name alone, the one this run was fixed at in its first stage: the library's copy at that time."""
+        kept, lib = state(ws).get("oca_pins") or {}, oca_library_path(series)
+        out = {name: commit or kept.get(name, "") for name, commit in oca.items()}
+        open_ones = [name for name, commit in out.items() if not commit]
+        if open_ones:
             data = refs_sync.read_manifest(lib)
+            here = lambda name: name in data["repos"] and os.path.isdir(os.path.join(lib, name))   # noqa: E731
+            missing, report = [name for name in open_ones if not here(name)], {}
+            if missing:
+                report = oca_sync(missing, series)
+                data = refs_sync.read_manifest(lib)
             still = [name for name in missing if not here(name)]
             if still:
-                why = {name: (report.get("problems") or {}).get(name) or (data["problems"].get(name) or {}).get("reason")
-                       or report.get("error") or "not fetched" for name in still}
-                retryable = any("could not be reached" in str(w) for w in why.values())
-                raise OcaUnavailable(
-                    "The client's OCA repositories could not all be made available: "
-                    + "; ".join(f"{name}: {w}" for name, w in why.items())
-                    + (". Try again later." if retryable else ". Remove it from the client's OCA repositories, or "
-                       "choose another one, then start the stage again."), retryable)
-        return {name: data["repos"][name] for name in repos}
+                raise not_available({name: (report.get("problems") or {}).get(name)
+                                     or (data["problems"].get(name) or {}).get("reason")
+                                     or report.get("error") or "not fetched" for name in still})
+            out.update({name: data["repos"][name]["commit"] for name in open_ones})
+            h.log("oca_fixed_for_run", run_id=job["request"]["run_id"], commits={name: out[name] for name in open_ones})
+        return out
+
+    def oca_library(job, ws, oca, series):
+        """The client's OCA repositories as the library holds them, at the commits this run is fixed at ({repo: its entry}).
+        A copy that is missing is fetched now; one that cannot be fetched stops the stage with the reason."""
+        if not oca:
+            return {}
+        lib, commits = oca_library_path(series), fixed_commits(job, ws, oca, series)
+        with OCA_PINS_LOCK:                 # written down first: from now on the clean-up keeps these copies
+            state(ws, oca_pins=commits)
+            found = {name: refs_sync.read_pin(lib, name, commit) for name, commit in commits.items()}
+        missing = [name for name, entry in found.items() if not entry]
+        if missing:
+            wanted = {name: refs_sync.entry_text(name, commits[name]) for name in missing}
+            report = oca_sync([], series, pins=list(wanted.values()))
+            found.update({name: refs_sync.read_pin(lib, name, commits[name]) for name in missing})
+            still = [name for name in missing if not found[name]]
+            if still:
+                raise not_available({name: (report.get("pin_problems") or {}).get(wanted[name]) or report.get("error")
+                                     or f"commit {commits[name]} was not fetched" for name in still},
+                                    "An admin corrects the commit with the Update OCA versions form; then start a new run. This run "
+                                    "keeps the commits it started with")
+        return found
 
     def verify_proposals(job, proposals, client, series):
         """The OCA repositories the agent proposes (not the client's yet): each is fetched into the library and its
@@ -760,14 +796,16 @@ another one (cd, ;, &&, |) is refused as a whole. Read, list and search files wi
         if not f["oca"]:
             return (f"## OCA modules\n\nThis client runs no OCA repositories. Depend only on standard Odoo {f['series']} "
                     f"modules and on modules in repo/: Gate 2 fails any other dependency.\n{propose}{catalogue}\n")
-        rows = "\n".join(f"| OCA/{name} | {(e.get('commit') or '')[:12]} | {os.path.join(oca_library_path(f['series']), name)}/ |"
+        rows = "\n".join(f"| OCA/{name} | {(e.get('commit') or '')[:12]} | "
+                         f"{refs_sync.pin_path(oca_library_path(f['series']), name, e.get('commit') or '')}/ |"
                          for name, e in f["oca_library"].items())
         modules = "\n".join(f"- OCA/{name}:\n{oca_modules_text(e)}" for name, e in f["oca_library"].items())
         python = sorted({p["requirement"] for e in f["oca_library"].values() for p in e.get("python_packages") or []
                          if p.get("installed") is False})
         return f"""## OCA modules (the client's own OCA repositories)
 
-The client runs these OCA repositories in production. Their source, on the {f['series']} branch, is read-only here:
+The client runs these OCA repositories in production, each fixed at one commit of the {f['series']} branch. Their source at
+that commit is read-only here:
 
 | Repository | Commit | Folder |
 |---|---|---|
@@ -781,6 +819,8 @@ Rules:
   in the manifest's depends and extending it the Odoo way (_inherit, view inheritance); never copy its code.
 - Depend only on standard Odoo {f['series']} modules, modules in repo/, and the OCA modules listed above. Gate 2 fails
   any other dependency, and installs these OCA modules with yours (same commit as above).
+- OCA may have more or changed modules in later commits. The client does not run those: go by the code in these folders. When
+  the work needs a later commit, do not depend on it; say so as an open point (an admin updates the client's OCA versions).
 - The OCA folders are reference code: never change them.
 {propose}
 {("- Not usable here (their Python packages are not in the runner image): modules that need " + ", ".join(python) + ".") if python else ""}{catalogue}

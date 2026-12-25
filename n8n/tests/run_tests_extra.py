@@ -117,7 +117,7 @@ def t_build_round_limit():
         decide(run, "gate3", {"outcome": "Changes requested", "comment": f"Round {i + 1}: still wrong."}, nth=i)
     row = wait_for(run, "failed: build")
     check("needed more than 3 rounds" in row["summary"] and row["gate3"].count("changes requested") == 3, f"{row['summary']} / {row['gate3']}")
-    check(mails(run, "stopped at the build stage"), "no failure email")
+    check(t.mail_waiting(run, "stopped at the build stage", 60), "no failure email")
 
 
 def t_gate4_off_no_limit():
@@ -335,7 +335,7 @@ def t_contract_refused():
         row = wait_for(run, "failed: analyse", timeout=120)
         check("HTTP 400" in row["summary"], row["summary"])
         check(not any(k[0] == "gate opened" for k in kinds(run)), "a refusal that cannot succeed was offered for retry")
-        check(mails(run, "stopped at the analyse stage"), "no failure email")
+        check(t.mail_waiting(run, "stopped at the analyse stage", 60), "no failure email")
     finally:
         t.delete_client(key)
 
@@ -390,7 +390,7 @@ def t_delivered():
         deliver(forget, "remember", 1, "failed", error={"code": "stage_error", "message": "The memory repo is archived.", "retryable": False})
         row = wait_for(forget, "failed: remember")
         check("The memory repo is archived." in row["summary"], row["summary"])
-        check(mails(forget, "stopped at the remember stage"), "no failure email")
+        check(t.mail_waiting(forget, "stopped at the remember stage", 60), "no failure email")
 
     def without_checks():
         decide(no_checks, "gate1", {"decision": "Approve", "comment": ""})
@@ -736,6 +736,21 @@ def t_stop_mail_fails():
     check(text.count("at least USD 0.84") == 2 and "what the stopped stage still cost is not included" in text, f"an unknown cost: {text[:1200]}")
 
 
+def lost_run(title):
+    """An open run whose execution n8n deleted. The check of every 5 minutes also runs by itself: when it comes between the
+    stop and the deletion, it sees a stopped run and closes it, as it should; then another run is made."""
+    for _ in range(3):
+        run = start("sim-pass", title)
+        execution = wait_for(run, "waiting: Gate 1")["execution_id"]
+        t.api("POST", f"/executions/{execution}/stop")
+        t.api("DELETE", f"/executions/{execution}")
+        time.sleep(15)
+        if run_row(run)["status"] == "waiting: Gate 1":
+            return run
+        wait_for(run, "stopped", timeout=60)
+    raise t.Fail(f"{title}: the check of every 5 minutes closed three runs before n8n had deleted them")
+
+
 def t_stop_daily_email():
     """Once a day one email for all runs n8n lost, however many; when n8n refuses the API key it says that instead."""
     found = lambda: [m for m in json.loads(http("GET", f"{t.MAILPIT}/api/v1/search?" + urllib.parse.urlencode(
@@ -752,11 +767,7 @@ def t_stop_daily_email():
         check(len(new) == 1 and t.to_of(new[0]) == sorted(t.admins()), f"{len(new)} emails")
         return mail_html(new[0])
 
-    one, two = start("sim-pass", "Lost: one"), start("sim-pass", "Lost: two")
-    for r in (one, two):
-        wait_for(r, "waiting: Gate 1")
-        t.stop_in_n8n(r)
-        t.api("DELETE", f"/executions/{run_row(r)['execution_id']}")
+    one, two = lost_run("Lost: one"), lost_run("Lost: two")
     print("       stop_daily_email: waits 5 minutes (a run that just changed is not listed yet)", flush=True)
     time.sleep(310)
     seen = len(found())

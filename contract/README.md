@@ -40,8 +40,10 @@ instructions from the approver, not from the documents.
 ### OCA
 
 `client_profile.oca_repos` (optional) lists the OCA repositories the client runs in production, plus any approved at
-Gate 1 in this run. The runner gives the agent read access to exactly these in the shared OCA library
-(`/refs/oca-20.0/<repo>/`), lists their modules and commits in `CLAUDE.md`, and Gate 2 puts them on the addons path.
+Gate 1 in this run, each with the commit it is fixed at: `partner-contact@<40 characters>`. The runner gives the agent read
+access to exactly these commits in the shared OCA library, lists their modules and commits in `CLAUDE.md`, and Gate 2 puts
+them on the addons path. Every stage of a run gets the same commits. A name without a commit is allowed: the runner fixes it
+at the run's first stage and analyse reports it (`details.oca.repos`: `[{repo, commit}]`); n8n sends it from then on.
 A module may depend only on standard Odoo, the client's repository and these OCA modules (the `dependencies` check).
 Absent or empty means no OCA, exactly as before.
 

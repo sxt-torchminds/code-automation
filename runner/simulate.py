@@ -35,13 +35,15 @@ def sim_commit(name):
 
 
 def client_oca(request):
-    return list((request.get("client_profile") or {}).get("oca_repos") or [])
+    """The client's OCA repositories: {repository: commit}. The fixed commit when the request has one, or a sample one."""
+    named = [str(r).partition("@") for r in (request.get("client_profile") or {}).get("oca_repos") or []]
+    return {name: commit or sim_commit(name) for name, _, commit in named}
 
 
 def oca_dependencies(request):
     return [{"module": OCA_SAMPLE_MODULE.get(r, (r.replace("-", "_") + "_base", "AGPL-3"))[0], "repo": r,
-             "commit": sim_commit(r), "license": OCA_SAMPLE_MODULE.get(r, ("", "AGPL-3"))[1], "direct": True}
-            for r in client_oca(request)]
+             "commit": commit, "license": OCA_SAMPLE_MODULE.get(r, ("", "AGPL-3"))[1], "direct": True}
+            for r, commit in client_oca(request).items()]
 
 
 def oca_proposals(request):
@@ -164,7 +166,7 @@ def analyse(request, outcome):
                         "category": suggest_category(request),
                         "acceptance_criteria": acs,
                         "documents": [{k: d[k] for k in ("kind", "name", "bytes", "sha256")} for d in docs],
-                        **({"oca": {"repos": [{"repo": r, "commit": sim_commit(r)} for r in client_oca(request)],
+                        **({"oca": {"repos": [{"repo": r, "commit": c} for r, c in client_oca(request).items()],
                                     "proposals": proposals}} if client_oca(request) or proposals else {})}}
 
 

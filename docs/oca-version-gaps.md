@@ -1,15 +1,15 @@
 # OCA and Odoo versions: open points
 
 Today: real runs build and test on **Odoo 16.0 and 20.0, Community and Enterprise**, each on its own Odoo source and
-Gate 2 sandbox. The OCA library holds the **latest branch of each version** (`/refs/oca-16.0/`, `/refs/oca-20.0/`, Docker
-volume `code-automation_refs`); the commit used is recorded in the PR and the run report.
+Gate 2 sandbox. The OCA library (`/refs/oca-16.0/`, `/refs/oca-20.0/`, Docker volume `code-automation_refs`) holds the latest
+branch of each version, and a copy of every commit a client is fixed at; the commit used is recorded in the PR and the run report.
 
 ## Problems
 
-1. **Not pinned to production.** Gate 2 tests against the latest OCA commit of the client's version, but a client may
+1. ~~**Not pinned to production.**~~ **Fixed 2026-12-25 for OCA** (below); still open for Odoo itself and Enterprise. Gate 2 tests against the latest OCA commit of the client's version, but a client may
    run an older OCA commit in production (the same holds for Odoo itself and Enterprise: the image or branch is the
    latest, not the client's exact build). A change can pass here and behave differently there.
-2. **The library can move during a run.** The weekly or start-up sync can update a repository between analyse and
+2. ~~**The library can move during a run.**~~ **Fixed 2026-12-25.** The weekly or start-up sync can update a repository between analyse and
    build, so stages of one run may see different OCA code.
 3. **Python packages are not installed.** An OCA module needing a package the runner image lacks cannot be used; it is
    only reported.
@@ -22,7 +22,8 @@ volume `code-automation_refs`); the commit used is recorded in the PR and the ru
 
 ## Fixes (in this order)
 
-- **Problems 1 and 2, a lock file per client:**
+- **Problems 1 and 2, a lock file per client. Built 2026-12-25 as below** (`runner/README.md`, Fixed commits; `n8n/README.md`, OCA), with
+  two differences: the copies are at `/refs/oca-20.0/pinned/<repo>/<commit>/`, next to the moving copy, and a commit must be given in full:
   - each OCA repository of a client carries a commit, for example `partner-contact@9c28e78`;
   - pinned automatically to the current commit when added; an admin can enter the production commit instead;
   - moved only by an admin action "Update OCA pins" (old and new commit, logged, emailed);

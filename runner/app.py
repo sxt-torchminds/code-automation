@@ -18,7 +18,8 @@ the job file keeps only their metadata.
   POST /github/review-comments, /github/pr-status   read a pull request's review comments / state (CA – GitHub events)
   POST /refs/sync       bring OCA repositories into the shared library now (asks the oca-sync service)
   POST /refs/status     what the OCA library holds: each repository's commit, modules, problems
-  POST /refs/check      do these OCA repositories exist on GitHub with a branch for this Odoo series?
+  POST /refs/check      do these OCA repositories exist on GitHub with a branch for this Odoo series, and are the commits
+                        named with them (partner-contact@<commit>) on it?
   Every path but /health needs the header  X-Runner-Token: <secrets/runner_token>
 
 How a stage job runs:
@@ -73,6 +74,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -409,7 +411,8 @@ def check_repo_access(url, permissions, branch=None):
 
 def check_client(body):
     """POST /clients/check: can the app reach a new client's two repositories, and are its OCA repositories
-    (oca_repos, optional) on GitHub with a branch for this Odoo series? 'simulate' (tests) answers without GitHub:
+    (oca_repos, optional) on GitHub with a branch for this Odoo series, and any commit named with one on that branch?
+    'simulate' (tests) answers without GitHub:
     ok, or not_installed (the memory repo lacks the app); OCA names as in simulated_oca_check."""
     errors = []
     for k in ("code_repo", "memory_repo"):
@@ -425,7 +428,7 @@ def check_client(body):
     if body.get("simulate") not in (None, "ok", "not_installed"):
         errors.append("$.simulate: must be ok or not_installed")
     try:
-        oca = refs_sync.repo_list(body.get("oca_repos") or [])
+        oca = refs_sync.client_entries(body.get("oca_repos") or [])
     except ValueError as e:
         errors.append(f"$.oca_repos: {e}")
     series, bad = series_of(body)
@@ -466,7 +469,7 @@ def check_client(body):
     except GitHubError as e:
         return 502, {"error": str(e)}
     problems = code_problems + memory_problems + oca_problems
-    log("client_checked", code_repo=code_facts["repo"], memory_repo=memory_facts["repo"], oca_repos=oca, series=series,
+    log("client_checked", code_repo=code_facts["repo"], memory_repo=memory_facts["repo"], oca_repos=list(oca), series=series,
         ok=not problems)
     return 200, {"ok": not problems, "simulated": False, "problems": problems,
                  "code_repo": code_facts, "memory_repo": memory_facts, "oca_repos": oca_facts, "series": series,
@@ -477,9 +480,9 @@ def check_client(body):
 #
 # The runner reads the library (read-only volume) and asks the oca-sync service to change it. 'simulate' (tests)
 # answers without GitHub: a repository whose name ends in -unported has no branch for the series, one whose name
-# contains "nonexistent" does not exist.
+# contains "nonexistent" does not exist, and a commit of 40 zeros is on no branch.
 
-def simulated_oca_check(repo, series=None):
+def simulated_oca_check(repo, series=None, commit=""):
     series = series or stages.ODOO_SERIES
     if "nonexistent" in repo:
         return {"repo": repo, "exists": False, "branch": False, "commit": None,
@@ -487,14 +490,29 @@ def simulated_oca_check(repo, series=None):
     if repo.endswith("-unported"):
         return {"repo": repo, "exists": True, "branch": False, "commit": None,
                 "problem": f"OCA/{repo} has no {series} branch yet: its modules are not ported to Odoo {series} (simulated)"}
-    return {"repo": repo, "exists": True, "branch": True,
-            "commit": hashlib.sha1(f"{repo}@{series}".encode()).hexdigest(), "problem": ""}
+    latest = hashlib.sha1(f"{repo}@{series}".encode()).hexdigest()
+    return {"repo": repo, "exists": True, "branch": True, "commit": commit or latest, "latest": latest,
+            "problem": f"OCA/{repo} has no commit {commit} on its {series} branch (simulated)" if commit == "0" * 40 else ""}
+
+
+def one_oca_check(repo, commit, simulated, series):
+    """One repository: its facts, with "latest" (the branch's current commit) and "commit": the one named with it, checked
+    to be on that branch, or the current one when none is named."""
+    if simulated:
+        return simulated_oca_check(repo, series, commit)
+    fact = refs_sync.remote_branch(repo, series)
+    latest = fact["commit"]
+    if commit and not fact["problem"] and commit != latest:
+        fact.update(commit=commit, problem=refs_sync.commit_problem(repo, commit, series))
+    return {**fact, "latest": latest}
 
 
 def oca_check(repos, simulated=False, series=None):
-    """Each repository: there on GitHub under OCA, with a branch for this Odoo series? Returns (facts, problems)."""
+    """Each repository ({name: commit or ''}): there on GitHub under OCA, with a branch for this Odoo series, and its commit
+    on that branch? Returns (facts, problems)."""
     series = series or stages.ODOO_SERIES
-    facts = [simulated_oca_check(r, series) if simulated else refs_sync.remote_branch(r, series) for r in repos]
+    with ThreadPoolExecutor(8) as pool:
+        facts = list(pool.map(lambda x: one_oca_check(x[0], x[1], simulated, series), dict(repos).items()))
     return facts, [f"OCA/{f['repo']}: {f['problem']}." for f in facts if f["problem"]]
 
 
@@ -536,32 +554,59 @@ def oca_service(path, body=None, timeout=30):
         return 0, {"error": f"The OCA library service could not be reached ({str(e)[:200]})"}
 
 
-def oca_sync(repos, all_present=False, wait=True, probe=False, prune=False, series=None, enterprise=False):
+def oca_sync(repos, all_present=False, wait=True, probe=False, prune=False, series=None, enterprise=False, pins=()):
     """Asks oca-sync to fetch or update these repositories of one Odoo series (and with enterprise that series' Odoo
     Enterprise). Returns its report, or {error} (never raises). probe: only trying (an agent's proposal); prune: repos
-    is the complete list in use (see refs_sync.sync)."""
-    status, answer = oca_service("/sync", {"repos": list(repos), "all": all_present, "wait": wait, "probe": probe,
+    is the complete list in use (see refs_sync.sync). pins: fixed commits the library must hold ("<repo>@<commit>")."""
+    status, answer = oca_service("/sync", {"repos": list(repos), "pins": list(pins), "all": all_present, "wait": wait, "probe": probe,
                                            "prune": prune, "series": series or stages.ODOO_SERIES,
                                            "enterprise": enterprise},
                                  timeout=REFS_SYNC_TIMEOUT if wait else 30)
     if status not in (200, 202):
         answer = {"error": answer.get("error") or f"the OCA library service answered HTTP {status}"}
-    log("oca_sync", repos=list(repos), series=series or stages.ODOO_SERIES, enterprise=enterprise, all=all_present,
+    log("oca_sync", repos=list(repos), pins=list(pins), series=series or stages.ODOO_SERIES, enterprise=enterprise, all=all_present,
         wait=wait, ok="error" not in answer,
-        problems=sorted((answer.get("problems") or {}).keys()), error=answer.get("error"))
+        problems=sorted([*(answer.get("problems") or {}), *(answer.get("pin_problems") or {})]), error=answer.get("error"))
+    return answer
+
+
+def run_pins():
+    """The commits the runs on this runner are fixed at: [(repository, commit)], from every workspace that is still here."""
+    out = set()
+    for name in os.listdir(WORK_DIR) if os.path.isdir(WORK_DIR) else ():
+        try:
+            with open(os.path.join(WORK_DIR, name, "run.json"), encoding="utf-8") as f:
+                out |= {(str(k), str(v)) for k, v in (json.load(f).get("oca_pins") or {}).items()}
+        except (OSError, ValueError, AttributeError):
+            continue
+    return out
+
+
+def prune_oca_pins(pins, series):
+    """Has the library remove the fixed copies nobody uses: all but those of the clients and open runs (pins, from n8n) and of
+    the runs with a workspace here. Decided while no run is choosing its commits (OCA_PINS_LOCK)."""
+    with stages.OCA_PINS_LOCK:
+        keep = sorted({*refs_sync.entries(list(pins)), *run_pins()})
+        status, answer = oca_service("/prune", {"series": series, "keep": [refs_sync.entry_text(*x) for x in keep if x[1]]},
+                                     timeout=refs_sync.PRUNE_WAIT * 2 + 30)
+    if status != 200:
+        answer = {"removed": [], "error": answer.get("error") or f"the OCA library service answered HTTP {status}"}
+    log("oca_pins_pruned", series=series, **answer)
     return answer
 
 
 def parse_oca(body, key="repos"):
-    """The repository list of a request: (names, None), or (None, 400 answer)."""
+    """The repository list of a request: ([(name, commit or '')], None), or (None, 400 answer)."""
     try:
-        return refs_sync.repo_list(body.get(key) or []), None
+        return refs_sync.entries(body.get(key) or []), None
     except ValueError as e:
         return None, (400, {"error": "request breaks the contract", "details": [f"$.{key}: {e}"]})
 
 
 def refs_sync_request(body):
-    """POST /refs/sync {repos, version, all, wait, prune, enterprise, simulate}: the library of that Odoo version
+    """POST /refs/sync {repos, version, all, wait, prune, enterprise, simulate}: repos are names or names with a fixed
+    commit (partner-contact@<commit>, one repository may have several): of those the library makes sure to hold a copy, and
+    with prune=true removes the copies nobody uses. The library of that Odoo version
     (default 20.0) fetches or updates these repositories (and with all=true every one it already holds; with
     enterprise=true also that version's Odoo Enterprise). wait=false answers at once (202) and syncs in the
     background. prune=true: repos is the complete list the clients use (the weekly sync), so problems of other
@@ -574,19 +619,25 @@ def refs_sync_request(body):
         return bad
     if body.get("simulate") not in (None, False, True):
         return 400, {"error": "request breaks the contract", "details": ["$.simulate: must be true or false"]}
+    names, pins = list(dict.fromkeys(n for n, _ in repos)), [refs_sync.entry_text(n, c) for n, c in repos if c]
     if body.get("simulate"):
-        facts = [simulated_oca_check(r, series) for r in repos]
+        facts = [simulated_oca_check(r, series) for r in names]
+        fixed = [(refs_sync.entry_text(n, c), simulated_oca_check(n, series, c)) for n, c in repos if c]
         return 200, {"simulated": True, "series": series, "library": stages.oca_library_path(series),
+                     "pinned": {k: {"commit": f["commit"], "new": False, "modules": 3} for k, f in fixed if not f["problem"]},
+                     "pin_problems": {k: f["problem"] for k, f in fixed if f["problem"]},
                      "synced_at": now_iso(),
                      "synced": {f["repo"]: {"commit": f["commit"], "changed": False, "modules": 3} for f in facts
                                 if not f["problem"]},
                      "problems": {f["repo"]: f["problem"] for f in facts if f["problem"]}, "python_packages": [],
                      **({"enterprise": {"configured": False, "problem": "not configured: no token in "
                                         "secrets/odoo-enterprise/token (simulated)"}} if body.get("enterprise") else {})}
-    answer = oca_sync(repos, body.get("all") is True, body.get("wait", True) is not False, prune=body.get("prune") is True,
-                      series=series, enterprise=body.get("enterprise") is True)
+    answer = oca_sync(names, body.get("all") is True, body.get("wait", True) is not False, prune=body.get("prune") is True,
+                      series=series, enterprise=body.get("enterprise") is True, pins=pins)
     if "error" in answer:
         return 503, answer
+    if body.get("prune") is True and not answer.get("accepted"):
+        answer["pruned"] = prune_oca_pins(pins, series)
     return (202 if answer.get("accepted") else 200), answer
 
 
@@ -599,18 +650,21 @@ def library_summary(series=None):
                     "present": os.path.isdir(os.path.join(lib, name)),
                     **({"problem": e["problem"]} if e.get("problem") else {})}
              for name, e in sorted(data["repos"].items())}
+    pinned = {}
+    for name, commit in refs_sync.list_pins(lib):
+        pinned.setdefault(name, []).append(commit)
     missing = {name: p.get("reason", "") for name, p in sorted(data["problems"].items())
                if name not in repos or not repos[name]["present"]}
     python = sorted({p["requirement"] for e in data["repos"].values() for p in e.get("python_packages") or []
                      if p.get("installed") is False})
     return {"series": series, "library": lib, "synced_at": data.get("synced_at"),
-            "repos": repos, "missing": missing, "python_packages_not_installed": python,
+            "repos": repos, "pinned": pinned, "missing": missing, "python_packages_not_installed": python,
             "enterprise": enterprise_state(series)}
 
 
 def refs_status(body):
     """POST /refs/status {repos?, version?}: what that version's library holds. With repos, also which of them it does
-    not hold."""
+    not hold (one with a commit: no copy of that commit)."""
     repos, bad = parse_oca(body)
     if bad:
         return bad
@@ -619,17 +673,18 @@ def refs_status(body):
         return bad
     summary = library_summary(series)
     if repos:
-        summary["requested_missing"] = [r for r in repos
-                                        if r not in summary["repos"] or not summary["repos"][r]["present"]]
+        summary["requested_missing"] = [refs_sync.entry_text(r, c) for r, c in repos if (
+            c not in summary["pinned"].get(r, []) if c else r not in summary["repos"] or not summary["repos"][r]["present"])]
     return 200, summary
 
 
 def refs_check(body):
     """POST /refs/check {repos, version, simulate}: does each exist on GitHub under OCA, with a branch for that Odoo
-    version (default 20.0)?"""
-    repos, bad = parse_oca(body)
-    if bad:
-        return bad
+    version (default 20.0), and is the commit named with it (partner-contact@<commit>) on that branch?"""
+    try:
+        repos = refs_sync.client_entries(body.get("repos") or [])
+    except ValueError as e:
+        return 400, {"error": "request breaks the contract", "details": [f"$.repos: {e}"]}
     series, bad = series_of(body)
     if bad:
         return bad
@@ -638,7 +693,7 @@ def refs_check(body):
     if body.get("simulate") not in (None, False, True):
         return 400, {"error": "request breaks the contract", "details": ["$.simulate: must be true or false"]}
     facts, problems = oca_check(repos, bool(body.get("simulate")), series)
-    log("oca_checked", repos=repos, series=series, ok=not problems)
+    log("oca_checked", repos=[refs_sync.entry_text(*x) for x in repos.items()], series=series, ok=not problems)
     return 200, {"ok": not problems, "simulated": bool(body.get("simulate")), "series": series,
                  "problems": problems, "repos": facts}
 
@@ -1012,6 +1067,7 @@ def check_oca_refs():
             "repos": {name: f"{r['commit'][:12]}, {r['modules']} modules"
                       + (f" (not updated: {r['problem']})" if r.get("problem") else "")
                       for name, r in summary["repos"].items()} or "none yet",
+            "fixed_commits": {name: ", ".join(c[:12] for c in cs) for name, cs in summary["pinned"].items()} or "none yet",
             "missing": summary["missing"] or "none",
             "enterprise": (f"{ent['commit'][:12]}" + (f" (not updated: {ent['problem']})" if ent["problem"] else "")
                            if ent["present"] else ("not configured" if not health.get("enterprise_configured")

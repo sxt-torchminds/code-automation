@@ -141,10 +141,10 @@ if stage == "analyse":
                "acceptance_criteria": ["AC-1 under the limit passes", "AC-2 over the limit is refused"],
                "category": {"value": mode[4:] if mode.startswith("fits") else "enhancement", "reason": "Changes how sales orders behave."}})
 elif stage == "build":
-    depends = {"oca": ["base", "partner_ext"], "unlisted": ["base", "sale_extra_thing"],
+    depends = {"oca": ["base", "partner_ext"], "newer": ["base", "partner_new"], "unlisted": ["base", "sale_extra_thing"],
                "pypkg": ["base", "partner_needs_pkg"], "unknown": ["base", "no_such_module_anywhere"],
                "enterprise": ["base", "x_ee_feature"]}.get(mode, ["base"])
-    if step and mode in ("unlisted", "pypkg", "unknown"):
+    if step and mode in ("unlisted", "pypkg", "unknown", "newer"):
         depends = ["base"]                                    # these come in with the code
     if mode == "bad-dependency":
         depends = ["base", "sale_extra_thing"]
@@ -373,8 +373,8 @@ def helpers():
     h.installation_token = staticmethod(GH.installation_token)
     h.claude_auth = staticmethod(lambda: ({"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat-test"}, "subscription_token"))
     h.secret_values = staticmethod(lambda: ["own-runner-secret-" + "value"])
-    h.oca_sync = staticmethod(lambda repos, probe=False, series=None, enterprise=False: refs_sync.sync(   # oca-sync
-        repos, root=REFS_ROOT, probe=probe, series=series, enterprise=enterprise))
+    h.oca_sync = staticmethod(lambda repos, probe=False, series=None, enterprise=False, pins=(): refs_sync.sync(   # oca-sync
+        repos, root=REFS_ROOT, probe=probe, series=series, enterprise=enterprise, **({"pins": pins} if pins else {})))
     return h
 
 
@@ -435,6 +435,25 @@ def make_oca(repo, modules, branch="20.0", bare=None):
     return sh("git", "rev-parse", "HEAD", cwd=seed)
 
 
+def oca_moves_on(repo, add=None, remove=(), branch="20.0"):
+    """The next commit on a fake OCA repository's branch: these files added or changed, these folders gone."""
+    seed = os.path.join(TMP, f"seed-oca-{repo}-{branch}")
+    for name in remove:
+        shutil.rmtree(os.path.join(seed, name))
+    for rel, text in (add or {}).items():
+        os.makedirs(os.path.dirname(os.path.join(seed, rel)), exist_ok=True)
+        with open(os.path.join(seed, rel), "w") as f:
+            f.write(text)
+    sh("git", "add", "-A", cwd=seed)
+    sh("git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "OCA goes on", cwd=seed)
+    sh("git", "push", "-q", os.path.join(REMOTES, "OCA", repo + ".git"), branch, cwd=seed)
+    return sh("git", "rev-parse", "HEAD", cwd=seed)
+
+
+NICK = ("from odoo import fields, models\n\n\nclass ResPartner(models.Model):\n    _inherit = 'res.partner'\n\n"
+        "    x_oca_nickname = fields.Char(string='Nickname')\n")
+
+
 def oca_manifest(name, depends=("base",), series="20.0", **extra):
     return {"name": name, "version": f"{series}.1.0.0", "license": "AGPL-3", "depends": list(depends), "installable": True,
             **extra}
@@ -460,8 +479,7 @@ def setUpModule():
     stages.PROMPTS_DIR = os.path.join(RUNNER, "prompts")
     stages.PLAYBOOKS_DIR = os.path.join(TMP, "no-playbooks")
     # the fake OCA library: the client's repository, another one, and one not ported to 20.0
-    nick = ("from odoo import fields, models\n\n\nclass ResPartner(models.Model):\n    _inherit = 'res.partner'\n\n"
-            "    x_oca_nickname = fields.Char(string='Nickname')\n")
+    nick = NICK
     make_oca("partner-tools", {"partner_ext": (oca_manifest("Partner extras"), nick),
                                "partner_needs_pkg": (oca_manifest("Needs a package", external_dependencies={
                                    "python": ["surely-not-installed-pkg>=1.0"]}), ""),
@@ -1152,7 +1170,8 @@ class Stages(unittest.TestCase):
         self.assertEqual(r["status"], "done", r.get("error"))
         first = calls()[-1]
         argv, ws = first["argv"], first["cwd"]
-        mine, other = os.path.join(LIBRARY, "partner-tools"), os.path.join(LIBRARY, "sale-extras")
+        commit = refs_sync.read_manifest(LIBRARY)["repos"]["partner-tools"]["commit"]
+        mine, other = os.path.join(LIBRARY, "pinned", "partner-tools", commit), os.path.join(LIBRARY, "sale-extras")
         self.assertTrue(os.path.isdir(os.path.join(mine, "partner_ext")), "the missing repository was fetched first")
         dirs = [argv[i + 1] for i, x in enumerate(argv) if x == "--add-dir"]
         self.assertIn(mine, argv[argv.index("--add-dir"):argv.index("--allowedTools")])
@@ -1163,14 +1182,15 @@ class Stages(unittest.TestCase):
                          sorted(f"{k}(/{mine}/**)" for k in ("Read", "Glob", "Grep")))
         with open(os.path.join(ws, "CLAUDE.md")) as fh:
             md = fh.read()
-        commit = refs_sync.read_manifest(LIBRARY)["repos"]["partner-tools"]["commit"]
         self.assertIn("OCA/partner-tools", md)
+        self.assertIn(mine + "/ |", md, "the agent is sent to the folder of the fixed commit")
         self.assertIn(commit[:12], md)
         self.assertIn("partner_ext: Partner extras (AGPL-3)", md)
         self.assertNotIn("partner_old", md, "a module not ported to 20.0 is not offered")
         self.assertIn("Depend only on standard Odoo 20.0 modules, modules in repo/, and the OCA modules listed above", md)
         with open(os.path.join(ws, "oca.json")) as fh:
-            self.assertEqual(json.load(fh)["repos"], ["partner-tools"])
+            data = json.load(fh)
+        self.assertEqual((data["repos"], data["commits"]), (["partner-tools"], {"partner-tools": commit}))
         oca = r["details"]["oca"]
         self.assertEqual(oca["repos"], [{"repo": "partner-tools", "commit": commit}])
         props = {p["repo"]: p for p in oca["proposals"]}
@@ -1198,6 +1218,64 @@ class Stages(unittest.TestCase):
         self.assertIn("## OCA dependencies", body)
         self.assertIn(f"| `partner_ext` | OCA/partner-tools | `{commit[:12]}` | AGPL-3", body)
         self.assertEqual(r["details"]["oca_dependencies"][0]["module"], "partner_ext")
+
+    def test_7a_the_library_moves_during_a_run(self):
+        """A client without fixed commits: the run is fixed at its first stage. OCA then moves on (the module the design uses is
+        gone, another came) and the library is synced, yet build and review read, install and name the first commit."""
+        run = "R-20261220-0071"
+        make_oca("moving-tools", {"partner_ext": (oca_manifest("Partner extras"), NICK)})
+        refs_sync.sync(["moving-tools"], root=REFS_ROOT)
+        first = refs_sync.read_manifest(LIBRARY)["repos"]["moving-tools"]["commit"]
+        scenario(analyse="done")
+        r = self.run_stage(request(run, "analyse", oca=["moving-tools"]))
+        self.assertEqual(r["details"]["oca"]["repos"], [{"repo": "moving-tools", "commit": first}], "Gate 1 names the commit")
+        later = oca_moves_on("moving-tools", {"partner_new/__manifest__.py": repr(oca_manifest("New one"))}, remove=["partner_ext"])
+        refs_sync.sync(["moving-tools"], all_present=True, prune=True, root=REFS_ROOT)
+        self.assertEqual(refs_sync.read_manifest(LIBRARY)["repos"]["moving-tools"]["commit"], later, "the library moved")
+        scenario(build="oca")
+        for oca in (["moving-tools"], [f"moving-tools@{first}"]):       # n8n names the commit after analyse; a run of before does not
+            r = self.run_stage(request(run, "build", oca=oca, resume_session="s"))
+            self.assertEqual(r["status"], "done", json.dumps(r.get("checks"), indent=1) + str(r.get("error")))
+            self.assertEqual([(d["module"], d["commit"]) for d in r["details"]["oca_dependencies"]], [("partner_ext", first)])
+        argv, ws = calls()[-1]["argv"], calls()[-1]["cwd"]
+        self.assertNotIn(later, " ".join(argv))
+        with open(os.path.join(ws, "CLAUDE.md")) as fh:
+            md = fh.read()
+        self.assertIn(first[:12], md)
+        self.assertNotIn("partner_new", md, "the module list is the one of the client's commit")
+        r = self.run_stage(request(run, "review", oca=["moving-tools"]))
+        self.assertIn(f"| `partner_ext` | OCA/moving-tools | `{first[:12]}`", GH.pulls[r["pull_request"]["number"]]["body"])
+        # what only the later commit has: refused, with the reason and the way out
+        run = "R-20261220-0072"
+        self.prepared(run)
+        scenario(build="newer")
+        r = self.run_stage(request(run, "build", oca=[f"moving-tools@{first}"]))
+        self.assertIn(f"partner_new is not in OCA repository moving-tools at the commit this client runs ({first[:12]}); only a "
+                      "later commit has it", r["checks"]["dependencies"]["summary"])
+
+    def test_7b_a_commit_that_cannot_be_had(self):
+        """A wrong commit, or one that cannot be fetched, stops the stage before Claude: never another commit instead."""
+        refs_sync.sync(["partner-tools"], root=REFS_ROOT)
+        scenario(analyse="done")
+        n = len(calls())
+        r = self.run_stage(request("R-20261220-0073", "analyse", oca=["partner-tools@" + "0" * 40]))
+        self.assertEqual(r["status"], "failed")
+        self.assertIn("has no commit " + "0" * 40 + " on its 20.0 branch", r["summary"])
+        self.assertIn("An admin corrects the commit with the Update OCA versions form", r["summary"])
+        self.assertFalse(r["error"]["retryable"])
+        good = refs_sync.read_manifest(LIBRARY)["repos"]["partner-tools"]["commit"]
+        shutil.rmtree(os.path.join(LIBRARY, "pinned", "partner-tools"), ignore_errors=True)
+        shutil.rmtree(os.path.join(LIBRARY, "partner-tools"))
+        url, refs_sync.OCA_GIT_URL = refs_sync.OCA_GIT_URL, "http://127.0.0.1:1/{repo}.git"
+        try:
+            r = self.run_stage(request("R-20261220-0074", "analyse", oca=["partner-tools@" + good]))
+        finally:
+            refs_sync.OCA_GIT_URL = url
+        self.assertEqual((r["status"], r["error"]["retryable"]), ("failed", True), r["summary"])
+        self.assertIn("could not be reached", r["summary"])
+        self.assertEqual(len(calls()), n, "Claude is not called")
+        r = self.run_stage(request("R-20261220-0074", "analyse", oca=["partner-tools@" + good]))
+        self.assertEqual(r["status"], "done", f"a retry fetches it: {r['summary']}")
 
     def test_8_oca_dependency_refused(self):
         """A dependency outside the client's OCA repositories fails Gate 2 with a clear message, before installing."""
@@ -1306,7 +1384,9 @@ class Stages(unittest.TestCase):
         self.assertEqual(r["status"], "done", r.get("error"))
         argv, ws = calls()[-1]["argv"], calls()[-1]["cwd"]
         self.assertEqual(argv[argv.index("--add-dir") + 1:argv.index("--allowedTools")],
-                         [source16, os.path.join(lib16, "partner-tools")], "Odoo 16 source and the OCA 16.0 branch only")
+                         [source16, os.path.join(lib16, "pinned", "partner-tools",
+                                                 refs_sync.read_manifest(lib16)["repos"]["partner-tools"]["commit"])],
+                         "Odoo 16 source and the OCA 16.0 branch only")
         self.assertNotIn(stages.ODOO_SOURCE, " ".join(argv[2:]), "the Odoo 20 source is not offered to a 16.0 client")
         self.assertNotIn(LIBRARY, " ".join(argv), "nor the OCA 20.0 library")
         with open(os.path.join(ws, "CLAUDE.md")) as fh:

@@ -54,7 +54,9 @@ sandbox.
 Without ODOO_CHECK_URL (development only) the checks run here, with a minimal environment for Odoo.
 
 OCA: the client's OCA repositories come from oca.json in the run's workspace (the working directory), which the runner
-writes before every stage and the agent cannot change: {"library": "/refs/oca-20.0", "repos": ["partner-contact"]}.
+writes before every stage and the agent cannot change: {"library": "/refs/oca-20.0", "repos": ["partner-contact"],
+"commits": {"partner-contact": "<commit>"}}. A repository with a commit is read from the library's copy of that very commit
+(pinned/<repo>/<commit>/); one without (a run of before commits were fixed) from the library's moving copy.
 The repositories the module's dependencies come from are added to the addons path; coverage and outside_module still
 judge only the module itself. Without oca.json (or with no repos) the checks are exactly those of a client without OCA.
 The output then also has "oca": {"repos": {repo: commit}, "dependencies": [{module, repo, commit, license, direct}]}.
@@ -123,6 +125,8 @@ CHECKS = ("manifest", "lint", "conventions", "dependencies", "install", "tests",
 INSTALL_CHECKS = ("install", "tests", "coverage", *regression.CHECKS)
 GIT_CHECKS = ("outside_module", "secrets")
 REPO_NAME = re.compile(r"^[a-z0-9][a-z0-9._-]{0,99}$")
+COMMIT = re.compile(r"^[0-9a-f]{40}$")
+PINNED = "pinned"                        # the folder of an OCA library with the fixed commits (runner/refs_sync.py)
 # How long the caller waits for the sandbox: all steps at their limits, and a little more than the sandbox itself allows
 ANSWER_TIMEOUT = INSTALL_TIMEOUT + regression.UPGRADE_LIMIT + regression.STANDARD_LIMIT + 600
 LOCK_WAIT = int(os.environ.get("CHECK_LOCK_WAIT", "600"))
@@ -281,8 +285,9 @@ def library_allowed(cwd, path):
 
 def oca_setup(cwd):
     """The client's OCA repositories for this run (oca.json, written by the runner), as
-    {"library", "repos": {name: path}, "commits": {name: commit}, "others": {module: repo}, "problems": [...]}."""
-    setup = {"library": "", "repos": {}, "commits": {}, "others": {}, "problems": [], "edition": "community",
+    {"library", "repos": {name: path}, "commits": {name: commit}, "others": {module: repo}, "newer": {module: repo},
+    "problems": [...]}. newer: modules the client's own repositories have today, but not at the client's commit."""
+    setup = {"library": "", "repos": {}, "commits": {}, "others": {}, "newer": {}, "problems": [], "edition": "community",
              "enterprise": "", "enterprise_commit": "", "enterprise_modules": {}}
     path = os.path.join(cwd, "oca.json")
     if not os.path.isfile(path):
@@ -291,6 +296,7 @@ def oca_setup(cwd):
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
         names = [str(n) for n in data.get("repos") or []]
+        fixed = {str(k): str(v) for k, v in (data.get("commits") or {}).items()}
         lib = library_path(cwd, data.get("library"))
         setup["edition"] = "enterprise" if str(data.get("edition", "")).lower() == "enterprise" else "community"
         ent = library_path(cwd, data.get("enterprise"))
@@ -318,20 +324,25 @@ def oca_setup(cwd):
     except (OSError, ValueError, AttributeError):
         manifest = {}
     for name in names:
-        full = os.path.join(lib, name)
+        commit = fixed.get(name, "")
+        full = os.path.join(lib, PINNED, name, commit) if commit else os.path.join(lib, name)
         if not REPO_NAME.match(name) or ".." in name:
             setup["problems"].append(f"{name!r} is not an OCA repository name")
+        elif commit and not COMMIT.match(commit):
+            setup["problems"].append(f"the commit of OCA repository {name} is not a commit")
+        elif commit and not os.path.isdir(full):             # never another commit instead
+            setup["problems"].append(f"OCA repository {name} is not in the OCA library at the client's commit {commit[:12]}")
         elif not os.path.isdir(full):
             setup["problems"].append(f"OCA repository {name} is on the client's list but not in the OCA library yet")
         else:
             setup["repos"][name] = full
-            setup["commits"][name] = str((manifest.get(name) or {}).get("commit") or "")
+            setup["commits"][name] = commit or str((manifest.get(name) or {}).get("commit") or "")
     # modules of other OCA repositories in the library: only to say where a missing module could come from
     try:
         for other in sorted(os.listdir(lib)):
-            if other not in setup["repos"] and not other.startswith(".") and os.path.isdir(os.path.join(lib, other)):
-                for module in modules_in(os.path.join(lib, other)):
-                    setup["others"].setdefault(module, other)
+            if other != PINNED and not other.startswith(".") and os.path.isdir(os.path.join(lib, other)):
+                for module in modules_in(os.path.join(lib, other)) if other not in setup["repos"] or fixed.get(other) else ():
+                    setup["newer" if other in setup["repos"] else "others"].setdefault(module, other)
     except OSError:
         pass
     return setup
@@ -400,6 +411,11 @@ def dependency_check(repo, module, manifest, oca):
                 problems.append(f"{name}{chain} is in OCA repository {other}, which is not one of this client's OCA "
                                 f"repositories ({client_oca}). Do not depend on it: build what is needed inside "
                                 f"{module}, or propose {other} at Gate 1")
+            elif oca.get("newer", {}).get(name):
+                newer = oca["newer"][name]
+                problems.append(f"{name}{chain} is not in OCA repository {newer} at the commit this client runs "
+                                f"({oca['commits'].get(newer, '')[:12]}); only a later commit has it. Do not depend on it: build "
+                                f"what is needed inside {module}, or an admin updates the client's OCA versions first")
             elif oca.get("edition") == "enterprise" and not oca.get("enterprise"):
                 problems.append(f"{name}{chain} is not in Odoo {ODOO_SERIES} Community, not in the client's repository "
                                 f"and not in the client's OCA repositories ({client_oca}). If it is an Odoo Enterprise "
@@ -444,6 +460,14 @@ def dependency_check(repo, module, manifest, oca):
         return check(True, f"{len(seen)} module(s) resolved; {'; '.join(parts)}, the rest standard Odoo or the "
                            "client's repository"), facts, paths
     return check(True, f"{len(seen)} module(s) resolved: standard Odoo or the client's repository"), facts, paths
+
+
+def library_folder(addons):
+    """The library an addons folder belongs to, if any: <library>/<repo>, or <library>/pinned/<repo>/<commit>."""
+    above = os.path.dirname(addons)
+    if os.path.basename(os.path.dirname(above)) == PINNED:
+        return os.path.dirname(os.path.dirname(above))
+    return above
 
 
 class LibraryLock:
@@ -536,7 +560,7 @@ class Database:
         keep["PYTHONDONTWRITEBYTECODE"] = "1"        # no __pycache__ left in the client's repository
         keep["PYTHONNOUSERSITE"] = "1"               # no Python package from a home folder
         with contextlib.ExitStack() as locks:
-            for folder in sorted({os.path.dirname(a) for a in addons}):
+            for folder in sorted({library_folder(a) for a in addons}):
                 locks.enter_context(LibraryLock(folder, True))           # only a shared library has a lock
             log, code = run_logged(cmd, timeout, {**keep, **(env or {})}, stdin)
         return (log + f"\nstopped after {timeout} seconds" if code == -1 else log), code
