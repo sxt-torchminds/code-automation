@@ -426,6 +426,8 @@ def t_happy():
     spec = runner_request(f"{run}-remember-1")["input"]["as_built"]
     check(spec["text"].startswith("# As-built spec: Happy path") and {k: spec[k] for k in ("module_version", "pull_request", "commit")}
           == {"module_version": "20.0.1.0.0", "pull_request": row["pr_url"], "commit": row["commit"]} and spec["module"], f"as-built spec: {spec}")
+    # and what is filed below it: the release notes, and what a deployment needs
+    check(spec["release_notes"] == f"- New module {spec['module']}." and spec["deployment"].startswith(f"- **Module:** `{spec['module']}`, version 20.0.1.0.0"), f"below the spec: {spec}")
     spec_file = f"projects/happy-path/specs/{run}.md"
     check(row["summary"] == "2 lessons and the as-built spec committed to the memory repo (simulated).", row["summary"])
     check(any(k[0] == "stage sent" and k[1] == "remember" for k in kinds(run)), "remember not sent")
@@ -449,6 +451,11 @@ def t_happy():
                  "/models/sale_order.py", "USD 4.23", "Opus&nbsp;5.5,&nbsp;high", "Model"):
         check(part in report, f"the run report lacks {part!r}")
     check_formatted(report, "the run report")
+    for part in (f"Deployment and release notes What to do in production, read by the runner from the merged module. Module: {spec['module']}, version 20.0.1.0.0",
+                 "Install: the module is new", "New Python packages: num2words", f"New user groups: Credit limit manager ({spec['module']}.", f"Release notes New module {spec['module']}."):
+        check(part in re.sub(r"(?<=\() | (?=[,.)])", "", strip(report)), f"the run report lacks {part!r}: {strip(report)[:2500]}")
+    check(strip(report).count("Release notes") == 1 and strip(report).index("Deployment and release notes") < strip(report).index("What changed"), "the release notes are not in one place")
+    check("what to do at deployment" in body, "the done email does not say that the report has it")
     for part in ("From requirement to test The requirements and criteria are from the approved specification", "AC-1 Test: TestCreditLimit.test_ac1_blocked Code: x_happy_path/models/sale_order.py: SaleOrder.action_confirm",
                  "Not covered: The email to the finance team", "AC-3 Test: TestCreditLimit.test_ac3_standard Code: not named by the review", "Not covered: A speed goal"):
         check(part in strip(report), f"the run report lacks {part!r}: {strip(report)[:4000]}")

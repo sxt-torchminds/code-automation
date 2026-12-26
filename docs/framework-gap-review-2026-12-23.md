@@ -42,7 +42,8 @@ kept in the client's memory. The rest is open.
 
 **Update, 2026-12-26:** I is built and tested on the laptop: a table follows every requirement to its criteria, tests and code. K is built: GitHub runs the
 tests that need no Odoo and no secret for every push and pull request. 7 is built and tested on the laptop: a warning when the module's licence may not fit
-one of its dependencies. 6 is built and tested on the laptop: people hear when a client has no glossary.
+one of its dependencies. 6 is built and tested on the laptop: people hear when a client has no glossary. 10 is built and
+tested on the laptop: the release notes and what a deployment needs are kept with the as-built spec.
 
 ## 1. The order I recommend
 
@@ -226,7 +227,7 @@ USD 350, while the two live runs cost about USD 2 each, so it will not notice a 
 | 7 | Licence decision | Smaller | Partly there: the pull request marks AGPL modules with "check the licence terms", and Gates 1 and 3 show licences. Missing: a warning when an LGPL or proprietary module depends on an AGPL one. **Fixed 2026-12-26** (`runner/README.md`, Licence warning): found in the manifests, also through other modules, and shown at Gate 1, in the pull request, at Gate 3 and in the report; it stops nothing. Gate 2 also refused two correct licence names of Odoo ("GPL-3 or any later version", the same for GPL-2): corrected. Not covered: whether the software is passed on at all, and the client's other modules that depend on the changed one |
 | 8 | Knowledge graph, Odoo documentation | Teammates | See F. The Odoo documentation is optional: the agent reads the source, which is more exact |
 | 9 | Golden set and metrics | Later | Needs the playbooks first. Do J now |
-| 10 | As-built extras | Smaller | Release notes already exist (retro prompt, closing email, report). The diagram comes from the teammates' graph. The real gap is H |
+| 10 | As-built extras | Smaller | Release notes already exist (retro prompt, closing email, report). The diagram comes from the teammates' graph. The real gap is H (fixed 2026-12-25). **What was still missing, fixed 2026-12-26** (`runner/README.md`, Deployment): the memory kept the spec without the release notes, and nobody was told in one place what a deployment takes. The runner now reads the version, install or upgrade, new Python packages and new user groups from the merged module; the run report shows them with the release notes, and both are filed below the spec. Not covered: the deployment itself, and a diagram. Not yet seen with the real Claude |
 | 11 | Pilot on Odoo 20 only, 16 later | **Do not follow** | The framework says the opposite: version 1 is "Odoo 16 Community only", Odoo 20 by week 8. You support both, so choose by the real pilot client. Starting with one client and two categories is still right |
 | 12 | Memory review dates | Later | Useful after some months of lessons |
 | 13 | Create repositories from the form | **Do not do** | It needs the "Administration: write" permission for the App, a large new right for a task done once per client. Use a GitHub template repository and a short checklist |
@@ -254,7 +255,7 @@ USD 350, while the two live runs cost about USD 2 each, so it will not notice a 
 | AI review and pull request | Met | Met | |
 | Gate 3 in GitHub | Met | Partial | Reviewer and commit not checked (C) |
 | Gate 4 | Met | Partial | Repair after a squash merge (D) |
-| Deploy and as-built | Partial | Partial | Release notes exist; the spec is kept since 2026-12-25 (H) |
+| Deploy and as-built | Partial | Partial | Release notes exist; the spec is kept since 2026-12-25 (H), with the release notes and what a deployment needs since 2026-12-26 (10). The deployment itself is done by people |
 | Category playbooks | Gap | Teammates | Connection needed (F) |
 | Knowledge graph | Gap | Teammates | Connection needed (F) |
 | Odoo source, OCA, version rules | Met | Met | OCA commits fixed since 2026-12-25 (M) |

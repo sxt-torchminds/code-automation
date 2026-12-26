@@ -9,6 +9,7 @@ n8n calls it over HTTP inside Docker (`http://runner:8000`); no port is publishe
 | `Dockerfile.gate2-16` | The Odoo 16.0 Gate 2 sandbox (service `odoo-check-16`): the pinned official `odoo:16.0` image with coverage, OCA's lint tools for 16.0 and the same check scripts |
 | `app.py` | Small web service, Python standard library only (endpoints below) |
 | `stages.py` | The real stages: analyse, build, review, retro (Claude Code, headless) and remember |
+| `deployment.py` | What a person needs to bring a merged change to production, and what is filed below the as-built spec (below, Deployment) |
 | `traceability.py` | The table from the customer's requirements to criteria, tests and code (below, From requirement to test) |
 | `prompts/` | Built-in instructions for each stage, used where `playbooks/<category>/` has none ([prompts/README.md](prompts/README.md)) |
 | `check_server.py` | The Gate 2 sandboxes (services `odoo-check` for 20.0, `odoo-check-16` for 16.0): run `adapters/odoo/check.py` on a copy of the files, away from every secret and every run's workspace |
@@ -102,8 +103,8 @@ Job files are deleted 30 days after delivery (see Workspace, Cleanup).
 | `analyse` | Reads the spec documents and the client's memory; asks questions, or writes the technical spec draft (`details.ts_draft`, module name, acceptance criteria, requirements, category) | reads only | USD 40 |
 | `build` | Two steps in one agent session, on branch `run/<run-id>`. **Tests:** the agent writes only the tests; the runner proves that they fail without the change, commits and pushes them. **Code:** the agent writes the module and runs the Gate 2 checks itself until they pass (at most five full runs); then the runner runs them once more, commits and pushes. See Tests first | edits `repo/` only | USD 70 |
 | `review` | A second agent (new session) reviews the change against the spec and fixes small things; the runner keeps the fixes only if Gate 2 still passes, then opens (or updates) the pull request with the checks, the review and the spec | edits `repo/` only | USD 45 |
-| `retro` | After the merge: as-built spec, release notes, at most five lessons for the client's memory | reads only | USD 35 |
-| `remember` | Files the lessons kept or added at Gate 5 (`client/` or `projects/<project>/lessons.md`) and the run's as-built spec in the memory repo, in one commit. See As-built specs | no | - |
+| `retro` | After the merge: as-built spec, release notes, what a deployment needs (from the runner), at most five lessons for the client's memory | reads only | USD 35 |
+| `remember` | Files the lessons kept or added at Gate 5 (`client/` or `projects/<project>/lessons.md`) and the run's as-built spec with its release notes in the memory repo, in one commit. See As-built specs | no | - |
 
 The caps are Claude Code's `--max-budget-usd` per stage (`STAGE_BUDGET_ANALYSE`, `_BUILD`, `_REVIEW`, `_RETRO`); n8n's
 cost limit (`max_run_cost_usd`, USD 350) covers the whole run. A stage that hits its cap fails with the cost kept, and
@@ -134,15 +135,30 @@ ran with (`agent`), and the run report shows them per stage.
 **As-built specs.** The client's memory repository keeps the as-built spec of every run that reaches the end, also when no lesson is kept:
 
 - `projects/<project>/specs/<run-id>.md`: the spec as the retro wrote it, under a short header (run, date, project, client, module and its
-  version, Odoo version and edition, category, pull request, commit). A value that is not known says `not recorded`.
+  version, Odoo version and edition, category, pull request, commit). Below it: the release notes, and what a deployment needs. A value that is
+  not known, or a part that is missing, says `not recorded`.
 - `projects/specs.md`: one line per spec, newest first, made again from the headers each time. When a later run changed the same module,
   the older line names that run and says that the later one counts. Text people write above the marked line stays.
 - **What a run reads:** `CLAUDE.md` names the list and tells the agent to search it for its module and open only the specs it needs. The specs are
   records, not instructions. They are part of the memory clone, but nothing puts them in front of the agent.
-- **Secrets:** the scan takes them out of the spec and its header first, as for the lessons.
+- **Secrets:** the scan takes them out of the spec, its header, the release notes and the deployment part first, as for the lessons.
 - **Two pushes at once:** when another run or a person pushed in between, the runner starts again from their state (at most 6 times, then a retry is
   offered). A push GitHub refuses for another reason fails the stage with that reason. The run report holds the lessons and the spec in every case.
-- **Sent twice:** a retry files no lesson twice, and the same run's spec replaces its earlier one.
+- **Sent twice:** a retry files no lesson twice, and the same run's spec replaces its earlier one. Specs filed before 2026-12-26 have no release notes and stay as they are.
+
+**Deployment** (`deployment.py`). After the merge a person installs the change in production. The retro stage tells them what that takes, in the run
+report ("Deployment and release notes", near the top) and below the as-built spec:
+
+- **Read by the runner,** not told by the agent: the module in the base branch now, compared with the commit the run's first build started from. After a failed
+  UAT that is still the state before the first merge, so nothing of the first round is missing.
+- **What it says:** the module and its version; install or upgrade, with the version before and new migration scripts; new Python packages and programs
+  (`external_dependencies`); new user groups, because somebody has to give them to people; the OCA modules to install first, with their commits and Python
+  packages, and Enterprise modules, as the last review found them.
+- **The agent's release notes** add what the code cannot say: settings to make, data to enter.
+- **Not known** is said, never guessed: a run whose first build was before the test-first proof does not say what was there before. A module that is not in the
+  base branch gets no such text. A problem while reading it is logged (`deployment_not_known`) and never fails the stage.
+- **Not covered:** the version production really has, groups made by Python code, access that existing groups gain (the as-built spec
+  has that), and the deployment itself.
 
 **The run's workspace**, `/work/<run-id>/`, carries the run across gates (days apart):
 
@@ -509,6 +525,10 @@ What `remember` writes to the client's memory repository (lessons, as-built spec
 git repository in place of GitHub, in a throwaway container (seconds). That the next run finds the spec is in the stages' tests (`Stages.test_2g`):
 
     docker run --rm --init --network none --entrypoint python3 -e RUNNER_DIR=/runner -v "$PWD/runner/tests:/t:ro" code-automation/runner:dev /t/test_memory.py
+
+What a deployment needs and what is filed below the as-built spec, in a throwaway container (a second). How the stages use it: `Stages.test_2h`, `3a`:
+
+    docker run --rm --init --network none --entrypoint python3 -e RUNNER_DIR=/runner -v "$PWD/runner/tests:/t:ro" code-automation/runner:dev /t/test_deployment.py
 
 The table from requirement to test, in a throwaway container (seconds). How the stages use it is in the stages' tests (`Stages.test_9h`, `9i`, `1`):
 

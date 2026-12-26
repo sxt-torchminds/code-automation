@@ -139,12 +139,37 @@ class Remember(unittest.TestCase):
             "run": "R-20261225-10", "project": "Customer credit limit", "client": "acme", "module": "x_credit_limit",
             "module_version": "20.0.1.0.0", "odoo": "20.0 community", "category": "enhancement",
             "pull_request": "https://github.com/acme-co/acme-addons/pull/1", "commit": "a" * 40})
-        self.assertEqual(body.strip(), "# TS as built\n\nNo differences.")
+        self.assertEqual(body.strip(), "# TS as built\n\nNo differences.\n\n# Release notes\n\nnot recorded\n\n# Deployment\n\nnot recorded",
+                         "a request from before the release notes were sent: the file says that they are missing")
         line, = [x for x in shown(LIST).splitlines() if x.startswith("- ")]
         for part in ("x_credit_limit", "20.0.1.0.0", "Customer credit limit", "enhancement", written[:10], "R-20261225-10",
                      "(customer-credit-limit/specs/R-20261225-10.md)"):
             self.assertIn(part, line)
         self.assertIn("client/conventions.md", files(), "earlier memory is kept")
+
+    def test_the_release_notes_are_below_the_spec(self):
+        """In the same file and commit. A retry files them once, and the same run's later notes take the place of the first."""
+        more = {"release_notes": "## Release notes\n\n- A credit limit per customer.\r\n- Set it on the contact.", "deployment": "- **Module:** `x_credit_limit`, version 20.0.1.0.0"}
+        path = "projects/customer-credit-limit/specs/R-20261225-50.md"
+        first = self.remember("R-20261225-50", [], spec(**more))
+        self.assertEqual((len(log()), first["files_changed"]), (2, [path, LIST]))
+        text = shown(path)
+        self.assertTrue(text.endswith("No differences.\n\n# Release notes\n\n- A credit limit per customer.\n- Set it on the contact.\n\n"
+                                      "# Deployment\n\n- **Module:** `x_credit_limit`, version 20.0.1.0.0"), text)
+        again = self.remember("R-20261225-50", [], spec(**more))
+        self.assertEqual((again["commit"], again["files_changed"]), (first["commit"], []))
+        self.assertEqual(self.remember("R-20261225-50", [], spec(**{**more, "release_notes": "- Corrected."}))["files_changed"], [path])
+        self.assertIn("# Release notes\n\n- Corrected.\n\n# Deployment", shown(path))
+        self.assertNotIn("Set it on the contact", shown(path))
+
+    def test_a_file_of_before(self):
+        """A spec filed before the release notes were kept stays as it is, and is still in the list."""
+        old = '---\nrun: "R-20261225-51"\nwritten: "2026-12-25 10:00:00"\nproject: "Old"\nmodule: "x_old"\n---\n\n# Old spec\n'
+        push({"projects/old/specs/R-20261225-51.md": old})
+        self.remember("R-20261225-52", [], spec(release_notes=None, deployment=None))
+        self.assertEqual(shown("projects/old/specs/R-20261225-51.md"), old.strip())
+        self.assertIn("R-20261225-51.md", shown(LIST))
+        self.assertEqual(shown("projects/customer-credit-limit/specs/R-20261225-52.md").count("not recorded"), 2)
 
     def test_no_lessons(self):
         r = self.remember("R-20261225-11", [], spec())
@@ -224,8 +249,9 @@ class Remember(unittest.TestCase):
         self.assertEqual(len([x for x in shown(LIST).splitlines() if x.startswith("- ")]), 1)
 
     def test_secrets_stay_out(self):
-        r = self.remember("R-20261225-17", [lesson(statement=f"Key {TOKEN}.")], spec(f"# Spec\n\nUses {TOKEN} to sign in."), project="Limits")
-        self.assertIn("took 2 secrets out", r["summary"])
+        r = self.remember("R-20261225-17", [lesson(statement=f"Key {TOKEN}.")], spec(f"# Spec\n\nUses {TOKEN} to sign in.", release_notes=f"- Enter {TOKEN}.",
+                                                                                             deployment=f"- Group {TOKEN}"), project="Limits")
+        self.assertIn("took 4 secrets out", r["summary"])
         everything = "".join(shown(f) for f in files())
         self.assertNotIn(TOKEN, everything)
         self.assertIn("Uses [removed by the secret scan] to sign in.", everything)

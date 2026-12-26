@@ -83,7 +83,7 @@ had its full time since it started.
 | | Live runs: a review with comments on lines of code passes those comments to the build with the review's summary |
 | Gate 3 merged | **Gate 4** (`gate4_enabled`): Released → retro; UAT failed + defects + comment → build with the feedback, on a run branch started again from the merged base branch, then a new pull request (`runner/README.md`, The run branch after a merge) |
 | retro done | **Gate 5**: keep, edit (wording, level: client or project) or reject each lesson, and optionally add one → `remember` with the kept and added ones and the as-built spec. No lesson proposed: `remember` at once, without a gate |
-| Gate 5 decided, or no lesson proposed | `remember` files the lessons and the as-built spec in the client's memory repo → done. It runs for the spec alone too, also when Gate 5 expired (the run then ends as expired); a run with neither is done at once |
+| Gate 5 decided, or no lesson proposed | `remember` files the lessons and the as-built spec, with the release notes and what a deployment needs, in the client's memory repo → done. It runs for the spec alone too, also when Gate 5 expired (the run then ends as expired); a run with neither is done at once |
 | a temporary failure, or no result in time | **Retry** gate: Retry (same input, new attempt) or Stop. At most 2 retries per stage |
 | a permanent failure | run failed |
 | a gate not answered within `gate_expiry_hours` | run expired; at Retry, Cost limit and a failed Gate 2: run failed, with the reason (a reminder is sent first, after `reminder_hours`) |
@@ -388,11 +388,12 @@ Nothing is shown for a run without a list. The checks are the runner's (`runner/
 Every run that ends (done, rejected, closed, expired, failed) gets a run report, as the framework asks: what changed,
 the decisions made, time and token cost. The closing email carries a summary (files changed, release notes, time and
 cost by stage, every decision) and the full report as an attachment: a web page, or a Word copy with a Google Doc link
-when Google Drive is on. The report holds the run's facts and outcome, lead time and agent time, the files changed and
+when Google Drive is on. The report holds the run's facts and outcome, lead time and agent time, what a deployment needs with the release notes in one
+section (`runner/README.md`, Deployment; only for a run that reached the retro), the files changed and
 the Gate 2 checks, the table from every requirement of the document to its criteria, tests and code (`runner/README.md`, From requirement to test; a run that
 ends before the review shows the requirements and criteria of its last draft), every decision with its comment, the model and effort, attempts, time and cost per stage (from the
 runner's result, `agent`; see `runner/README.md`, "Stages"), the Gate 5 lessons, the review
-findings, the release notes and the as-built spec. The email and the report also say where the as-built spec is kept in the client's memory
+findings and the as-built spec. The email and the report also say where the as-built spec is kept in the client's memory
 repository (a link to that commit on a live run), or that it is only in the report. When `remember` fails, the run ends as `failed: remember`: the
 change is finished, and the email says that the lessons and the spec are in the attached report. `ca_runs` keeps the figures (`cost_usd`, `cost_by_stage`,
 `agent_minutes`, `files_changed`) for the metrics. On test runs the costs are sample figures and say so.
@@ -547,7 +548,7 @@ node n8n/tests/test_markdown.js [file.md ...]
 | `clients` | Admin token required; every bad field listed; an Odoo version the runner cannot build refused with the reason; duplicate name or repo refused; a repo the app cannot reach refused; a new client is saved, put on the intake form, confirmed by email, and starts runs from its own branch with its own profile; deactivated, it is off the form and refused (GitHub check simulated) |
 | `category` | "Not sure": analyse suggests the category, Gate 1 shows why and preselects it, the submitter changes it, the build gets the confirmed one; a chosen category the agent agrees with is a fact, not a field; one it disputes is asked, the requester's preselected |
 | `category_form` | The category Form on every way in: chosen by the requester, suggested by the agent and confirmed, and chosen at Gate 1 instead of another one; Gate 1 offers the three categories, the record and events show Form, the build is sent `form` |
-| `happy` | Gate 1 lists each requirement without a criterion or only partly covered, with the reason, and the report has the table from requirement to test; every gate by its page, Gate 4 released, a lesson kept with edited wording and one added by the submitter; record, events, memory decisions, closing email with the run report summary and the full report attached (every section), cost per stage in the record; the FS file reaches the runner byte for byte (SHA-256); the spec's field table and code block are real ones on the page, in the email and in the report |
+| `happy` | The release notes and what a deployment needs go to the memory with the as-built spec, and are one section of the report; Gate 1 lists each requirement without a criterion or only partly covered, with the reason, and the report has the table from requirement to test; every gate by its page, Gate 4 released, a lesson kept with edited wording and one added by the submitter; record, events, memory decisions, closing email with the run report summary and the full report attached (every section), cost per stage in the record; the FS file reaches the runner byte for byte (SHA-256); the spec's field table and code block are real ones on the page, in the email and in the report |
 | `questions_reject` | Questions loop; the answers reach analyse; Gate 1 Request changes needs a comment, reaches analyse as feedback (not a note), the next draft is v2 and the record names v1; closed at Gate 3 |
 | `requirements` | A draft without a list of requirements (project name with `[no-list]`): Gate 1 and the report say nothing about it. A list with mistakes (`[wrong-list]`): Gate 1 names each one; rejected there, the report shows the planned table without tests and code |
 | `gate1_reject` | Gate 1 Reject needs a comment; the run closes as `rejected: Gate 1` without building; the page and the email give the reason |

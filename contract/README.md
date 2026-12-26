@@ -31,7 +31,7 @@ that would break it is replaced by `failed` / `invalid_output`.
 | `build` | Gate 1 approved; Gate 2 failed and a person chose Try again; Gate 3 changes requested; Gate 4 UAT failed; questions answered | `resume_session` (the analyse session), `answers`, `feedback` (Gate 3, with the review's line comments on a live run; Gate 4, with the UAT defect count; after Try again also gate `gate2`, whose comment lists the failed checks, one per line) |
 | `review` | Gate 2 passed | `feedback`: every Gate 3 and Gate 4 change request so far, as the build got it. They count like the approved spec |
 | `retro` | Gate 3 merged (and Gate 4 released, when Gate 4 is on) | `feedback`, as for `review` |
-| `remember` | Gate 5 (also when it expired), or the retro when it proposed no lesson; not when there is neither a kept lesson nor an as-built spec | `entries`: the kept lessons with final wording, level, evidence, curator and source run (may be empty). `as_built`: the retro's as-built spec with what its header names: `text`, `module`, `module_version`, `pull_request`, `commit` (the merged one). Only `text` is required; without `as_built` only the lessons are filed |
+| `remember` | Gate 5 (also when it expired), or the retro when it proposed no lesson; not when there is neither a kept lesson nor an as-built spec | `entries`: the kept lessons with final wording, level, evidence, curator and source run (may be empty). `as_built`: the retro's as-built spec (`text`), what is filed below it (`release_notes`, `deployment`), and what its header names: `module`, `module_version`, `pull_request`, `commit` (the merged one). Only `text` is required, and what is missing is filed as `not recorded`; without `as_built` only the lessons are filed |
 
 Any stage may also get `notes`: what people wrote with an answer that sent nothing back (Approve, Merged, Released,
 Retry, Try again, Gate 5), oldest first, as `{gate, outcome, note, decided_by, at}`. The agent should follow them; they are
@@ -56,6 +56,9 @@ Absent or empty means no OCA, exactly as before.
   licence a person has to look at, with the sentence people read in `text`. It never makes a stage fail. An empty list means nothing to say; a
   result without it is from before the runner looked, or from a draft that names no dependencies. `analyse` also returns the module's `license`, and each
   verified proposal its own `license_warnings`: what adding it would mean.
+- `retro` returns `details.deployment`: what a person needs to bring the merged change to production, a Markdown list the runner writes from the module before the
+  run and as merged (version, install or upgrade, new Python packages, new user groups, OCA and Enterprise modules). Absent when the module is not in the base branch,
+  or from before the runner looked.
 - `analyse` returns `details.glossary` (`{state, examples, url, problem}`): whether the client's memory has a glossary with the client's own words (`there`,
   `missing`, `empty`, `unknown`), and where to write it. A result without it is from a client without a memory repository, or from before the runner looked.
 - `build` and `review` get `input.oca_decisions` (`[{repo, modules, added, decided_by}]`) and follow them.

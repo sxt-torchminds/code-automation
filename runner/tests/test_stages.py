@@ -665,6 +665,9 @@ class Stages(unittest.TestCase):
         self.assertEqual(cands["M3"]["level"], "project")
         self.assertEqual(r["details"]["release_notes"], "- Customers have a credit limit.")
         self.assertEqual((r["details"]["module"], r["details"]["module_version"]), (MODULE, ""), "not merged in this test: no version")
+        self.assertNotIn("deployment", r["details"], "nothing is said about a module that is not merged")
+        with open(os.path.join(ws, "run.json")) as fh:
+            self.assertEqual(json.load(fh)["needs"], {"oca": [], "enterprise": []}, "the review keeps what the module depends on")
         self.assertTrue(os.path.exists(os.path.join(ws, "report", "ts_asbuilt.md")))
 
         r = self.run_stage(request(run, "remember", entries=[
@@ -1030,7 +1033,8 @@ class Stages(unittest.TestCase):
         with open(os.path.join(ws, "CLAUDE.md")) as fh:
             self.assertNotIn("specs.md", fh.read())
         d = r["details"]
-        r = self.run_stage(req(run, "remember", entries=[], as_built={"text": d["ts_asbuilt"], "module": d["module"], "module_version": d["module_version"]}))
+        self.assertIn("what was there before this run is not recorded", d["deployment"], "a run whose tests were not proven by this runner")
+        r = self.run_stage(req(run, "remember", entries=[], as_built={"text": d["ts_asbuilt"], "release_notes": d["release_notes"], "deployment": d["deployment"], "module": d["module"], "module_version": d["module_version"]}))
         self.assertEqual((r["status"], r["details"]["spec"]), ("done", f"projects/customer-credit-limit/specs/{run}.md"), r.get("error"))
         self.run_stage(req("R-20261220-0028", "analyse"))
         last = calls()[-1]
@@ -1041,6 +1045,50 @@ class Stages(unittest.TestCase):
         self.assertNotIn("No differences.", text + json.dumps(last["argv"]), "the spec itself is not put in front of the agent")
         with open(os.path.join(last["cwd"], "memory", "projects", "specs.md")) as fh:
             self.assertIn("- `x_spec_probe 20.0.1.2.0` ·", fh.read())
+        with open(os.path.join(last["cwd"], "memory", "projects", "customer-credit-limit", "specs", run + ".md")) as fh:
+            self.assertRegex(fh.read(), r"# Release notes\n\n- Customers have a credit limit\.\n\n# Deployment\n\n- \*\*Module:\*\* `x_spec_probe`, version 20\.0\.1\.2\.0\n")
+
+    def test_2h_what_a_deployment_needs(self):
+        """The retro compares the merged module with the one from before the run's first build, and names what the review found it needs."""
+        run, name, group = "R-20261220-0029", "our-co/deploy-addons", '<odoo><record id="{}" model="res.groups"><field name="name">{}</field></record></odoo>'
+        files = lambda version, xml, python: {"x_dep/__manifest__.py": repr({"name": "D", "version": version, "data": ["security/g.xml"],      # noqa: E731
+                                                                            "external_dependencies": {"python": python}}), "x_dep/security/g.xml": xml}
+        bare = make_remote(name, files("20.0.1.0.0", group.format("group_a", "Users"), ["num2words"]))
+        GH.installed.add(name)
+        self.addCleanup(GH.installed.discard, name)
+        before = sh("git", "--git-dir", bare, "rev-parse", "main")
+        me = os.path.join(TMP, "deployer")
+        sh("git", "clone", "-q", bare, me)
+        for path, text in {**files("20.0.1.1.0", group.format("group_b", "Managers"), ["num2words", "xlrd"]), "x_dep/migrations/20.0.1.1.0/post-a.py": "x"}.items():
+            write(os.path.join(me, path), text)
+        sh("git", "add", "-A", cwd=me)
+        sh("git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "merged", cwd=me)
+        sh("git", "push", "-q", "origin", "main", cwd=me)
+        ws = self.prepared(run)
+
+        def retro(**kept):
+            with open(os.path.join(ws, "run.json"), "w") as f:
+                json.dump({"module": "x_dep", **kept}, f)
+            scenario()
+            req = request(run, "retro")
+            req["client_profile"]["code_repo"] = f"https://github.com/{name}.git"
+            r = self.run_stage(req)
+            self.assertEqual(r["status"], "done", r.get("error"))
+            return r["details"].get("deployment")
+        proof = [{"ids": [], "before": before, "criteria": {}}, {"ids": ["CR-1"], "before": "f" * 40, "criteria": {}}]
+        text = retro(test_first=proof, needs={"oca": [{"module": "partner_ref", "repo": "partner-contact", "commit": "a" * 40}], "enterprise": []})
+        for part in ("at version 20.0.1.0.0 before this run", "migration script for 20.0.1.1.0 runs by itself", "**New Python packages:** `xlrd`.",
+                     "**New user groups:** Managers (`x_dep.group_b`)", "`partner_ref` (OCA/partner-contact at `aaaaaaaaaaaa`)"):
+            self.assertIn(part, text)
+        for gone in ("f" * 40, "; touch /tmp/x", "", None):                # a commit that is not there, and no commit at all
+            self.assertIn("is not recorded", retro(test_first=[{"ids": [], "before": gone, "criteria": {}}]))
+        write(os.path.join(me, "x_dep/__manifest__.py"), "broken(")
+        sh("git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-am", "never merged", cwd=me)
+        sh("git", "push", "-q", "origin", "HEAD:refs/heads/broken", cwd=me)
+        broken = sh("git", "rev-parse", "HEAD", cwd=me)
+        self.assertIn("is not recorded", retro(test_first=[{"ids": [], "before": broken, "criteria": {}}]), "a module that cannot be read is not new")
+        with mock.patch.object(stages.deployment, "look", side_effect=ValueError("odd")):
+            self.assertIsNone(retro(test_first=proof), "it never costs the retro")
 
     def test_2a_planted_git_settings_never_run(self):
         """A program named in the clone's Git settings by the agent does not run in the runner, and the setting is gone."""
@@ -1146,8 +1194,9 @@ class Stages(unittest.TestCase):
             self.assertIn("Change request CR-1 (gate4, UAT failed, by ana@example.com)", prompt)
             self.assertIn("count like the spec", prompt)
             mergeable(run, [model, tests])
-            stage(run, "retro", feedback=uat)
+            r = stage(run, "retro", feedback=uat)
             self.assertIn("Never call one unrequested", calls()[-1]["argv"][1])
+            self.assertIn("**Install:** the module is new", r["details"]["deployment"], "compared with before the run, not with the merge before the repair")
         with self.without_checks():
             with self.subTest("the next build of a repair goes on from the repair"):
                 before = tip(f"run/{run}")

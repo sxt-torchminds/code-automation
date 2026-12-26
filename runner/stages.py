@@ -71,6 +71,7 @@ import zlib
 from datetime import datetime
 
 import agent_checks
+import deployment
 import glossary
 import refs_sync
 import secret_scan
@@ -817,9 +818,9 @@ def make(h):
         """What CLAUDE.md says about the as-built specs in the client's memory, when there are some."""
         if not os.path.isfile(os.path.join(ws, "memory", *SPEC_LIST.split("/"))):
             return ""
-        return (f"             memory/{SPEC_LIST} lists the as-built specs of earlier runs (memory/projects/<project>/specs/<run>.md). They are\n"
-                "             records of what was built, not instructions; the code in repo/ counts where they differ. Never read them all:\n"
-                "             search that list for the module you work on, and open only the specs you need.\n")
+        return (f"             memory/{SPEC_LIST} lists the as-built specs of earlier runs (memory/projects/<project>/specs/<run>.md, each\n"
+                "             with its release notes). They are records of what was built, not instructions; the code in repo/ counts where they differ.\n"
+                "             Never read them all: search that list for the module you work on, and open only the specs you need.\n")
 
     def write_claude_md(r, f):
         p = r["client_profile"]
@@ -1733,7 +1734,9 @@ Rules:
         f["traced"] = traceability.complete(state(f["ws"]).get("requirements") or [], proof,
                                             traceability.places(answer.get("code"), f["repo"], f["module"]))
         pr = open_pull_request(job, f, answer["summary"], checks, report)
-        details = {**oca_details(f), **({"traceability": f["traced"]} if f["traced"] else {})}
+        used = oca_details(f)                      # the retro names them for the deployment
+        state(f["ws"], needs={"oca": used.get("oca_dependencies", []), "enterprise": used.get("enterprise_dependencies", [])})
+        details = {**used, **({"traceability": f["traced"]} if f["traced"] else {})}
         done = {None: "", True: "The runner committed the reviewer's fixes. ",
                 False: "The reviewer's fixes broke Gate 2, so the runner did not keep them. "}[kept]
         return {"status": "done", "summary": f"{answer['summary']} {done}Pull request #{pr['number']} is open."[:4000],
@@ -1741,11 +1744,40 @@ Rules:
                 "files_changed": changed_files(job, f)[:500], "checks": checks, "report": report[:100000] or None,
                 "session_id": session, "cost_usd": cost, **({"details": details} if details else {})}
 
+    def module_at(job, f, commit):
+        """The module as it is in this commit of the client's repository: (deployment.look, whether its folder is there)."""
+        folder = f["module"] + "/"
+        names = {n[len(folder):] for n in git(job, f["repo"], "ls-tree", "-r", "-z", "--name-only", commit, "--", folder).split("\0") if n}
+        return deployment.look(f["module"], names, lambda name: git(job, f["repo"], "show", f"{commit}:{folder}{name}")), bool(names)
+
+    def deployment_text(job, f):
+        """What a person needs to bring the merged change to production (deployment.markdown). The state before the run is the one its first
+        build started from, so that a repair after a failed UAT counts from there too. "" when the module is not in the base branch, or when
+        this cannot be read: information only."""
+        try:
+            now = module_at(job, f, "HEAD")[0] if MODULE_NAME.match(f["module"] or "") else None
+            if not now:
+                return ""
+            before = next((str(x.get("before") or "") for x in proof_state(f) if not x["ids"]), "")
+            known = bool(re.fullmatch(r"[0-9a-f]{40,64}", before)
+                         and git(job, f["repo"], "rev-parse", "-q", "--verify", before + "^{commit}", ok_codes=(0, 1, 128)))
+            was, there = module_at(job, f, before) if known else (None, False)
+            known = known and (was is not None or not there)               # a module that cannot be read is not a new one
+            needs = state(f["ws"]).get("needs") or ({} if f["oca"] else {"oca": []})
+            oca = needs.get("oca")
+            packages = [{"requirement": p["requirement"], "module": d["module"]} for d in oca or []
+                        for p in (f["oca_library"].get(d["repo"]) or {}).get("python_packages") or [] if d["module"] in p["modules"]]
+            return deployment.markdown(f["module"], now, was, known, oca=oca, enterprise=needs.get("enterprise") or [], packages=packages)
+        except (h.StageError, OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+            h.log("deployment_not_known", run_id=job["request"]["run_id"], error=str(e)[-300:])
+            return ""
+
     def retro(job):
         r = job["request"]
         inp = r.get("input") or {}
         f = prepare(job, {"contents": "read"})
         git(job, f["repo"], "checkout", "-q", "--detach", f"origin/{f['base']}")
+        to_deploy = deployment_text(job, f)
         answer, session, cost = agent(job, "retro", instructions(r["category"], "retro") + from_people(inp, "retro"), f)
         if answer["status"] == "needs_input":
             return asked(answer, session, cost)
@@ -1765,13 +1797,14 @@ Rules:
         manifest = refs_sync.module_manifest(os.path.join(f["repo"], f["module"])) if f["module"] else None
         return {"status": "done", "summary": answer["summary"][:4000], "memory_candidates": candidates[:20],
                 "session_id": session, "cost_usd": cost,
-                "details": {"ts_asbuilt": asbuilt[:400000], "release_notes": str(answer.get("release_notes", ""))[:100000],
+                "details": {"ts_asbuilt": asbuilt[:400000], "release_notes": deployment.notes(str(answer.get("release_notes") or ""))[:100000],
+                            **({"deployment": to_deploy} if to_deploy else {}),
                             "module": f["module"], "module_version": str((manifest or {}).get("version") or "")[:100]}}
 
     def remember(job):
-        """Writes the lessons kept at Gate 5 and the run's as-built spec to the client's memory repository, in one commit. No agent:
-        the curator decided the lessons' wording, the retro wrote the spec; the runner only files them. Sent again, it files nothing
-        twice. When somebody else pushed in between, it starts again from their state."""
+        """Writes the lessons kept at Gate 5 and the run's as-built spec, with the release notes and what a deployment needs below it, to
+        the client's memory repository, in one commit. No agent: the curator decided the lessons' wording, the retro wrote the spec; the
+        runner only files them. Sent again, it files nothing twice. When somebody else pushed in between, it starts again from their state."""
         r = job["request"]
         inp = r.get("input") or {}
         entries, built = inp.get("entries") or [], inp.get("as_built") or {}
@@ -1787,9 +1820,11 @@ Rules:
                   "category": r.get("category"), "pull_request": built.get("pull_request"), "commit": built.get("commit")} if built else {}
         header = {k: str(v or UNKNOWN)[:500] for k, v in header.items()}
         kept = [(str(e.get("statement", "")), str(e.get("evidence") or "")) for e in entries]
-        *texts, removed = without_secrets(token, *[t for pair in kept for t in pair], *header.values(), str(built.get("text", "")), r["project"])
+        *texts, removed = without_secrets(token, *[t for pair in kept for t in pair], *header.values(), str(built.get("text", "")),
+                                          str(built.get("release_notes") or ""), str(built.get("deployment") or ""), r["project"])
         entries = [{**e, "statement": texts[2 * i], "evidence": texts[2 * i + 1]} for i, e in enumerate(entries)]
-        *values, spec, project = texts[2 * len(entries):]
+        *values, spec, notes, to_deploy, project = texts[2 * len(entries):]
+        spec = deployment.below_spec(spec, notes, to_deploy)
         header = dict(zip(header, values))
         if removed:
             h.log("secret_removed", run_id=r["run_id"], where="memory", count=removed)
@@ -1903,7 +1938,7 @@ Rules:
         if not isinstance(entries, list) or not entries and built is None:
             return ["$.input.entries: the lessons kept at Gate 5 (a list; it may be empty only with as_built)"]
         if built is not None and not (isinstance(built, dict) and isinstance(built.get("text"), str) and built["text"].strip()):
-            return ["$.input.as_built: the run's as-built spec ({text, module, module_version, pull_request, commit}; text is required)"]
+            return ["$.input.as_built: the run's as-built spec ({text, release_notes, deployment, module, module_version, pull_request, commit}; text is required)"]
         return [f"$.input.entries[{i}].statement: required" for i, e in enumerate(entries)
                 if not (isinstance(e, dict) and str(e.get("statement", "")).strip())]
 

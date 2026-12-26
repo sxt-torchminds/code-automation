@@ -33,6 +33,7 @@ SUITES = {
     "test_regression.py": "what Gate 2 reads in a spec and a module before it tests an upgrade",
     "test_licences.py": "the warning about the licences of a module's dependencies",
     "test_glossary.py": "whether a client has a glossary, and that the starter's example rows never count as its words",
+    "test_deployment.py": "what a person needs to bring a change to production, and what is filed below the as-built spec",
     "test_traceability.py": "the table from requirement to criteria, tests and code",
     "test_secret_scan.py": "the secret scan before every push",
     "test_github_app.py": "the GitHub App: its tokens, and the signature of GitHub's messages",
@@ -48,7 +49,8 @@ PART = {
     "test_regression.py": ["Rules"],
     "test_stages.py": [*(f"Stages.test_{n}" for n in (
         "9d_categories", "10_runner_oca_endpoints", "2c_the_runner_scans_what_it_pushes", "2d_no_scan_no_push", "2e_review_and_pull_request",
-        "2f_lessons", "2g_the_next_run_finds_the_spec", "4a_each_stage_costs_only_its_own_calls", "4b_every_promised_document_fits",
+        "2f_lessons", "2g_the_next_run_finds_the_spec", "2h_what_a_deployment_needs",
+        "4a_each_stage_costs_only_its_own_calls", "4b_every_promised_document_fits",
         "4d_lessons_carry_the_local_date", "5_refusals", "6_model_settings", "7b_a_commit_that_cannot_be_had", "9_oca_library",
         "9f_time_for_the_checks", "9i_the_table_in_the_pull_request", "9j_licences_at_gate1", "9k_licences_of_the_change",
         "9l_the_clients_glossary")),

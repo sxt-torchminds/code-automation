@@ -498,14 +498,15 @@ const ocaReposOf = (run, decisions, results) => {
   return ocaEntries([...(run.oca_repos ?? []), ...ocaDecisionsOf(decisions).filter((o) => o.added)])
     .map((e) => e.commit ? e : { ...e, commit: seen.filter((s) => s.repo === e.repo).at(-1)?.commit ?? '' });
 };
-// The run's as-built spec as the retro wrote it, with what its header in the client's memory names (remember files it). Null when
-// the retro wrote none. The commit: the merged one (Gate 3), else the last one Gate 2 checked.
+// The run's as-built spec as the retro wrote it, with the release notes and what a deployment needs (filed below it), and what its
+// header in the client's memory names (remember files it). Null when the retro wrote none. The commit: the merged one (Gate 3), else the last one Gate 2 checked.
 const asBuiltOf = (decisions, results) => {
   const done = (stage) => results.filter((r) => r.stage === stage && r.body?.status === 'done').at(-1)?.body;
   const retro = done('retro'), review = done('review'), text = String(retro?.details?.ts_asbuilt ?? '');
   if (!text.trim()) return null;
   const merged = decisions.filter((d) => d.gate === 'gate3' && d.answer?.outcome === 'Merged').at(-1)?.answer.merge_check?.commit;
-  return { text, module: retro.details.module || done('analyse')?.details?.module || '', module_version: retro.details.module_version ?? '',
+  const below = Object.fromEntries(['release_notes', 'deployment'].map((k) => [k, String(retro.details[k] ?? '')]).filter(([, v]) => v.trim()));
+  return { text, ...below, module: retro.details.module || done('analyse')?.details?.module || '', module_version: retro.details.module_version ?? '',
     pull_request: review?.pull_request?.url ?? '', commit: merged || review?.commit || done('build')?.commit || '' };
 };
 const history = () => ({
@@ -1789,7 +1790,12 @@ if (finishing) {
     : planned.length ? `<h2>Requirements and acceptance criteria</h2><p>From the last specification draft. The run ended before the review, so tests and code are not listed.</p>`
       + docTable(['Requirement', 'What it asks for', 'Acceptance criteria', 'Not covered, and why'], planned.map((r) => [esc(r.id), esc(r.text), esc((r.criteria ?? []).join(', ')) || '<b>None</b>',
         esc(r.reason || ((r.criteria ?? []).length ? '' : 'no reason was given'))])) : '';
-  const docBody = `<h2>Summary</h2><p>${esc(j.reason || 'Done.')}</p>`
+  // For whoever installs the change: the runner's facts about the merged module, and the release notes. In one place, near the top.
+  const toDeploy = retroB?.details?.deployment ?? '', releaseNotes = retroB?.details?.release_notes ?? '';
+  const deployHtml = !toDeploy && !releaseNotes ? '' : `<h2>Deployment and release notes</h2>`
+    + (toDeploy ? `<p>What to do in production, read by the runner from the merged module.</p>` + docMd(toDeploy, 2) : '')
+    + (releaseNotes ? `<h3>Release notes</h3>` + docMd(releaseNotes, 3) : '');
+  const docBody = `<h2>Summary</h2><p>${esc(j.reason || 'Done.')}</p>` + deployHtml
     + `<h2>What changed</h2>` + (files.length ? `<ul>${files.map((f) => `<li>${MD_DOC.code(esc(f))}</li>`).join('')}</ul>` : '<p>No code was changed.</p>')
     + (checks.length ? `<h3>Gate 2: automated checks</h3>` + docTable(['Check', 'Result', 'Details'], checks.map(([k, c]) => [esc(k.replace(/_/g, ' ')), c.ok ? 'Passed' : '<b>Failed</b>', esc(c.summary)])) : '')
     + traceHtml + ocaHtml + licenceHtml
@@ -1798,7 +1804,6 @@ if (finishing) {
     + (run.mode !== 'live' ? '<p style="color:#6b7280;font-size:9pt">Test run: sample results and sample cost figures, nothing was charged.</p>' : '')
     + (lessons.length ? `<h2>Lessons (Gate 5)</h2>` + docTable(['Lesson', 'Decision', 'Level', 'Statement'], lessons.map((l) => [esc(l.id), l.decision === 'Keep' ? (l.added ? 'Added' : l.edited ? 'Kept, edited' : 'Kept') : 'Rejected', esc(l.decision === 'Keep' ? l.level : ''), esc(l.statement)])) : '')
     + (review?.report ? `<h2>Review findings</h2>` + docMd(review.report, 2) : '')
-    + (retroB?.details?.release_notes ? `<h2>Release notes</h2>` + docMd(retroB.details.release_notes, 2) : '')
     + (retroB?.details?.ts_asbuilt ? `<h2>As-built technical specification</h2>` + docMd(retroB.details.ts_asbuilt, 2) : '');
   report = { html: docHtml({ kicker: 'Run report', title: run.project, rows: [
       ['Run', esc(run.run_id)], ['Client', esc(`${run.client_name ?? run.client} (${run.client})`)], ['Category', esc(catLabel(row?.category ?? run.category))],
@@ -1810,7 +1815,7 @@ if (finishing) {
       ...(ocaRepos.length || ocaDeps.length ? [['OCA dependencies', esc(ocaDepsText || 'none')]] : [])],
     note: run.mode !== 'live' ? 'Test run: the agent was simulated.' : '', body: docBody }) };
 }
-const reportNote = finishing ? `<div style="font-size:13px;color:${C.muted};margin-top:16px">The full run report (what changed, the checks, every decision, time and cost${retroB?.details?.ts_asbuilt ? ', the as-built spec' : ''}${review?.report ? ', the review findings' : ''}) is attached.</div>` : '';
+const reportNote = finishing ? `<div style="font-size:13px;color:${C.muted};margin-top:16px">The full run report (what changed, the checks, every decision, time and cost${retroB?.details?.deployment ? ', what to do at deployment' : ''}${retroB?.details?.ts_asbuilt ? ', the as-built spec' : ''}${review?.report ? ', the review findings' : ''}) is attached.</div>` : '';
 const docsTable = dataTable(['Kind', 'File', 'Size'], run.documents.map((d) => [esc(d.kind), esc(d.name), `${Math.max(1, Math.round(d.bytes / 1024))} KB`]));
 let n;
 if (notice === 'started') {

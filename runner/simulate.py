@@ -11,6 +11,7 @@ test can prove that each piece of information reached the stage that needs it.
 """
 import re
 
+import deployment
 import glossary
 import traceability
 
@@ -322,7 +323,11 @@ def retro(request, outcome):
             "details": {"simulated": True,
                         "ts_asbuilt": f"# As-built spec: {request.get('project', '')}\n\nModule `{module}` as "
                                       "approved at Gate 1; no deviations.\n\n" + "\n".join(data_model(module)),
-                        "release_notes": f"- New module {module}.", "module": module, "module_version": "20.0.1.0.0"}}
+                        "release_notes": f"- New module {module}.", "module": module, "module_version": "20.0.1.0.0",
+                        # what the runner reads from the merged module: here a new one with a group and a Python package
+                        "deployment": deployment.markdown(module, {"version": "20.0.1.0.0", "python": ["num2words"], "programs": [], "scripts": [],
+                                                                   "groups": {f"{module}.{module}_group_manager": "Credit limit manager"}},
+                                                          None, True, oca=oca_dependencies(request))}}
 
 
 def remember(request, outcome):

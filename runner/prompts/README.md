@@ -11,7 +11,7 @@ for a run of category `<category>`, the runner reads `playbooks/<category>/syste
 | `tests.md` | Step 1 of the build: only the tests, until each criterion has one that fails without the change |
 | `build.md` | Step 2 of the build, in the same session: the module, until the Gate 2 checks pass |
 | `review.md` | A second agent reviews the change against the spec, fixes what it finds and names the code of each criterion |
-| `retro.md` | As-built spec, release notes and lessons for the client's memory |
+| `retro.md` | As-built spec, release notes (with what people must configure) and lessons for the client's memory |
 
 The runner adds the run's facts (`CLAUDE.md` in the run's workspace), the conventions (`rules/`, see
 `adapters/README.md` and `playbooks/README.md`), the answers, the feedback of change requests

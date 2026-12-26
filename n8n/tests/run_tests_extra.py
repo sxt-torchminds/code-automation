@@ -378,12 +378,15 @@ def t_delivered():
         wait_for(no_lessons, "remembering")
         sent = t.runner_request(f"{no_lessons}-remember-1")["input"]
         check(sent["entries"] == [] and sent["as_built"]["text"] == "# x" and sent["as_built"]["module"].startswith("x_")
-              and sent["as_built"]["module_version"] == "", f"remember got {sent}")
+              and sent["as_built"]["module_version"] == "" and sent["as_built"]["release_notes"] == "- x" and "deployment" not in sent["as_built"], f"remember got {sent}")
         deliver(no_lessons, "remember", 1, "done", summary="The as-built spec was committed to a/b (abc1234).", commit="abc1234",
                 details={"entries": 0, "spec": "projects/x/specs/y.md"})
         row = wait_for(no_lessons, "done")
         check(row["summary"] == "No lessons were proposed. The as-built spec was committed to a/b (abc1234)." and not row["gate5"], row["summary"])
-        check("projects/x/specs/y.md in the client's memory" in strip(mail_html(t.mail_waiting(no_lessons, "The run is complete", 60))), "the closing email")
+        mail = t.mail_waiting(no_lessons, "The run is complete", 60)
+        check("projects/x/specs/y.md in the client's memory" in strip(mail_html(mail)) and "what to do at deployment" not in strip(mail_html(mail)), "the closing email")
+        report = strip(t.attachment_text(mail, f"{no_lessons} run report.html"))
+        check("Deployment and release notes Release notes x" in report and "What to do in production" not in report, f"the report of an older retro result: {report[:1500]}")
 
     def retro_asks():
         decide(asks, "gate4", {"outcome": "Released", "defects": "0", "comment": ""})
