@@ -389,6 +389,7 @@ def t_happy():
                      "Requirements and acceptance criteria Every requirement of the specification documents", "REQ-2 Records that follow the rule work as in standard Odoo. AC-3"):
             check(part in page, f"the Gate 1 {where} lacks {part!r}: {page[:2500]}")
         check("does not fit the draft" not in page, f"the Gate 1 {where} speaks of a problem")
+        check("icence" not in page.replace("Licence: LGPL-3.", ""), f"the Gate 1 {where} speaks of licences without a reason")
     decide(run, "gate1", {"decision": "Approve", "comment": ""})
     wait_for(run, "waiting: Gate 3")
     _, page = decide(run, "gate3", {"outcome": "Merged", "comment": ""})
@@ -1482,18 +1483,25 @@ def t_oca_client():
         check("OCA modules" in page and f"Client's OCA repositories OCA/partner-contact at {PC[-40:-28]}" in page and "OCA/server-ux" in page,
               "Gate 1 lacks the client's OCA repositories with their commits")
         check('name="oca__' not in http("GET", link)[1], "Gate 1 asks about OCA although nothing was proposed")
+        # an LGPL-3 module on AGPL-3 ones: said at Gate 1 (page and email), at Gate 3 and in the report, and nothing is asked or stopped
+        licence = "x_oca_client_run is under LGPL-3 and depends on partner_firstname (AGPL-3, OCA/partner-contact), so it may have to be under AGPL-3 too."
+        for where, text in (("page", page), ("email", strip(mail_html(msg)))):
+            check("Licence of the module LGPL-3" in text and "Licences to check. This is a warning, not legal advice" in text and licence in text
+                  and "base_tier_validation (AGPL-3, OCA/server-ux)" in text, f"the Gate 1 {where} lacks the licence warning: {text[:2500]}")
         decide(run, "gate1", {"decision": "Approve", "comment": ""})
         row = wait_for(run, "waiting: Gate 3")
         check(runner_request(f"{run}-build-1")["client_profile"]["oca_repos"] == [PC, UX], "build lacks the OCA list")
         check(f"partner_firstname (OCA/partner-contact {PC[-40:-28]})" in row["oca_dependencies"], f"run record: {row['oca_dependencies']!r}")
         page = strip(http("GET", decision_link(run, "gate3")[1])[1])
         check("OCA dependencies" in page and "partner_firstname" in page and "same commits" in page and PC[-40:-28] in page, "Gate 3 lacks the OCA dependencies")
+        check("Licences to check." in page and licence in page and "decide before the merge" in page, "Gate 3 lacks the licence warning")
         decide(run, "gate3", {"outcome": "Closed without merging", "comment": "End of test."})
         wait_for(run, "closed: not merged")
         closed = mail_waiting(run, "closed")
         report = strip(attachment_text(closed, f"{run} run report.html"))
         check("OCA modules" in report and "partner_firstname" in report and "OCA/partner-contact" in report
               and "OCA dependencies" in report, "the run report lacks the OCA dependencies")
+        check("Licences to check Warnings for the person responsible for licences." in report and licence in report, "the run report lacks the licence warning")
         check(f"OCA repositories for this run: OCA/partner-contact at {PC[-40:-28]}" in report.replace(" ,", ","), "the run report lacks the commits")
         # set_oca: change the list (checked), refuse an unported one, empty it (no check needed)
         code, text = admin({"action": "set_oca", "client": key, "oca_repos": "server-ux, sale-workflow", "simulate": "ok",
@@ -1677,6 +1685,8 @@ def t_oca_gate1():
               and "Available on 20.0" in page and "OCA/l10n-malaysia" in page and "Cannot be added" in page,
               f"Gate 1 does not show the proposals: {page[:600]}")
         check("OCA/partner-contact" in strip(mail_html(msg)), "the Gate 1 email lacks the proposal")
+        check("A licence to check." in page and "If you add OCA/partner-contact: x_partner_names_oca is under LGPL-3 and depends on partner_firstname (AGPL-3" in page,
+              "Gate 1 does not say what adding the proposal means for the licence")
         check('name="oca__partner-contact"' in raw and 'name="oca__l10n-malaysia"' not in raw,
               "only a proposal checked for 20.0 can be added")
         _, page = decide(run, "gate1", {"decision": "Approve", "comment": ""}, expect=400)
@@ -1695,6 +1705,7 @@ def t_oca_gate1():
         close(run)
         report = strip(attachment_text(mail_waiting(run, "closed"), f"{run} run report.html"))
         check("OCA repositories for this run: none." in report and "Every stage used these commits" not in report, "the report speaks of commits of no repository")
+        check("to check" not in report, "the report warns about a licence, but the repository was not added")
         # 2. added
         run = start("sim-pass", "Partner names again [oca]", client=key)
         wait_for(run, "waiting: Gate 1")
@@ -1727,11 +1738,12 @@ def t_oca_gate1():
         report = strip(attachment_text(mail_waiting(run, "closed"), f"{run} run report.html"))
         check("Proposed at Gate 1" in report and "Added to the client" in report, "the run report lacks the Gate 1 OCA decision")
         # 3. a later run starts with it, and is not asked again
-        run = start("sim-pass", "Later run [oca]", client=key)
+        run = start("sim-pass", "Later run [oca] [agpl]", client=key)      # [agpl]: the module is under AGPL-3 itself
         check(runner_request(f"{run}-analyse-1")["client_profile"].get("oca_repos") == [PC], "a later run lacks the added repository")
         wait_for(run, "waiting: Gate 1")
         raw = http("GET", decision_link(run, "gate1")[1])[1]
         check('name="oca__' not in raw, "Gate 1 asks again about a repository the client already has")
+        check("Licence of the module AGPL-3" in strip(raw) and "to check." not in strip(raw), "Gate 1 warns about AGPL-3 on AGPL-3")
         close(run)
     finally:
         remove_client(key)

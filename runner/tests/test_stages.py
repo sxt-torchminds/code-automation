@@ -119,8 +119,16 @@ if mode == "garbage":
 if stage == "analyse":
     if mode == "questions":
         reply({"status": "needs_input", "summary": "Two points are open.", "questions": ["1. Which currency?", "2. Who may override?"]})
+    elif mode.startswith("licence"):                          # licence:<what the draft says>:<module,module>
+        said, wanted = mode.split(":")[1:]
+        reply({"status": "done", "summary": "Credit limit.", "module": "x_credit_limit", **({"license": said} if said else {}), "depends": wanted.split(","),
+               "ts_draft": "# TS\n\n- AC-1 under\n- AC-2 over\n", "acceptance_criteria": ["AC-1 under", "AC-2 over"],
+               "category": {"value": "enhancement", "reason": "Changes how sales orders behave."},
+               "oca_proposals": [{"repo": "sale-extras", "modules": ["sale_extra_thing"], "reason": "Does half of it.", "fallback": "A field."},
+                                 {"repo": "old-stuff", "modules": ["old_thing"], "reason": "Older idea."}]})
     elif mode == "propose":
         reply({"status": "done", "summary": "Credit limit, reusing the client's OCA partner module.", "module": "x_credit_limit",
+               "license": "LGPL-3", "depends": ["base", "partner_ext"],
                "ts_draft": "# TS\n\n## OCA modules reused, or why not\n\n- partner_ext\n\n- AC-1 under\n- AC-2 over\n",
                "acceptance_criteria": ["AC-1 under the limit passes", "AC-2 over the limit is refused"],
                "category": {"value": "enhancement", "reason": "Changes how sales orders behave."},
@@ -747,6 +755,94 @@ class Stages(unittest.TestCase):
                        if x.split()[1] in ("blob", "commit"))
         return bool(sh("git", "--git-dir", bare, "branch", "--list", f"run/{run}")), text
 
+    def test_9j_licences_at_gate1(self):
+        """The licences of what a draft wants to depend on are looked up in the library and the client's repository, not believed."""
+        GH.installed.add("acme-co/licence-addons")
+        manifest = lambda licence, *depends: repr({"name": "x", "version": "20.0.1.0.0", "license": licence, "depends": ["base", *depends]})      # noqa: E731
+        make_remote("acme-co/licence-addons", {"x_base/__manifest__.py": manifest("LGPL-3", "partner_ext"), "x_free/__manifest__.py": manifest("LGPL-3"),
+                                               "x_blank/__manifest__.py": repr({"name": "x", "version": "20.0.1.0.0", "depends": ["base"]}),
+                                               # old modules with odd manifests never stop a run
+                                               "x_odd/__manifest__.py": repr({"depends": None, "license": ["x"], "external_dependencies": "none"}),
+                                               "x_broken/__manifest__.py": "{'name': ", "setup/x.txt": "x"})
+
+        def draft(number, said, wanted, repo="acme-co/acme-addons", version="20.0"):
+            scenario(analyse=f"licence:{said}:{wanted}")
+            req = request(f"R-20261226-07{number:02d}", "analyse", oca=["partner-tools"], version=version)
+            req["client_profile"]["code_repo"] = f"https://github.com/{repo}.git"
+            r = self.run_stage(req)
+            self.assertEqual(r["status"], "done", r.get("error"))
+            return r["details"], [x["module"] for x in r["details"].get("license_warnings") or []]
+        details, found = draft(1, "LGPL-3", "base,partner_ext")
+        self.assertEqual((details["license"], found), ("LGPL-3", ["partner_ext"]))
+        proposed = {p["repo"]: p for p in details["oca"]["proposals"]}
+        self.assertIn("depends on sale_extra_thing (AGPL-3, OCA/sale-extras)", proposed["sale-extras"]["license_warnings"][0]["text"], "what adding it would mean")
+        self.assertNotIn("license_warnings", proposed["old-stuff"], "it cannot be added")
+        details, found = draft(2, "AGPL-3", "base,partner_ext")
+        self.assertEqual((details["license"], found), ("AGPL-3", []))
+        self.assertEqual(details["oca"]["proposals"][0]["license_warnings"], [])
+        details, found = draft(3, "LGPL-3", "base,x_base,x_blank", "acme-co/licence-addons")
+        self.assertEqual([(x["module"], x["via"], x["problem"]) for x in details["license_warnings"]],
+                         [("partner_ext", ["x_base"], "copyleft"), ("x_blank", [], "unknown")], "through the client's own module; no licence is named, not guessed")
+        details, found = draft(4, "my own licence", "base,partner_ext")
+        self.assertEqual(details["license"], "")
+        self.assertIn("The licence of x_credit_limit is not stated.", details["license_warnings"][0]["text"])
+        details, found = draft(5, "LGPL-3", "base,x_free", "acme-co/licence-addons")
+        self.assertEqual(found, [])
+        # a module that is there already: its manifest counts, not what the draft says
+        make_remote("acme-co/there-addons", {f"{MODULE}/__manifest__.py": manifest("OPL-1", "partner_ext")})
+        make_remote("acme-co/odd-addons", {f"{MODULE}/__manifest__.py": repr({"depends": None, "license": None})})
+        GH.installed.add("acme-co/odd-addons")
+        self.assertEqual(draft(9, "LGPL-3", "base,partner_ext", "acme-co/odd-addons")[0]["license"], "", "the manifest states none")
+        GH.installed.add("acme-co/there-addons")
+        details, found = draft(6, "AGPL-3", "base", "acme-co/there-addons")
+        self.assertEqual((details["license"], found, details["license_warnings"][0]["before"]), ("OPL-1", ["partner_ext"], True))
+        # an answer without the two fields (a session from before there were any): nothing is said
+        scenario(analyse="done")
+        r = self.run_stage(request("R-20261226-0707", "analyse", oca=["partner-tools"]))
+        self.assertFalse({"license", "license_warnings"} & set(r["details"]))
+        if os.path.isdir(stages.ODOO_VERSIONS["16.0"]["source"]):
+            with mock.patch.dict(os.environ, {"ODOO_CHECK_URL_16": os.environ.get("ODOO_CHECK_URL_16") or "http://127.0.0.1:1"}):
+                self.assertEqual(draft(8, "LGPL-3", "base,partner_ext", version="16.0")[1], ["partner_ext"])
+
+    def test_9k_licences_of_the_change(self):
+        """What the sandbox reports about licences is shown as plain text; another licence than the approved one is named; an answer without
+        it (an older sandbox) says nothing."""
+        path = os.path.join(TMP, "licences_said.py")
+
+        def built(number, approved, said):
+            write(path, textwrap.dedent("""
+                import json, sys
+                a, good = sys.argv, {'ok': True, 'summary': 'x'}
+                test = {'test': 'T.test_x', 'result': 'failed', 'how': 'AssertionError: no'}
+                print(json.dumps({'checks': {'test_first': good}, 'criteria': {c: {'ok': True, 'tests': [test]} for c in ('AC-1', 'AC-2')}}
+                                 if '--before' in a else {'checks': {'lint': good, 'secrets': good}, **SAID}))
+                """).replace("SAID", repr(said)))
+            run = f"R-20261226-08{number:02d}"
+            ws = self.prepared(run)
+            with open(os.path.join(ws, "run.json"), "w") as f:
+                json.dump({"module": MODULE, **({"license": approved} if approved else {})}, f)
+            scenario()
+            with mock.patch.object(stages, "CHECK_SCRIPT", path):
+                out = []
+                for stage in ("build", "review"):
+                    r = self.run_stage(request(run, stage))
+                    self.assertEqual(r["status"], "done", r.get("error"))
+                    out.append(r["details"].get("license_warnings") if "details" in r else None)
+            self.assertEqual(out[0], out[1])
+            return out[0], GH.pulls[r["pull_request"]["number"]]["body"]
+        found, body = built(1, "LGPL-3", {"licenses": {"own": "AGPL-3", "found": [
+            {"module": "a", "license": "AGPL-3", "text": "one <img src=x>\n\n# two", "via": ["b"], "before": "yes", "more": "x"}, "nonsense"]}})
+        self.assertIn("The manifest of x_credit_limit says AGPL-3, but the specification approved at Gate 1 says LGPL-3.", found[0]["text"])
+        self.assertEqual((found[1]["text"], found[1]["before"], "more" in found[1], len(found)), ("one <img src=x> # two", False, False, 2))
+        self.assertIn("## Licences to check", body)
+        self.assertNotIn("\n# two", body)
+        self.assertNotIn("<img src=x>", body.replace("\\<img src=x\\>", ""))
+        self.assertEqual(built(2, "LGPL-3", {"licenses": {"own": "LGPL-3", "found": []}})[0], [])
+        for number, said in ((3, {}), (4, {"licenses": "nonsense"})):
+            found, body = built(number, "", said)
+            self.assertIsNone(found)
+            self.assertNotIn("Licences to check", body)
+
     def without_checks(self):
         """Gate 2 that passes everything, also a secret: what is left is the runner's own scan before the push."""
         path = os.path.join(TMP, "pass.py")
@@ -1260,6 +1356,8 @@ class Stages(unittest.TestCase):
         self.assertFalse(props["old-stuff"]["verified"])
         self.assertIn("no 20.0 branch", props["old-stuff"]["problem"])
         self.assertNotIn("old-stuff", refs_sync.read_manifest(LIBRARY)["problems"], "a proposal is only probed")
+        warning = "x_credit_limit is under LGPL-3 and depends on partner_ext (AGPL-3, OCA/partner-tools), so it may have to be under AGPL-3 too."
+        self.assertEqual([x["text"] for x in r["details"]["license_warnings"]], [warning], "before anything is built")
 
         scenario(build="oca")
         r = self.run_stage(request(run, "build", oca=["partner-tools"], resume_session=r["session_id"],
@@ -1272,12 +1370,16 @@ class Stages(unittest.TestCase):
         self.assertTrue(all(f.startswith(MODULE + "/") for f in r["files_changed"]), "coverage and changes: module only")
         self.assertEqual(r["details"]["oca_dependencies"], [{"module": "partner_ext", "repo": "partner-tools",
                                                               "commit": commit, "license": "AGPL-3", "direct": True}])
+        self.assertEqual([x["text"] for x in r["details"]["license_warnings"]], [warning], "from the manifest that was built, and Gate 2 passed")
         r = self.run_stage(request(run, "review", oca=["partner-tools"]))
         self.assertEqual(r["status"], "done")
         body = GH.pulls[r["pull_request"]["number"]]["body"]
         self.assertIn("## OCA dependencies", body)
         self.assertIn(f"| `partner_ext` | OCA/partner-tools | `{commit[:12]}` | AGPL-3", body)
         self.assertEqual(r["details"]["oca_dependencies"][0]["module"], "partner_ext")
+        self.assertIn("## Licences to check\n\nThis is a warning, not legal advice", body)
+        self.assertIn(f"- {warning}", body)
+        self.assertEqual([x["text"] for x in r["details"]["license_warnings"]], [warning])
 
     def test_7a_the_library_moves_during_a_run(self):
         """A client without fixed commits: the run is fixed at its first stage. OCA then moves on (the module the design uses is

@@ -405,6 +405,27 @@ the reason, before Claude is called), and then:
 - after build and review, reports every OCA module the change depends on with its commit (`details.oca_dependencies`)
   and lists them in the pull request ("OCA dependencies", with the licences: most OCA modules are AGPL-3).
 
+**Licence warning** (`adapters/odoo/licences.py`). A module under LGPL-3 (what the rules give a new one) or a proprietary licence that depends on an
+AGPL-3 module may have to be under AGPL-3 too. The framework finds this in the manifests and tells a person; it never decides, and nothing fails.
+
+- **Where people see it:** at Gate 1, from the dependencies the draft names (and what adding a proposed OCA repository would mean), so before anything is
+  built; in the pull request, at Gate 3 and in the run report, from the manifest Gate 2 read. The same sentence everywhere. Without a finding, nothing.
+- **Which dependencies:** all of them, also through the client's own modules, OCA and Enterprise; the way is named. The nearest one counts. What was so
+  before the change is said, at the end.
+- **Which combinations** (the table and its sources are in the file):
+
+  | Dependency | Named for a module under | Not named for |
+  |---|---|---|
+  | AGPL-3 | LGPL-3, GPL-2, OPL-1, OEEL-1, Other proprietary, Other OSI approved licence | AGPL-3, GPL-3, "or any later version" of GPL-2 and GPL-3 |
+  | GPL-3 | the same | the same |
+  | No licence, or one Odoo does not know | every licence: "states no licence" | |
+
+- **Who decides the module's licence:** the person at Gate 1. The page shows the one the draft names (for a module that is there already: its manifest's).
+  Request changes to name another. The agent is told not to choose one because of a dependency, and does not see the warning. When the build
+  gives the module another licence than the approved one, that is named too.
+- **Not judged:** standard Odoo, dependencies under GPL-2, whether the software is passed on to anybody (which decides a lot), and the client's
+  other modules that depend on the changed one. At Gate 1 the runner looks up what the draft names; a dependency the draft forgot shows after the build.
+
 Gate 2's **dependencies** check resolves every dependency of the module, all the way down, the way the install will:
 standard Odoo, then the client's repository, then the client's OCA repositories. Anything else fails before installing,
 with what to do, for example "partner_firstname is in OCA repository partner-contact, which is not one of this
@@ -440,6 +461,11 @@ The GitHub App code, against a pretend GitHub (seconds):
 
     docker cp runner/tests/test_github_app.py code-automation-runner-1:/tmp/test_github_app.py
     docker exec -e RUNNER_DIR=/runner code-automation-runner-1 python3 /tmp/test_github_app.py
+
+The licence warning: the table, the way through other modules, and what Gate 2 reports, in a throwaway container (seconds). How the stages use it is in
+the stages' tests (`Stages.test_9j`, `9k`, `7`):
+
+    docker run --rm --init --network none --entrypoint python3 -e RUNNER_DIR=/runner -v "$PWD/runner/tests:/t:ro" code-automation/runner:dev /t/test_licences.py
 
 The conventions check, on small good and bad modules and on some of Odoo's own (under a minute):
 

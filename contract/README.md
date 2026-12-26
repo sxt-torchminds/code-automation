@@ -52,6 +52,10 @@ Absent or empty means no OCA, exactly as before.
 - `analyse` returns `details.requirements` (`[{id, text, criteria, reason}]`): the customer's requirements and the acceptance criteria that answer them, and
   `details.requirements_problems` when the list still has mistakes. `review` returns `details.traceability`, the same rows with the tests and code of each
   criterion. A result without them is from a run without a specification document, or from before there was a list.
+- `analyse`, `build` and `review` return `details.license_warnings` (`[{module, license, from, via, own, problem, before, text}]`): the dependencies whose
+  licence a person has to look at, with the sentence people read in `text`. It never makes a stage fail. An empty list means nothing to say; a
+  result without it is from before the runner looked, or from a draft that names no dependencies. `analyse` also returns the module's `license`, and each
+  verified proposal its own `license_warnings`: what adding it would mean.
 - `build` and `review` get `input.oca_decisions` (`[{repo, modules, added, decided_by}]`) and follow them.
 - `build` and `review` return `details.oca_dependencies` (`[{module, repo, commit, license, direct}]`): every OCA
   module the change depends on, directly or through another, at the commit Gate 2 installed. The pull request lists

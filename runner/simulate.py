@@ -26,6 +26,7 @@ LARGE_SPEC_MARK = "[large-spec]"   # test hook: a project name containing this g
 OCA_MARK = "[oca]"                 # test hook: analyse proposes OCA repositories for Gate 1 (one checked, one not)
 NO_LIST_MARK = "[no-list]"                    # test hook: analyse returns no list of requirements, as before there was one
 WRONG_LIST_MARK = "[wrong-list]"              # test hook: the list still has mistakes after the round of corrections
+AGPL_MARK = "[agpl]"                # test hook: the module is under AGPL-3 (otherwise LGPL-3), so its OCA dependencies need no licence warning
 SECRET_MARK = "[secret]"           # test hook: a failing build is one the secret scan stopped, so it never reached GitHub
 # A sample module per OCA repository, for the dependencies a simulated build reports.
 OCA_SAMPLE_MODULE = {"partner-contact": ("partner_firstname", "AGPL-3"), "server-ux": ("base_tier_validation", "AGPL-3"),
@@ -50,6 +51,18 @@ def oca_dependencies(request):
             for r, commit in client_oca(request).items()]
 
 
+def licence(request):
+    return "AGPL-3" if AGPL_MARK in request.get("project", "") else "LGPL-3"
+
+
+def licence_warnings(request, modules=None):
+    """What the runner says about the licences of the change's OCA modules (or of these ones), judged as a real stage does (licences.py)."""
+    import licences                    # next to check.py; stages.py has put that folder on the path
+    modules = oca_dependencies(request) if modules is None else modules
+    return licences.judge(module_name(request.get("project", "")), {"license": licence(request), "depends": [m["module"] for m in modules]},
+                          {m["module"]: {"source": "oca", "repo": m["repo"], "data": {"license": m["license"]}} for m in modules})
+
+
 def oca_proposals(request):
     have = client_oca(request)
     out = []
@@ -58,7 +71,8 @@ def oca_proposals(request):
                     "reason": "Splits the contact name into first and last name, which the spec asks for (simulated).",
                     "fallback": "Add two fields on res.partner in the module and fill the name from them.",
                     "verified": True, "commit": sim_commit("partner-contact"),
-                    "licenses": {"partner_firstname": "AGPL-3"}, "problem": ""})
+                    "licenses": {"partner_firstname": "AGPL-3"}, "problem": "",
+                    "license_warnings": licence_warnings(request, [{"module": "partner_firstname", "repo": "partner-contact", "license": "AGPL-3"}])})
     out.append({"repo": "l10n-malaysia", "modules": ["l10n_my_einvoice"],
                 "reason": "Malaysian e-invoice fields (simulated).",
                 "fallback": "Keep the e-invoice fields in the module.", "verified": False, "commit": "",
@@ -158,7 +172,7 @@ def analyse(request, outcome):
     acs = acceptance_criteria(project)
     module = module_name(project)
     lines = [f"# Technical spec draft: {project}", "",
-             f"Module: `{module}` (new, inherits the standard model; no core change).",
+             f"Module: `{module}` (new, inherits the standard model; no core change). Licence: {licence(request)}.",
              f"Base branch: `{request.get('base_branch', 'main')}`.", "",
              "## Documents read",
              *([f"- {d['kind']}: {d['name']} ({d['bytes']} bytes, sha256 {d['sha256'][:12]})" for d in docs]
@@ -185,6 +199,7 @@ def analyse(request, outcome):
             "details": {"simulated": True, "module": module, "ts_draft": traceability.with_section("\n".join(lines), rows),
                         **({"requirements": rows} if rows else {}), **({"requirements_problems": problems} if problems else {}),
                         "category": suggest_category(request),
+                        **({"license": licence(request), "license_warnings": licence_warnings(request)} if client_oca(request) or proposals else {}),
                         "acceptance_criteria": acs,
                         "documents": [{k: d[k] for k in ("kind", "name", "bytes", "sha256")} for d in docs],
                         **({"oca": {"repos": [{"repo": r, "commit": c} for r, c in client_oca(request).items()],
@@ -226,7 +241,7 @@ def build(request, outcome):
             "summary": f"Built {module} on branch {branch}; all Gate 2 checks passed (simulated)."
                        + (" " + " ".join(x for x in extra if x and not x.startswith("#")) if extra else ""),
             "checks": build_checks(),
-            "details": {"simulated": True, "module": module, "agent_checks": 2,
+            "details": {"simulated": True, "module": module, "agent_checks": 2, "license_warnings": licence_warnings(request),
                         **({"oca_dependencies": oca_dependencies(request)} if oca_dependencies(request) else {})}}
 
 
@@ -272,7 +287,7 @@ def review(request, outcome, code_repo):
             "checks": {**build_checks(), "tests": {"ok": True, "summary": "5 of 5 passed"},
                        "coverage": {"ok": True, "summary": "93% (80% needed)"}},
             "report": "## Review\n\n- Missing translation of the error message: fixed.\n- Unused import: removed.",
-            "details": {"simulated": True, "findings_fixed": 2, **({"traceability": traced} if traced else {}),
+            "details": {"simulated": True, "findings_fixed": 2, "license_warnings": licence_warnings(request), **({"traceability": traced} if traced else {}),
                         **({"oca_dependencies": oca_dependencies(request)} if oca_dependencies(request) else {})}}
 
 

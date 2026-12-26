@@ -487,6 +487,10 @@ const ocaDecisionsOf = (decisions) => decisions.filter((d) => d.gate === 'gate1'
   .flatMap((d) => (d.answer.oca ?? []).map((o) => ({ repo: o.repo, modules: o.modules ?? [], added: !!o.added, commit: o.commit ?? '', decided_by: d.answer.actor ?? '' })));
 const ocaDepsOf = (results) => results.filter((r) => ['build', 'review'].includes(r.stage) && r.body?.status === 'done')
   .at(-1)?.body?.details?.oca_dependencies ?? [];
+// Licences a person has to look at: the runner's sentences (adapters/odoo/licences.py), of the latest build or review that finished, or
+// of the last draft before there was one. Nothing for a run without a finding, or from before the runner looked.
+const licencesOf = (results) => results.filter((r) => ['analyse', 'build', 'review'].includes(r.stage) && r.body?.status === 'done')
+  .at(-1)?.body?.details?.license_warnings ?? [];
 // The run's OCA repositories with their commits: the client's when the run started, plus those added at Gate 1. For a client whose
 // commits were not fixed yet, the ones the runner fixed for this run at analyse.
 const ocaReposOf = (run, decisions, results) => {
@@ -1362,13 +1366,14 @@ if (inp.kind === 'start') {
     next = toGate('gate1', { stage: st, summary: b.summary, ts_draft: b.details?.ts_draft ?? '', documents: b.details?.documents ?? [],
       ts_version, module: b.details?.module ?? '',
       requirements: b.details?.requirements ?? [], requirements_problems: b.details?.requirements_problems ?? [],
+      license: b.details?.license ?? null, license_warnings: b.details?.license_warnings ?? [],
       category: cat.value, category_source: cat.source, category_reason: said?.reason ?? '', category_agent: said?.value ?? '',
       oca: b.details?.oca ?? null, client_oca: ocaNow() });
   } else if (st === 'review') {
     const build = doneOf('build');
     next = toGate('gate3', { stage: st, summary: b.summary, pr_url: b.pull_request?.url ?? '', branch: b.branch ?? build?.branch ?? '',
       checks: b.checks ?? build?.checks ?? {}, source: run.mode === 'live' || run.mode === 'sim-github' ? 'github' : 'page',
-      oca_dependencies: b.details?.oca_dependencies ?? build?.details?.oca_dependencies ?? [] });
+      oca_dependencies: b.details?.oca_dependencies ?? build?.details?.oca_dependencies ?? [], license_warnings: b.details?.license_warnings ?? [] });
   } else if (st === 'retro') {
     const candidates = b.memory_candidates ?? [];
     next = candidates.length ? toGate('gate5', { stage: st, summary: b.summary, candidates, spec: !!asBuiltOf(decisions, results) })
@@ -1500,6 +1505,9 @@ const checksTable = (checks) => dataTable(['Check', 'Result', 'Details'], Object
 const prLink = ctx.pr_url ? link(ctx.pr_url) : 'none';
 let page, primary = true;
 const to = run.approver;   // the person who submitted the run (an admin for an API run without an email)
+// Licences a person has to look at (the runner's sentences, adapters/odoo/licences.py). It asks nothing; "" without one.
+const licenceBox = (texts, decide) => !texts.length ? '' : callout(`<strong>${texts.length === 1 ? 'A licence' : 'Licences'} to check.</strong> This is a warning, not legal advice, and it stops nothing. `
+  + `The person responsible for licences should decide ${decide}<ul style="margin:8px 0 0;padding-left:20px">${texts.map((t) => `<li>${esc(t)}</li>`).join('')}</ul>`, C.warn, C.warn_soft);
 if (gate === 'questions') {
   page = { kicker: `Questions from the ${ctx.stage} stage`, title: 'The agent needs your answers',
     intro: `The ${esc(ctx.stage)} stage stopped because the specification leaves these points open. Answer them and the stage runs again with your answers.`,
@@ -1538,6 +1546,10 @@ if (gate === 'questions') {
           p.verified ? badge(`Available on ${run.version}`, C.ok, C.ok_soft) + `<br><span style="font-size:12px;color:${C.muted}">${esc(String(p.commit ?? '').slice(0, 12))}${Object.values(p.licenses ?? {}).length ? ' · ' + esc([...new Set(Object.values(p.licenses))].join(', ')) : ''}</span>`
             : badge('Cannot be added', C.bad, C.bad_soft) + `<br><span style="font-size:12px">${esc(p.problem ?? '')}</span>`]))
       : '');
+  // Licences: what the draft's dependencies, or a proposed OCA repository, may mean for the licence of the module. It asks nothing.
+  const licenceTexts = [...(ctx.license_warnings ?? []).map((w) => w.text),
+    ...addable.flatMap((p) => (p.license_warnings ?? []).map((w) => `If you add OCA/${p.repo}: ${w.text}`))];
+  const licenceHtml = licenceBox(licenceTexts, 'before you approve: keep it, or request changes and name another licence for the module or ask for a design without the dependency.');
   // The customer's requirements: how many have acceptance criteria, and each one that has none or is covered only in part, with the
   // reason. Nothing for a run without a list (no specification document, or a draft from before there was a list).
   const reqs = ctx.requirements ?? [], reqProblems = ctx.requirements_problems ?? [];
@@ -1553,8 +1565,9 @@ if (gate === 'questions') {
   page = { kicker: 'Gate 1 · specification', title: 'Approve the technical specification',
     intro: `Check draft v${version} below and its acceptance criteria. <strong>Approve</strong> it to start the build, <strong>request changes</strong> to have the agent write a new draft, or <strong>reject</strong> it to close the run without building anything.`,
     content_html: callout(md(ctx.summary), C.accent, C.accent_soft) + '%%DRIVE%%'
-      + factsTable([['Draft', `<strong>Technical spec draft v${version}</strong>`], ['Category', `<strong>${esc(catLabel(ctx.category))}</strong> · ${esc(catSource)}`], ...(docs ? [['Documents read', docs]] : [])])
-      + reqHtml + ocaHtml + '<div style="height:12px"></div>' + md(ctx.ts_draft),
+      + factsTable([['Draft', `<strong>Technical spec draft v${version}</strong>`], ['Category', `<strong>${esc(catLabel(ctx.category))}</strong> · ${esc(catSource)}`],
+        ...(ctx.license != null ? [['Licence of the module', ctx.license ? esc(ctx.license) : 'not stated in the draft']] : []), ...(docs ? [['Documents read', docs]] : [])])
+      + reqHtml + ocaHtml + licenceHtml + '<div style="height:12px"></div>' + md(ctx.ts_draft),
     fields: [{ name: 'decision', type: 'radio', label: 'Decision', options: ['Approve', 'Request changes', 'Reject'], required: true,
         hint: 'Request changes: the agent writes a new draft with your comment. Reject: the request is not needed or not right, so the run closes and the requester is told why.' },
       ...(askCategory ? [{ name: 'category', type: 'radio', label: 'Category', options: __CATEGORIES__.map(cap),
@@ -1581,7 +1594,8 @@ if (gate === 'questions') {
       + ((ctx.oca_dependencies ?? []).length ? `<div style="font-weight:600;margin:16px 0 8px">OCA dependencies</div>`
         + `<div style="margin:0 0 8px;font-size:14px">Production must have these OCA modules installed, from the same commits, before this change is installed.</div>`
         + dataTable(['Module', 'Repository', 'Commit', 'Licence'], ctx.oca_dependencies.map((d) => [`<code>${esc(d.module)}</code>${d.direct ? '' : ' <span style="font-size:12px">(needed by another)</span>'}`,
-          `OCA/${esc(d.repo)}`, `<code>${esc(String(d.commit ?? '').slice(0, 12))}</code>`, esc(d.license || '?')])) : ''),
+          `OCA/${esc(d.repo)}`, `<code>${esc(String(d.commit ?? '').slice(0, 12))}</code>`, esc(d.license || '?')])) : '')
+      + licenceBox((ctx.license_warnings ?? []).map((w) => w.text), 'before the merge: keep it, or request changes (another licence for the module, or without the dependency).'),
     fields: viaGitHub ? [] : [{ name: 'outcome', type: 'radio', label: 'Outcome', options: ['Merged', 'Changes requested', 'Closed without merging'], required: true },
       { name: 'comment', type: 'textarea', label: 'Comment', placeholder: 'What must change? (required when you ask for changes)', required_if: { field: 'outcome', values: ['Changes requested'] },
         hint: 'Required for Changes requested. With Merged, an optional note the agent reads in the next stages (for example what to remember from this change).' }],
@@ -1754,6 +1768,9 @@ if (finishing) {
       + `<p>The client's OCA repositories for this run: ${ocaRepos.length ? ocaRepos.map((r) => `OCA/${esc(r.repo)}${r.commit ? ` at ${MD_DOC.code(esc(ocaShort(r.commit)))}` : ''}`).join(', ') + '. Every stage used these commits' : 'none'}.</p>`
       + (ocaDecided.length ? `<h3>Proposed at Gate 1</h3>` + docTable(['Repository', 'Modules', 'Decision', 'By'], ocaDecided.map((o) => [`OCA/${esc(o.repo)}`,
           esc(o.modules.join(', ')), o.added ? 'Added to the client' : 'Not added', esc(o.decided_by)])) : '');
+  const licenceNotes = licencesOf(results);
+  const licenceHtml = licenceNotes.length ? `<h2>Licences to check</h2><p>Warnings for the person responsible for licences. They are not legal advice, and they stopped nothing.</p>`
+    + `<ul>${licenceNotes.map((w) => `<li>${esc(w.text)}</li>`).join('')}</ul>` : '';
   // From requirement to test: completed by the review. A run that ended before it shows what the last draft planned.
   const traced = review?.details?.traceability ?? [], planned = doneBody('analyse')?.details?.requirements ?? [];
   const codes = (names, none) => (names ?? []).length ? names.map((x) => MD_DOC.code(esc(x))).join(', ') : none;
@@ -1769,7 +1786,7 @@ if (finishing) {
   const docBody = `<h2>Summary</h2><p>${esc(j.reason || 'Done.')}</p>`
     + `<h2>What changed</h2>` + (files.length ? `<ul>${files.map((f) => `<li>${MD_DOC.code(esc(f))}</li>`).join('')}</ul>` : '<p>No code was changed.</p>')
     + (checks.length ? `<h3>Gate 2: automated checks</h3>` + docTable(['Check', 'Result', 'Details'], checks.map(([k, c]) => [esc(k.replace(/_/g, ' ')), c.ok ? 'Passed' : '<b>Failed</b>', esc(c.summary)])) : '')
-    + traceHtml + ocaHtml
+    + traceHtml + ocaHtml + licenceHtml
     + `<h2>Decisions</h2>` + (entries.length ? docTable(['Gate', 'Decision', 'When', 'By', 'Comment'], entries.map((e) => [esc(GATE_NAMES[e.gate] ?? e.gate), esc(cap(e.label)), esc(when(e.at)), esc(e.by), esc(String(e.comment).slice(0, 1500))])) : '<p>None.</p>')
     + `<h2>Time and agent cost</h2>` + (figures.length ? docTable(['Stage', 'Model', 'Attempts', 'Agent time', 'Cost'], [...stageRows, stageTotal]) : '<p>No stage ran.</p>')
     + (run.mode !== 'live' ? '<p style="color:#6b7280;font-size:9pt">Test run: sample results and sample cost figures, nothing was charged.</p>' : '')

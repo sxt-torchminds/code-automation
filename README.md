@@ -42,6 +42,7 @@ move to a supported version.
    When the client has the module already: its version, with data in it, is upgraded to the new one, and the client's modules that depend on it are tested. Also the tests of standard Odoo that the approved spec names.
    Nothing goes to review until all pass. When a check still fails, the submitter decides: try again with a note (at most two more builds), or stop.
 6. **Review:** a second agent reviews the change and opens a pull request, with a table from every requirement to its criteria, tests and code.
+   When the module's licence may not fit one of its dependencies (LGPL-3 on an AGPL-3 OCA module), Gate 1, the pull request, Gate 3 and the report say so; a person decides.
 7. **Gate 3 (human, in GitHub):** a developer other than the submitter approves the pull request in a GitHub review and merges it; GitHub tells n8n. A merge without an approval, or of another commit than Gate 2 checked, is reported to the admins at once.
 8. **Gate 4 (human):** the submitter records the UAT result and the release (can be switched off).
 9. **Retro:** as-built TS and proposed lessons.
@@ -155,7 +156,7 @@ They need no secret, no Claude, no n8n and no Odoo. A red check says in plain wo
 | Check | Runs for changes in | Covers | Time |
 |---|---|---|---|
 | **n8n workflows** | `n8n/`, `contract/`, `scripts/`, Python files | The files in `n8n/workflows/` are exactly what `n8n/build_workflows.py` writes (nobody edited one by hand or forgot to run the script); every expression and Code node can be read; the Markdown of emails, pages and reports; every Python file can be read | under 1 minute |
-| **Runner and Gate 2** | `runner/`, `adapters/`, `playbooks/`, `contract/` | Gate 2's own rules, the conventions and lint checks, the secret scan, the GitHub App, the client's memory, OCA versions, stopping a run, the run record; the stages as far as they need no Odoo, with a stand-in for Claude; every place knows the same categories; the Dockerfile copies every file the runner needs | about 3 minutes |
+| **Runner and Gate 2** | `runner/`, `adapters/`, `playbooks/`, `contract/` | Gate 2's own rules, the conventions and lint checks, the secret scan, the GitHub App, the client's memory, OCA versions, stopping a run, the run record; the stages as far as they need no Odoo, with a stand-in for Claude; every place knows the same categories; the Dockerfile copies every file the runner needs | under 2 minutes |
 
 Run the same by hand before you push. The first needs Python and Node.js; the second runs in the runner image, on the files in your
 folder (nothing in the running stack changes, and it has no network):
@@ -171,7 +172,7 @@ Without the runner image, on Ubuntu 24.04 with Docker: `python3 scripts/ci.py in
   Claude. The long suites for that stay on a laptop with the stack: `runner/README.md` (Tests) and `n8n/README.md` (Tests).
 - **A red check does not block a merge.** GitHub Free has no such rule for private repositories (a paid plan has), so whoever merges looks at the
   checks first.
-- **Minutes:** GitHub Free has 2,000 a month for private repositories, and counts each check in whole minutes. A push costs 1 to 4 minutes, and the
+- **Minutes:** GitHub Free has 2,000 a month for private repositories, and counts each check in whole minutes. The first runs took 17 seconds and 1 minute 32, so a push costs 1 to 3 minutes, and the
   same again when its branch has an open pull request (that one tests the merged result). A change of documentation only costs nothing. The
   backup repository gets the same pushes, but runs no check (a repository whose name ends in `-backup`).
 - **To add a check:** a new `runner/tests/test_*.py` runs by itself; when it needs Odoo, name in `PART` in `scripts/ci.py` what can run without. The

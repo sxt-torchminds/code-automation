@@ -27,7 +27,10 @@ Then do one of two things:
 2. Otherwise return status "done" with a technical specification draft (ts_draft, Markdown) that contains:
    - Summary: what the change does, in two or three sentences
    - Module: the technical name (module field; lower case, starting with x_ unless the client's memory says
-     otherwise) and its dependencies
+     otherwise), its licence and its dependencies. Return the last two also as the fields `license` (as the manifest will name it) and
+     `depends` (every module the manifest will name). The licence comes from the rules in CLAUDE.md, or from the manifest when the module
+     is there already. Do not choose another one because of a dependency: the runner looks at the licences of the dependencies, and the
+     person at Gate 1 decides
    - Business terms and rules: the client's words this change is about, each with its meaning and its Odoo model or field;
      the states involved; the rules that must always hold. Short: only what this change touches
    - Design: models and fields (existing ones reused, new ones added), views, security (groups, access rules),

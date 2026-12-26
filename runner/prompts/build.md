@@ -4,7 +4,7 @@ Build the module described in report/ts_approved.md (the technical spec approved
 branch that is already checked out. Its tests are written and committed, and the runner has seen them fail without the change.
 Follow the conventions in rules/ (CLAUDE.md lists them).
 
-1. Write the module so that they pass: __manifest__.py (version starting with the Odoo series from CLAUDE.md, a licence, the
+1. Write the module so that they pass: __manifest__.py (version starting with the Odoo series from CLAUDE.md, the licence the spec names, the
    dependencies, every data file listed), models, views, security (access rights for every new model, in the
    file and format CLAUDE.md gives for this Odoo version: Odoo 20 uses security/ir.access.csv, Odoo 16
    security/ir.model.access.csv).

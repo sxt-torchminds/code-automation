@@ -94,6 +94,7 @@ PROMPTS_DIR = os.path.join(RUNNER_DIR, "prompts")
 PLAYBOOKS_DIR = os.path.join(RUNNER_DIR, "playbooks")
 CHECK_SCRIPT = os.path.join(RUNNER_DIR, "adapters", "odoo", "check.py")
 sys.path.append(os.path.dirname(CHECK_SCRIPT))
+import licences  # noqa: E402  (adapters/odoo/licences.py: which licence of a dependency a person has to look at)
 import regression  # noqa: E402  (adapters/odoo/regression.py: what the approved spec says about regression)
 RULES_DIR = os.path.join(RUNNER_DIR, "adapters", "odoo", "rules")      # common.md, domain.md, oca.md and one file per series
 CATEGORIES = ("enhancement", "report", "form")                          # the categories a run can have (as in the contract)
@@ -176,7 +177,8 @@ QUESTIONS = {"type": "array", "items": {"type": "string", "maxLength": 2000}, "m
 SCHEMAS = {
     "analyse": {"type": "object", "additionalProperties": False, "required": ["status", "summary"], "properties": {
         "status": {"enum": ["done", "needs_input"]}, "summary": {"type": "string", "maxLength": 4000},
-        "questions": QUESTIONS, "module": {"type": "string"}, "ts_draft": {"type": "string"},
+        "questions": QUESTIONS, "module": {"type": "string"}, "license": {"type": "string"},
+        "depends": {"type": "array", "maxItems": 100, "items": {"type": "string"}}, "ts_draft": {"type": "string"},
         "acceptance_criteria": {"type": "array", "items": {"type": "string"}},
         "requirements": {"type": "array", "maxItems": traceability.MAX_ROWS, "items": {
             "type": "object", "required": ["id", "text", "criteria"], "properties": {
@@ -1048,6 +1050,9 @@ Rules:
         data = check_script(job, f, label)
         f["oca_used"] = (data.get("oca") or {}).get("dependencies") or []
         f["enterprise_used"] = (data.get("enterprise") or {}).get("dependencies") or []
+        judged = data.get("licenses")
+        f["licenses"] = None if not isinstance(judged, dict) else [
+            *licences.changed(f["module"], state(f["ws"]).get("license", ""), str(judged.get("own", ""))[:60]), *licence_findings(judged.get("found"))]
         f["odoo_release"] = data.get("odoo") or ""
         if f["odoo_release"] and not f["odoo_release"].startswith(f["series"]):     # never a wrong sandbox, silently
             raise h.StageError(f"The Gate 2 checks for this Odoo {f['series']} client ran on Odoo "
@@ -1314,7 +1319,46 @@ Rules:
                 "commit": f.get("enterprise_commit", "")} for d in f.get("enterprise_used") or []]
         return {**({"oca_dependencies": deps[:200]} if deps else {}),
                 **({"enterprise_dependencies": ent[:200]} if ent else {}),
+                **({"license_warnings": f["licenses"]} if f.get("licenses") is not None else {}),
                 **({"odoo": f["odoo_release"]} if f.get("odoo_release") else {})}
+
+    def licence_findings(found):
+        """The findings of licences.py as they came back from the sandbox, where code of the agent runs: only their own fields, as plain text."""
+        return [{**{k: licences.plain(x.get(k, ""), n) for k, n in (("module", 100), ("license", 60), ("from", 120), ("own", 60), ("problem", 20), ("text", 700))},
+                 "via": [str(v)[:100] for v in x.get("via") or []][:20], "before": x.get("before") is True}
+                for x in (found if isinstance(found, list) else [])[:licences.MAX_FINDINGS] if isinstance(x, dict)]
+
+    def planned_licences(f, answer, proposals):
+        """What a draft means for licences, from the manifests of the modules it wants to depend on: (the module's licence, findings). The
+        licence of a module that is there already comes from its manifest, a new one's from the draft. Each proposed OCA repository gets the
+        findings that would come with it. ("", None) for an answer that names no dependencies."""
+        module, there = str(answer.get("module", "")).strip(), None
+        if MODULE_NAME.match(module) and os.path.isdir(os.path.join(f["repo"], module)):
+            there = refs_sync.module_manifest(os.path.join(f["repo"], module))
+        wanted = [str(d).strip() for d in answer.get("depends") or []]
+        if not there and not wanted:
+            return "", None
+        own = licences.licence_of(there or answer)
+        own = own if there or own in licences.KNOWN else ""
+        already = (there or {}).get("depends")
+        manifest = {"license": own, "depends": [*wanted, *(already if isinstance(already, list) else [])]}
+        index = {name: {"source": "odoo", "data": {}} for name in os.listdir(os.path.join(f["source"], "addons"))}
+        for source, folder in (("enterprise", f["enterprise"]), ("repo", f["repo"])):
+            for name in os.listdir(folder) if folder else ():
+                data = refs_sync.module_manifest(os.path.join(folder, name))
+                if data is not None:
+                    index.setdefault(name, {"source": source, "data": data})
+        oca = lambda repo, modules: {name: {"source": "oca", "repo": repo, "data": data} for name, data in (modules or {}).items()}          # noqa: E731
+        for repo, entry in f["oca_library"].items():
+            index = {**oca(repo, entry.get("modules")), **index}
+        found = licences.judge(module, manifest, index, there)
+        named = {(x["module"], x["problem"]) for x in found}
+        library = refs_sync.read_manifest(oca_library_path(f["series"]))["repos"] if proposals else {}
+        for p in proposals:
+            if p["verified"]:
+                more = licences.judge(module, {"license": own, "depends": p["modules"]}, {**oca(p["repo"], (library.get(p["repo"]) or {}).get("modules")), **index})
+                p["license_warnings"] = [x for x in more if (x["module"], x["problem"]) not in named]
+        return own, found
 
     def oca_markdown(f):
         ent = f.get("enterprise_used") or []
@@ -1447,7 +1491,7 @@ Rules:
         ts, summary, review_report, removed = without_secrets(f["token"], ts, summary, review_report)
         body = (f"**Run {r['run_id']}** · {r['project']} · client {r['client']} · category {r['category']}\n\n"
                 f"{summary}\n\n## Gate 2: automated checks\n\n{checks_table(checks)}\n\n{traceability.markdown(f.get('traced') or [])}{proof_markdown(f)}"
-                f"{oca_markdown(f)}"
+                f"{oca_markdown(f)}{licences.markdown(f.get('licenses') or [])}"
                 f"## AI review\n\n{review_report or 'No findings.'}\n\n"
                 f"<details><summary>Technical specification (approved at Gate 1)</summary>\n\n{ts[:40000]}\n\n</details>\n\n"
                 "---\nOpened by the code-automation runner. Review here, as a developer other than the requester: "
@@ -1551,14 +1595,16 @@ Rules:
         draft = traceability.with_section(draft, rows)
         with open(os.path.join(f["ws"], "report", f"ts_draft_v{version}.md"), "w", encoding="utf-8") as fh:
             fh.write(draft)
-        state(f["ws"], module=module, requirements=rows)
         category = answer.get("category") or {}
         proposals = verify_proposals(job, answer.get("oca_proposals") or [], f["oca"], f["series"])
+        licence, licence_warnings = planned_licences(f, answer, proposals)
+        state(f["ws"], module=module, requirements=rows, license=licence)
         oca = ({"oca": {"repos": [{"repo": n, "commit": e.get("commit", "")} for n, e in f["oca_library"].items()],
                         "proposals": proposals}} if f["oca"] or proposals else {})
         return {"status": "done", "summary": answer["summary"], "session_id": session, "cost_usd": cost,
                 "details": {**oca, "module": module, "ts_draft": draft[:400000],
                             "acceptance_criteria": [str(a) for a in answer.get("acceptance_criteria") or []][:100],
+                            **({"license": licence, "license_warnings": licence_warnings} if licence_warnings is not None else {}),
                             **({"requirements": rows} if rows or untraced else {}),
                             **({"requirements_problems": untraced} if untraced else {}),
                             "documents": [{k: d.get(k) for k in ("kind", "name", "bytes", "sha256")}

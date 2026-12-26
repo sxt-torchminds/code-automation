@@ -67,6 +67,7 @@ not configured). For an Enterprise client the Enterprise modules are on the addo
 production. A Community client may never depend on an Enterprise module: the dependencies check says so plainly.
 The output also has "conventions": every finding of that check ({severity, rule, file, line, message}), minor notes too.
 The output then has "enterprise": {"commit": ..., "dependencies": [{module, license, direct}]} when it is used.
+With --facts also "licenses": {"own", "found"}: the module's licence, and what a person should know about its dependencies' (licences.py).
 Runs on the Python of each supported Odoo (3.9 for 16.0 and newer).
 """
 import argparse
@@ -96,6 +97,7 @@ import xml.etree.ElementTree as ET
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))      # the sandbox runs python3 -I, which leaves it out
 import conventions                                                  # noqa: E402  (next to this script)
+import licences                                                     # noqa: E402
 import regression                                                   # noqa: E402
 
 ODOO_SERIES = os.environ.get("ODOO_SERIES", "20.0")
@@ -104,8 +106,6 @@ DB_HOST = os.environ.get("ODOO_TEST_DB_HOST", "odoo-test-db")
 DB_USER = os.environ.get("ODOO_TEST_DB_USER", "odoo")
 COVERAGE_NEEDED = int(os.environ.get("COVERAGE_NEEDED", "80"))
 INSTALL_TIMEOUT = int(os.environ.get("CHECK_INSTALL_TIMEOUT", "1500"))
-LICENSES = {"LGPL-3", "AGPL-3", "GPL-2", "GPL-2 or later", "GPL-3", "GPL-3 or later", "OEEL-1", "OPL-1",
-            "Other OSI approved licence", "Other proprietary"}
 # Where an OCA or Enterprise library may be: the shared one (/refs, mounted read-only here and in the sandboxes). Only
 # the automated tests set CHECK_LIBRARY_ROOT: a folder with their small, fake libraries, which the sandbox does not have
 # and which is therefore sent along.
@@ -165,7 +165,7 @@ def manifest_check(path):
         problems.append("no name")
     if not str(data.get("version", "")).startswith(ODOO_SERIES + "."):
         problems.append(f"version {data.get('version')!r} does not start with {ODOO_SERIES}.")
-    if data.get("license") not in LICENSES:
+    if licences.licence_of(data) not in licences.KNOWN:
         problems.append(f"license {data.get('license')!r} is not a licence Odoo knows")
     if not isinstance(data.get("depends", []), list):
         problems.append("depends is not a list")
@@ -372,7 +372,8 @@ def python_missing(requirements):
 def dependency_check(repo, module, manifest, oca):
     """Every module the module depends on, all the way down, resolved the way the install's addons path finds it:
     standard Odoo, (for an Enterprise client) Odoo Enterprise, the client's repository, the client's OCA repositories.
-    Returns (check, OCA facts, OCA paths); the Enterprise modules used are in oca["enterprise_used"]."""
+    Returns (check, OCA facts, OCA paths); the Enterprise modules used are in oca["enterprise_used"], where every module was
+    found in oca["index"]."""
     facts = {"repos": dict(oca["commits"]), "dependencies": []}
     enterprise_client = oca.get("edition") == "enterprise" and bool(oca.get("enterprise"))
     oca["enterprise_used"] = {}
@@ -387,6 +388,7 @@ def dependency_check(repo, module, manifest, oca):
     for repo_name, path in oca["repos"].items():
         for name, data in modules_in(path).items():
             index.setdefault(name, {"source": "oca", "repo": repo_name, "path": path, "data": data})
+    oca["index"] = index
     if oca["problems"]:
         return check(False, "; ".join(oca["problems"])), facts, []
     client_oca = ", ".join(oca["repos"]) or "none"
@@ -1158,7 +1160,7 @@ def forward(url, o):
         c = reported.get(name)
         checks[name] = check(c.get("ok") is True, c.get("summary", "")) if isinstance(c, dict) else check(
             False, "the sandbox did not report this check")
-    return finish(o, checks, {k: data[k] for k in ("oca", "odoo", "enterprise", "lint", "conventions", "regression", "tests_ran") if k in data})
+    return finish(o, checks, {k: data[k] for k in ("oca", "odoo", "enterprise", "lint", "conventions", "regression", "licenses", "tests_ran") if k in data})
 
 
 def texts(value, limit=2000):
@@ -1225,8 +1227,9 @@ def finish(o, checks, facts):
     checks["secrets"] = secrets_check(o.repo, o.base)
     checks = {name: checks[name] for name in CHECKS if name in checks}
     ran = facts.pop("tests_ran", None)
+    judged = facts.pop("licenses", None)                       # not in the agent's own run: a licence is a person's decision
     if o.facts:
-        facts = {**facts, **index_facts(o), "tests_ran": texts(ran) if isinstance(ran, list) else None}
+        facts = {**facts, **index_facts(o), "tests_ran": texts(ran) if isinstance(ran, list) else None, **({"licenses": judged} if judged else {})}
     return report({"module": o.module, "checks": checks, "files_changed": changed, **facts})
 
 
@@ -1358,6 +1361,9 @@ def run_here(o, base_root):
     checks["ac_tests"] = ac_check(path, o.ts, ran)
     facts = {"oca": oca_facts, "odoo": odoo_release(), "lint": lint_facts, "conventions": findings,
              "tests_ran": None if ran is None else sorted(".".join(t) for t in ran)}
+    # who has to look at a licence: said to people, never a reason to fail
+    facts["licenses"] = {"own": licences.licence_of(manifest), "found": licences.judge(o.module, manifest, oca.get("index") or {},
+                         read_manifest_dict(os.path.join(base_root, o.module)) if base_root else None)}
     if regressions:
         facts["regression"] = regressions
     if enterprise:

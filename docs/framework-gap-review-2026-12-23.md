@@ -41,7 +41,8 @@ agent ran the checks. The first Git tag is `v1.0.0`. M is built and tested on th
 kept in the client's memory. The rest is open.
 
 **Update, 2026-12-26:** I is built and tested on the laptop: a table follows every requirement to its criteria, tests and code. K is built: GitHub runs the
-tests that need no Odoo and no secret for every push and pull request.
+tests that need no Odoo and no secret for every push and pull request. 7 is built and tested on the laptop: a warning when the module's licence may not fit
+one of its dependencies.
 
 ## 1. The order I recommend
 
@@ -222,7 +223,7 @@ USD 350, while the two live runs cost about USD 2 each, so it will not notice a 
 | 4 | Prove test-first | **Needed** | The prompt asks for it, nothing checks it. Suggested: the agent writes the tests, the runner runs them and records that each AC test fails, commits them, and the same session then writes the code. List later changes to the tests in the pull request. **Fixed 2026-12-24:** as suggested, and for the change requests of Gates 3 and 4 too (`runner/README.md`, Tests first). A test must fail for the right reason; a proven test that changes later is proved again; without a proof the build does not pass. *Found while fixing, and fixed too:* tests of an earlier run on the same module counted for the criteria of a new spec, as both are named AC-1, AC-2; and a test class whose shared preparation (`setUpClass`) failed was not counted, so Gate 2 said "1 of 1 passed". Not yet seen with the real Claude |
 | 5 | Gate 2 failure to a person | **Needed** | The framework contradicts itself: the flow table says "to a human", the version 1 steps say "stops the run". Your design follows the second. The first is better. The build session can already be continued, so a gate "try again with a note, or stop" is small. **Fixed 2026-12-23:** a failed check opens that gate for the submitter, with at most two more builds per round (`n8n/README.md`, A failed Gate 2) |
 | 6 | Glossary and domain model | Smaller | The agent already reads the whole client memory. Needed: a starter `client/glossary.md` for each new client, and one prompt line to use its terms. The domain model belongs in the teammates' `ts_fields.md` |
-| 7 | Licence decision | Smaller | Partly there: the pull request marks AGPL modules with "check the licence terms", and Gates 1 and 3 show licences. Missing: a warning when an LGPL or proprietary module depends on an AGPL one |
+| 7 | Licence decision | Smaller | Partly there: the pull request marks AGPL modules with "check the licence terms", and Gates 1 and 3 show licences. Missing: a warning when an LGPL or proprietary module depends on an AGPL one. **Fixed 2026-12-26** (`runner/README.md`, Licence warning): found in the manifests, also through other modules, and shown at Gate 1, in the pull request, at Gate 3 and in the report; it stops nothing. Gate 2 also refused two correct licence names of Odoo ("GPL-3 or any later version", the same for GPL-2): corrected. Not covered: whether the software is passed on at all, and the client's other modules that depend on the changed one |
 | 8 | Knowledge graph, Odoo documentation | Teammates | See F. The Odoo documentation is optional: the agent reads the source, which is more exact |
 | 9 | Golden set and metrics | Later | Needs the playbooks first. Do J now |
 | 10 | As-built extras | Smaller | Release notes already exist (retro prompt, closing email, report). The diagram comes from the teammates' graph. The real gap is H |
@@ -248,7 +249,7 @@ USD 350, while the two live runs cost about USD 2 each, so it will not notice a 
 | OCA lint | Gap | Gap | Met since the fix of 2026-12-24 |
 | Install, tests, coverage, criteria | Met | Partial | Met since the fixes of 2026-12-23 (B) and 2026-12-25 (G) |
 | Secret scan | Gap | Gap | Met since the fix of 2026-12-23 |
-| Licence scan | Partial | Partial | AGPL is already marked in the pull request |
+| Licence scan | Partial | Partial | Met since the fix of 2026-12-26 (7) |
 | Gate 2 failure to a person | Partial | Partial | Met since the fix of 2026-12-23 |
 | AI review and pull request | Met | Met | |
 | Gate 3 in GitHub | Met | Partial | Reviewer and commit not checked (C) |

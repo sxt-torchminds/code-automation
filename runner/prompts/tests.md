@@ -8,7 +8,7 @@ their parts about tests.
 1. Write the tests in <module>/tests/ and import them in tests/__init__.py. Each test names what it covers in its name or
    docstring: AC-n for an acceptance criterion (test_ac1_...), CR-n for a change request (test_cr1_...).
 2. Write or update <module>/__manifest__.py with the dependencies the change needs (version starting with the Odoo series from
-   CLAUDE.md, a licence). List a data file only in step 2, when it exists. Add an empty <module>/__init__.py for a new module.
+   CLAUDE.md, the licence the spec names). List a data file only in step 2, when it exists. Add an empty <module>/__init__.py for a new module.
 3. Run the check without the change (command below). It installs the module as it is without your change, with your tests, and
    says for each test whether it fails for the right reason. Repair the tests until every criterion has one.
 
