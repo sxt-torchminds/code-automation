@@ -145,8 +145,9 @@ public, otherwise later with `python scripts/github_app_setup.py webhook --url h
 
 Per client: install the app on its code repo and memory repo, then add the client with the **Add a client** form in
 n8n (`n8n/README.md`, "Clients"). The form checks the app can reach both repositories before saving.
-Give the memory repo a glossary: copy `templates/memory/client/glossary.md` to `client/glossary.md` there and fill it in with
-the client's own words. The agent uses it from the next run on; without one, it asks when a word's meaning changes the design.
+Give the memory repo a glossary, `client/glossary.md`, with the client's own words. The "Client added" email says whether there is one, and
+otherwise gives the steps, a link that opens the new file on GitHub, and the starter (`templates/memory/client/glossary.md`) to fill in.
+The agent uses it from the next run on; without one, it asks when a word's meaning changes the design, and Gate 1 says that there is none.
 
 ## Automatic checks
 
@@ -156,7 +157,7 @@ They need no secret, no Claude, no n8n and no Odoo. A red check says in plain wo
 | Check | Runs for changes in | Covers | Time |
 |---|---|---|---|
 | **n8n workflows** | `n8n/`, `contract/`, `scripts/`, Python files | The files in `n8n/workflows/` are exactly what `n8n/build_workflows.py` writes (nobody edited one by hand or forgot to run the script); every expression and Code node can be read; the Markdown of emails, pages and reports; every Python file can be read | under 1 minute |
-| **Runner and Gate 2** | `runner/`, `adapters/`, `playbooks/`, `contract/` | Gate 2's own rules, the conventions and lint checks, the secret scan, the GitHub App, the client's memory, OCA versions, stopping a run, the run record; the stages as far as they need no Odoo, with a stand-in for Claude; every place knows the same categories; the Dockerfile copies every file the runner needs | under 2 minutes |
+| **Runner and Gate 2** | `runner/`, `adapters/`, `playbooks/`, `contract/`, `templates/memory/` | Gate 2's own rules, the conventions and lint checks, the secret scan, the GitHub App, the client's memory, OCA versions, stopping a run, the run record; the stages as far as they need no Odoo, with a stand-in for Claude; every place knows the same categories; the Dockerfile copies every file the runner needs | 2 to 3 minutes |
 
 Run the same by hand before you push. The first needs Python and Node.js; the second runs in the runner image, on the files in your
 folder (nothing in the running stack changes, and it has no network):
@@ -172,7 +173,7 @@ Without the runner image, on Ubuntu 24.04 with Docker: `python3 scripts/ci.py in
   Claude. The long suites for that stay on a laptop with the stack: `runner/README.md` (Tests) and `n8n/README.md` (Tests).
 - **A red check does not block a merge.** GitHub Free has no such rule for private repositories (a paid plan has), so whoever merges looks at the
   checks first.
-- **Minutes:** GitHub Free has 2,000 a month for private repositories, and counts each check in whole minutes. The first runs took 17 seconds and 1 minute 32, so a push costs 1 to 3 minutes, and the
+- **Minutes:** GitHub Free has 2,000 a month for private repositories, and counts each check in whole minutes. The first runs took 17 seconds, and 1 minute 32 to 2 minutes 27, so a push costs 1 to 4 minutes, and the
   same again when its branch has an open pull request (that one tests the merged result). A change of documentation only costs nothing. The
   backup repository gets the same pushes, but runs no check (a repository whose name ends in `-backup`).
 - **To add a check:** a new `runner/tests/test_*.py` runs by itself; when it needs Odoo, name in `PART` in `scripts/ci.py` what can run without. The

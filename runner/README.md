@@ -28,7 +28,7 @@ n8n calls it over HTTP inside Docker (`http://runner:8000`); no port is publishe
 | `POST /stage` | yes | Starts a stage job (`contract/request.schema.json`). Answers `202` at once |
 | `GET /jobs/<request_id>` | yes | State and result of one job, for troubleshooting |
 | `POST /runs/<run_id>/stop` | yes | Stops a run for good: its queued stages never start, its running stage ends with everything it started (Claude, git, the Gate 2 check), and every later stage is refused (`409`). Waits up to 30 s for the stage to end. `200 {run_id, stopped_at, working, jobs}`: which stages were at work, and per job state, cost (`cost_complete: false` when the cost of a cut-off call is unknown), branch and pull request. Safe to repeat. `400` bad ID; `500` the stop could not be saved. Used by CA – scheduler |
-| `POST /clients/check` | yes | `{code_repo, memory_repo, default_branch, oca_repos?, version?, edition?}`: can the app reach both repos with the permissions runs need, is the branch there, does each OCA repository exist with a branch for the client's version (default `20.0`), and any commit named with it on that branch? For an Enterprise client also `enterprise: {present, commit, problem}` (information, never a refusal). `200 {ok, problems, …, oca_repos}`; `503` when the app is not set up. Used by CA – clients |
+| `POST /clients/check` | yes | `{code_repo, memory_repo, default_branch, oca_repos?, version?, edition?}`: can the app reach both repos with the permissions runs need, is the branch there, does each OCA repository exist with a branch for the client's version (default `20.0`), and any commit named with it on that branch? For an Enterprise client also `enterprise: {present, commit, problem}` (information, never a refusal). `glossary: {state, examples, url, problem, path, starter?}`: does the memory repo have a glossary (information too; below, The client's glossary)? `200 {ok, problems, …, oca_repos}`; `503` when the app is not set up. Used by CA – clients |
 | `POST /refs/check` | yes | `{repos, version?, simulate?}`: does each OCA repository exist on GitHub with a branch for that Odoo version (default `20.0`; `400` for one the runner does not support), and is the commit named with it (`partner-contact@<commit>`) on that branch? Each answer has `commit` (the one named, or the current one) and `latest`. `200 {ok, problems, repos}`. Used by CA – clients (Change OCA repositories) |
 | `POST /refs/sync` | yes | `{repos, version?, all?, wait?, prune?, enterprise?, simulate?}`: that version's OCA library (default `20.0`) fetches or updates these repositories, makes a copy of each commit named with one (`partner-contact@<commit>`, several per repository allowed), and with `enterprise: true` that version's Odoo Enterprise (`all`: and every one it holds; `prune`: the list is complete, forget problems of others and remove the fixed copies nobody uses). `wait: false` answers `202` at once. `200` the report `{synced: {repo: {commit, changed, modules}}, problems: {repo: reason}, python_packages}`; `503` when the library service cannot be reached. Used by CA – clients, CA – code run (Gate 1) and CA – scheduler (weekly) |
 | `POST /refs/status` | yes | `{repos?, version?}`: what that version's library holds, and its Enterprise copy (commit and module count per repository, what is missing, Python packages not installed) |
@@ -405,6 +405,20 @@ the reason, before Claude is called), and then:
 - after build and review, reports every OCA module the change depends on with its commit (`details.oca_dependencies`)
   and lists them in the pull request ("OCA dependencies", with the licences: most OCA modules are AGPL-3).
 
+**The client's glossary** (`glossary.py`). `client/glossary.md` in the client's memory repository says what the client's own words mean. A client works
+without one, so nobody noticed when it was missing. The runner now says it, and people write it: the framework never creates or changes the file.
+
+- **Where people see it:** in the "Client added" email (`POST /clients/check`), with the steps, a link and the starter to fill in; and at Gate 1 on the
+  first draft of a run (`details.glossary` of analyse), in one line. Both say nothing more when the client has its own words.
+- **States:** `there`, `missing` (no file), `empty` (only the starter, headings or empty rows), `unknown` (it could not be read, with the reason; never a
+  refusal). `examples` names the starter's example words that are still in it.
+- **The example rows never count as the client's words.** A row that is still word for word the starter's (`templates/memory/client/glossary.md`, in the
+  image) is taken out of the run's copy of the memory, with the sentence that calls the two rows examples. When nothing else is in it, the agent sees no
+  glossary. A changed row is the client's. The repository itself stays as it is.
+- **The link** opens GitHub's page for a new file with the starter in it. GitHub does not document this, so the email also has the text and says what to do
+  when the page opens empty.
+- **Not judged:** whether the words are right or enough. Words kept as lessons ("Term: ...") work without a glossary, and do not count as one.
+
 **Licence warning** (`adapters/odoo/licences.py`). A module under LGPL-3 (what the rules give a new one) or a proprietary licence that depends on an
 AGPL-3 module may have to be under AGPL-3 too. The framework finds this in the manifests and tells a person; it never decides, and nothing fails.
 
@@ -461,6 +475,10 @@ The GitHub App code, against a pretend GitHub (seconds):
 
     docker cp runner/tests/test_github_app.py code-automation-runner-1:/tmp/test_github_app.py
     docker exec -e RUNNER_DIR=/runner code-automation-runner-1 python3 /tmp/test_github_app.py
+
+The client's glossary: the states, the example rows and the link, in a throwaway container (a second). How a run uses it is `Stages.test_9l`:
+
+    docker run --rm --init --network none --entrypoint python3 -e RUNNER_DIR=/runner -v "$PWD/runner/tests:/t:ro" code-automation/runner:dev /t/test_glossary.py
 
 The licence warning: the table, the way through other modules, and what Gate 2 reports, in a throwaway container (seconds). How the stages use it is in
 the stages' tests (`Stages.test_9j`, `9k`, `7`):

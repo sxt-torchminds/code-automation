@@ -507,7 +507,8 @@ def t_requirements():
         run = start("sim-pass", "Older draft [no-list]")
         wait_for(run, "waiting: Gate 1")
         msg, link = decision_link(run, "gate1")
-        check("Requirement" not in strip(mail_html(msg)) + strip(http("GET", link)[1]), "Gate 1 speaks of requirements that nobody listed")
+        for word in ("Requirement", "glossary"):
+            check(word not in strip(mail_html(msg)) + strip(http("GET", link)[1]), f"Gate 1 speaks of a {word} that the runner said nothing about")
         close(run)
         report = strip(attachment_text(mail_waiting(run, "closed"), f"{run} run report.html"))
         check("Gate 2: automated checks" in report and "equirement" not in report, f"the report speaks of requirements: {report[:3000]}")
@@ -1378,6 +1379,7 @@ def t_clients():
         mail = [m for m in client_mails(key) if "Client added" in m["Subject"]]
         text = strip(mail_html(mail[-1])) if mail else ""
         check("Simulated" in text, "no 'Client added' email")
+        check("Client's glossary Found Checked" in text and "What to do next" not in text, f"a client with a glossary has nothing to do: {text[:900]}")
         check(len(mail) == 1 and to_of(mail[0]) == sorted({f"admin@{TEST_DOMAIN}", *admins()}), f"'Client added' went to {[to_of(m) for m in mail]}")
         check("Odoo Enterprise for the checks Not available" in text and "checked with Odoo Community only" in text
               and "secrets/odoo-enterprise/token" in text, f"the Enterprise client's email: {text[:600]}")
@@ -1413,13 +1415,52 @@ def remove_client(key):
     delete_client(key)
 
 
-def new_client(key, oca="", version="20.0"):
-    """A test client registered through the clients API (simulated GitHub check)."""
+def new_client(key, oca="", version="20.0", memory=""):
+    """A test client registered through the clients API (simulated GitHub check). memory: the end of its memory repository's name."""
     code, text = admin({"action": "add", "client": key, "display_name": f"OCA test {key}", "code_repo": f"test-owner/{key}-addons",
-                        "memory_repo": f"test-owner/memory-{key}", "version": version, "edition": "community",
+                        "memory_repo": f"test-owner/memory-{key}{memory}", "version": version, "edition": "community",
                         "oca_repos": oca, "actor": "admin@code-automation.test", "simulate": "ok"})
     check(code == 201, f"adding client {key}: {code} {text[:300]}")
     return json.loads(text)
+
+
+def t_glossary():
+    """A client without a glossary, or with the untouched starter: the "Client added" email says what to do, with the starter and a link that brings
+    it; the first draft at Gate 1 has one line about it, the second none. Examples left in a glossary are named, one that cannot be read refuses
+    no client. (A client with its own words: the clients scenario; a run from before the runner looked: the requirements scenario.)"""
+    keys = {end: "t" + uuid.uuid4().hex[:8] for end in ("no", "starter", "mixed", "unread")}
+    says = {"no": ("Client's glossary Not there yet See below.", "None yet, so the agent asks when a word is unclear. Add one on GitHub for this client's later runs", "/new/main?filename=client%2Fglossary.md"),
+            "starter": ("Client's glossary Not filled in yet See below.", "Not filled in yet, so the agent asks when a word is unclear. Fill it in on GitHub", "/edit/main/client/glossary.md"),
+            "mixed": ("Client's glossary Found Examples of the starter are still in it (Job, Site). The agent does not see them. Take them out on GitHub", "Examples of the starter are still in it (Job, Site).",
+                      "/edit/main/client/glossary.md"),
+            "unread": ("Client's glossary Not known client/glossary.md in the memory repository could not be read (GitHub answered HTTP 500 (simulated)).", "", "")}
+    try:
+        for end, key in keys.items():
+            new_client(key, memory=f"-{end}-glossary")
+            mail = mail_html([m for m in client_mails(key) if "Client added" in m["Subject"]][-1])
+            text = strip(mail)
+            check(says[end][0] in text, f"{end}: the email: {text[:1800]}")
+            check(f"test-owner/memory-{key}-{end}-glossary{says[end][2]}" in html.unescape(mail) or end == "unread", f"{end}: no link to the file on GitHub")
+            for part in ("What to do next: the client's glossary", "Replace the two example rows with the client's own words", "| Job | A customer order for work on site"):
+                check((part in text) == (end in ("no", "starter")), f"{end}: {part!r} in the email: {text[:1800]}")
+        runs = {end: start("sim-pass", f"Glossary {end}", client=key) for end, key in keys.items()}
+        for end, run in runs.items():
+            wait_for(run, "waiting: Gate 1")
+            msg, link = decision_link(run, "gate1")
+            for page in (mail_html(msg), http("GET", link)[1]):
+                line = strip(page).partition("Client's glossary ")[2][:200]
+                check(line.startswith(says[end][1]) if says[end][1] else not line, f"{end}: Gate 1 says {line!r}")
+                check(not says[end][2] or f"test-owner/memory-{keys[end]}-{end}-glossary{says[end][2]}" in html.unescape(page), f"{end}: Gate 1 has no link to the file")
+        decide(runs["no"], "gate1", {"decision": "Request changes", "comment": "One more criterion."})
+        wait_for(runs["no"], lambda r: r["status"] == "waiting: Gate 1" and r["rounds_analyse"] == 2, what="the second draft")
+        _, link = decision_link(runs["no"], "gate1")
+        page = strip(http("GET", link)[1])
+        check("draft v2" in page and "Client's glossary" not in page, f"it is said again at the second draft: {page[:800]}")
+        for run in runs.values():
+            close(run)
+    finally:
+        for key in keys.values():
+            remove_client(key)
 
 
 def oca_now(repo, series="20.0"):
@@ -1916,14 +1957,14 @@ def t_priority():
     close(high)
 
 
-SCENARIOS = {f.__name__[2:]: f for f in [t_form, t_clients, t_category, t_category_form, t_happy, t_questions_reject, t_gate1_reject, t_requirements,
+SCENARIOS = {f.__name__[2:]: f for f in [t_form, t_clients, t_glossary, t_category, t_category_form, t_happy, t_questions_reject, t_gate1_reject, t_requirements,
                                          t_notes, t_build_loops, t_round_limit, t_gate2_fail, t_gate2_retry,
                                          t_secret_stop,
                                          t_retry, t_slow, t_live_preflight, t_security, t_github, t_stopped, t_stopped_answer, t_stopped_not, t_stopped_stage,
                                          t_github_missed, t_large_spec, t_reminders, t_priority, t_expiry, t_drive,
                                          t_cost_limit, t_oca_client, t_oca_versions, t_oca_gate1, t_oca_sync, t_odoo16]}
-ALONE = {"stopped", "stopped_stage", "priority", "expiry", "clients", "drive", "cost_limit", "oca_client", "oca_versions", "oca_gate1", "oca_sync", "odoo16"}
-# stopped counts reminders, which the reminders scenario sends to every open run; priority and stopped_stage need the runner to themselves; expiry and drive change settings; clients and the OCA scenarios add clients,
+ALONE = {"stopped", "stopped_stage", "priority", "expiry", "clients", "glossary", "drive", "cost_limit", "oca_client", "oca_versions", "oca_gate1", "oca_sync", "odoo16"}
+# stopped counts reminders, which the reminders scenario sends to every open run; priority and stopped_stage need the runner to themselves; expiry and drive change settings; clients, glossary and the OCA scenarios add clients,
 # which republishes the intake workflow (webhooks blink), and oca_sync adds a client row the intake form does not list
 
 

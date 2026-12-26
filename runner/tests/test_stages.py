@@ -755,6 +755,55 @@ class Stages(unittest.TestCase):
                        if x.split()[1] in ("blob", "commit"))
         return bool(sh("git", "--git-dir", bare, "branch", "--list", f"run/{run}")), text
 
+    def test_9l_the_clients_glossary(self):
+        """Every draft says whether the client has a glossary, and the starter's example rows never reach the agent as the client's words."""
+        import glossary
+        own = "| Voucher | A paid order for one guest | `sale.order` | A discount voucher |\n"
+        cases = (("none", {"client/conventions.md": "# Conventions\n"}, "missing", []), ("starter", {"client/glossary.md": glossary.STARTER}, "empty", ["Job", "Site"]),
+                 ("mixed", {"client/glossary.md": glossary.STARTER + own}, "there", ["Job", "Site"]), ("own", {"client/glossary.md": own}, "there", []))
+        for number, (name, files, state, examples) in enumerate(cases, 1):
+            with self.subTest(name):
+                repo = f"our-co/memory-{name}"
+                bare = make_remote(repo, files)
+                GH.installed.add(repo)
+                scenario(analyse="done")
+                req = request(f"R-20261226-08{number:02d}", "analyse")
+                req["client_profile"]["memory_repo"] = f"https://github.com/{repo}.git"
+                r = self.run_stage(req)
+                self.assertEqual(r["status"], "done", r.get("error"))
+                said = r["details"]["glossary"]
+                self.assertEqual((said["state"], said["examples"], said["problem"]), (state, examples, ""))
+                self.assertIn(f"https://github.com/{repo}/{'new' if state == 'missing' else 'edit'}/main", said["url"])
+                self.assertEqual(app.schema_errors(r["details"], app.RESULT_SCHEMA["properties"]["details"]), [])
+                seen = os.path.join(calls()[-1]["cwd"], "memory", "client", "glossary.md")
+                self.assertEqual(os.path.exists(seen), state == "there", "an empty glossary is none")
+                if state == "there":
+                    with open(seen, encoding="utf-8") as fh:
+                        text = fh.read()
+                    self.assertIn(own, text)
+                    for gone in ("| Job |", "| Site |", glossary.HINT):
+                        self.assertNotIn(gone, text)
+                for path, text in files.items():
+                    self.assertEqual(sh("git", "--git-dir", bare, "show", f"main:{path}").strip(), text.strip(), "the repository itself stays as it is")
+        # a link instead of a file is left alone, and nothing is said about it
+        repo = "our-co/memory-link"
+        make_remote(repo, {"client/conventions.md": "x\n"})
+        seed = os.path.join(TMP, "seed-our-co-memory-link")
+        os.symlink("/etc/hostname", os.path.join(seed, "client", "glossary.md"))
+        sh("git", "add", "-A", cwd=seed)
+        sh("git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "link", cwd=seed)
+        sh("git", "push", "-q", os.path.join(REMOTES, repo + ".git"), "main", cwd=seed)
+        GH.installed.add(repo)
+        req = request("R-20261226-0809", "analyse")
+        req["client_profile"]["memory_repo"] = f"https://github.com/{repo}.git"
+        r = self.run_stage(req)
+        self.assertEqual((r["status"], r["details"]["glossary"]["state"]), ("done", "unknown"), r.get("error"))
+        # a memory repository that cannot be reached stops the stage, as before
+        req = request("R-20261226-0810", "analyse")
+        req["client_profile"]["memory_repo"] = "https://github.com/our-co/memory-away.git"
+        with self.assertRaisesRegex(app.StageError, "memory-away"):
+            self.run_stage(req)
+
     def test_9j_licences_at_gate1(self):
         """The licences of what a draft wants to depend on are looked up in the library and the client's repository, not believed."""
         GH.installed.add("acme-co/licence-addons")

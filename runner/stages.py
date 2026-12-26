@@ -71,6 +71,7 @@ import zlib
 from datetime import datetime
 
 import agent_checks
+import glossary
 import refs_sync
 import secret_scan
 import traceability
@@ -589,10 +590,11 @@ def make(h):
         base = r["base_branch"]
         if not git(job, os.path.join(ws, "repo"), "ls-remote", "--heads", "origin", base, token=code_token):
             raise h.StageError(f"Branch {base} does not exist in {code_repo}.")
-        mem_path = os.path.join(ws, "memory")
+        mem_path, words = os.path.join(ws, "memory"), None
         if memory and p.get("memory_repo"):
-            _, mem_token = token_for(p["memory_repo"], {"contents": "read"})
+            mem_repo, mem_token = token_for(p["memory_repo"], {"contents": "read"})
             sync_repo(job, ws, p["memory_repo"], mem_token, "memory", depth=1, fresh=True)      # read only, and small
+            words = client_glossary(job, mem_path, mem_repo)
         os.makedirs(mem_path, exist_ok=True)
         spec_markdown(job, ws)
         oca = client_oca(p)
@@ -609,10 +611,34 @@ def make(h):
                  "branch": f"run/{r['run_id']}", "module": state(ws).get("module", ""), "oca": list(oca),
                  "oca_library": library, "series": series, "source": odoo["source"], "edition": edition,
                  "enterprise": enterprise, "enterprise_commit": ent["commit"] if enterprise else "",
-                 "enterprise_problem": ent["problem"],
+                 "enterprise_problem": ent["problem"], "glossary": words,
                  "folders": [odoo["source"], *oca_dirs(commits, series), *([enterprise] if enterprise else [])]}
         write_claude_md(r, facts)
         return facts
+
+    def client_glossary(job, mem_path, repo):
+        """Does the client have a glossary (glossary.facts)? The starter's example rows are taken out of this run's copy: the agent would read
+        them as the client's words. A glossary with nothing else in it is taken out as a whole. The repository is not changed."""
+        path = os.path.join(mem_path, *glossary.PATH.split("/"))
+        branch = git(job, mem_path, "symbolic-ref", "--short", "-q", "HEAD", ok_codes=(0, 1)).strip() or "main"
+        if not os.path.lexists(path):
+            return glossary.facts(repo, branch, None)
+        if os.path.realpath(path) != os.path.join(os.path.realpath(mem_path), *glossary.PATH.split("/")) or not os.path.isfile(path):
+            return glossary.facts(repo, branch, problem=f"{glossary.PATH} is not a plain file")
+        try:
+            with open(path, encoding="utf-8", errors="replace", newline="") as fh:
+                text = fh.read()
+            found, kept = glossary.facts(repo, branch, text), glossary.without_examples(text)
+            if found["state"] == "empty":
+                os.remove(path)
+            elif kept != text:
+                with open(path, "w", encoding="utf-8", newline="") as fh:
+                    fh.write(kept)
+        except OSError as e:
+            raise h.StageError(f"The client's glossary could not be read: {e}")
+        if found["state"] == "empty" or found["examples"]:
+            h.log("glossary_examples_left_out", run_id=job["request"]["run_id"], state=found["state"], examples=found["examples"])
+        return found
 
     def oca_sync(repos, series, probe=False, enterprise=False, pins=()):
         """Asks the library service to fetch these OCA repositories (and with enterprise this series' Odoo Enterprise)
@@ -1607,6 +1633,7 @@ Rules:
                             **({"license": licence, "license_warnings": licence_warnings} if licence_warnings is not None else {}),
                             **({"requirements": rows} if rows or untraced else {}),
                             **({"requirements_problems": untraced} if untraced else {}),
+                            **({"glossary": f["glossary"]} if f["glossary"] else {}),
                             "documents": [{k: d.get(k) for k in ("kind", "name", "bytes", "sha256")}
                                           for d in r.get("documents") or []],
                             "category": {"value": category.get("value") if category.get("value") in CATEGORIES

@@ -79,6 +79,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import code_version
+import glossary
 import refs_sync
 import secret_scan
 import simulate
@@ -378,9 +379,10 @@ def installation_token(installation_id, repos, permissions, delays=()):
     return data["token"]
 
 
-def check_repo_access(url, permissions, branch=None):
+def check_repo_access(url, permissions, branch=None, with_glossary=False):
     """What a run needs from one repository: the app is installed on it with these permissions, the repo is
-    not archived, and (for the code repo) the branch runs start from exists. Returns (facts, problems)."""
+    not archived, and (for the code repo) the branch runs start from exists. Returns (facts, problems).
+    with_glossary (the memory repo): facts also say whether the client has a glossary; that is never a problem."""
     repo = repo_name(url)
     installation = installation_for(repo)
     if installation is None:
@@ -406,14 +408,37 @@ def check_repo_access(url, permissions, branch=None):
         if status != 200:
             problems.append(f"Branch {branch} does not exist in {repo} (its default branch is "
                             f"{info.get('default_branch')}).")
+    if with_glossary:
+        facts["glossary"] = client_glossary(repo, info.get("default_branch") or "main", token)
     return facts, problems
+
+
+def client_glossary(repo, branch, token):
+    """Is there a glossary in this memory repository (glossary.facts)? Only read; when GitHub does not say, that is said."""
+    try:
+        status, data = github("GET", f"/repos/{repo}/contents/{glossary.PATH}", auth=token)
+    except GitHubError as e:
+        return glossary.facts(repo, branch, problem=e)
+    if status == 404:
+        return glossary.facts(repo, branch, None)
+    if status != 200:
+        return glossary.facts(repo, branch, problem=f"GitHub answered HTTP {status}")
+    if not isinstance(data, dict) or data.get("encoding") != "base64":
+        return glossary.facts(repo, branch, problem=f"{glossary.PATH} is not a file GitHub shows as text")
+    return glossary.facts(repo, branch, base64.b64decode(data.get("content") or "").decode("utf-8", "replace"))
+
+
+def glossary_answer(facts):
+    """The answer's "glossary": with the starter when somebody has to fill it in."""
+    return {"glossary": {**facts, "path": glossary.PATH, **({"starter": glossary.STARTER} if facts["state"] in ("missing", "empty") else {})}} if facts else {}
 
 
 def check_client(body):
     """POST /clients/check: can the app reach a new client's two repositories, and are its OCA repositories
     (oca_repos, optional) on GitHub with a branch for this Odoo series, and any commit named with one on that branch?
     'simulate' (tests) answers without GitHub:
-    ok, or not_installed (the memory repo lacks the app); OCA names as in simulated_oca_check."""
+    ok, or not_installed (the memory repo lacks the app); OCA names as in simulated_oca_check; a memory repo whose name ends in
+    -no-glossary, -starter-glossary or -unread-glossary has none, the untouched starter, or one that cannot be read."""
     errors = []
     for k in ("code_repo", "memory_repo"):
         try:
@@ -460,20 +485,22 @@ def check_client(body):
             "it: GitHub, the app's page, Install, choose the repository. (simulated)"]
         problems += oca_problems
         return 200, {"ok": not problems, "simulated": True, "problems": problems, **facts, "oca_repos": oca_facts,
-                     "series": series, **({"enterprise": enterprise} if enterprise else {})}
+                     "series": series, **({"enterprise": enterprise} if enterprise else {}),
+                     **glossary_answer(simulate.glossary_facts(memory) if body["simulate"] == "ok" else None)}
     try:
         code_facts, code_problems = check_repo_access(body["code_repo"], CODE_REPO_PERMISSIONS, branch)
-        memory_facts, memory_problems = check_repo_access(body["memory_repo"], MEMORY_REPO_PERMISSIONS)
+        memory_facts, memory_problems = check_repo_access(body["memory_repo"], MEMORY_REPO_PERMISSIONS, with_glossary=True)
     except GitHubNotSetUp as e:
         return 503, {"error": str(e)}
     except GitHubError as e:
         return 502, {"error": str(e)}
     problems = code_problems + memory_problems + oca_problems
+    glossary_facts = memory_facts.pop("glossary", None)
     log("client_checked", code_repo=code_facts["repo"], memory_repo=memory_facts["repo"], oca_repos=list(oca), series=series,
         ok=not problems)
     return 200, {"ok": not problems, "simulated": False, "problems": problems,
                  "code_repo": code_facts, "memory_repo": memory_facts, "oca_repos": oca_facts, "series": series,
-                 **({"enterprise": enterprise} if enterprise else {})}
+                 **({"enterprise": enterprise} if enterprise else {}), **glossary_answer(glossary_facts)}
 
 
 # ---------------------------------------------------------------- the OCA library (/refs, see refs_sync.py)

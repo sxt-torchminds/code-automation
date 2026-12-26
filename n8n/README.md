@@ -364,6 +364,8 @@ In n8n:
   be sent, the run goes on.
 - **Gate 3 and the run report** list every OCA module the change depends on, with its repository, commit and licence
   (`ca_runs.oca_dependencies`); the run report also lists the client's repositories and the Gate 1 proposals.
+- **The client's glossary.** The "Client added" email says whether the client's memory repository has a glossary, and otherwise what to do, with the starter
+  to fill in. Gate 1 has one line about it on a run's first draft, only when somebody has something to do (`runner/README.md`, The client's glossary).
 - **Licences to check.** Gate 1, Gate 3 and the run report show a yellow box (in the report a section) when the module's licence may not fit one of its
   dependencies, for example LGPL-3 on an AGPL-3 module; at Gate 1 also what adding a proposed repository would mean. The sentences are the
   runner's (`runner/README.md`, Licence warning). It asks nothing and stops nothing, and is not there without a finding.
@@ -540,6 +542,7 @@ node n8n/tests/test_markdown.js [file.md ...]
 
 | Scenario | Proves |
 |---|---|
+| `glossary` | A client without a glossary, with the untouched starter, with examples left in it, and with one that cannot be read: each is added; the email says which, and has the steps, the link and the starter when somebody has to write it; Gate 1 has one line on the first draft and none on the second |
 | `form` | The generated forms: the categories of the contract, each explained; no base branch field, run mode on the laptop form only, "Project name"; the Add a client form (with its OCA field, offering Odoo 20.0 and 16.0) and the Change OCA repositories form need a login and ask for no secret; the deployed intake form lists exactly the active clients; the API's own base branch is used |
 | `clients` | Admin token required; every bad field listed; an Odoo version the runner cannot build refused with the reason; duplicate name or repo refused; a repo the app cannot reach refused; a new client is saved, put on the intake form, confirmed by email, and starts runs from its own branch with its own profile; deactivated, it is off the form and refused (GitHub check simulated) |
 | `category` | "Not sure": analyse suggests the category, Gate 1 shows why and preselects it, the submitter changes it, the build gets the confirmed one; a chosen category the agent agrees with is a fact, not a field; one it disputes is asked, the requester's preselected |

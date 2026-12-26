@@ -45,6 +45,7 @@ COPY contract/ /src/contract/
 COPY runner/ /src/runner/
 COPY adapters/ /src/adapters/
 COPY playbooks/ /src/playbooks/
+COPY templates/memory/ /src/templates/memory/
 RUN python3 /git/code_version.py /git /src | tee /CODE_VERSION
 
 # ---- Stage 6: the runner ----
@@ -83,13 +84,15 @@ RUN betterleaks --version
 RUN mkdir -p /home/runner/.claude /work /refs \
  && chown -R odoo:odoo /home/runner /work /refs
 COPY contract/request.schema.json contract/result.schema.json /runner/contract/
-COPY runner/app.py runner/simulate.py runner/stages.py runner/traceability.py runner/check_server.py runner/refs_sync.py \
+COPY runner/app.py runner/simulate.py runner/stages.py runner/glossary.py runner/traceability.py runner/check_server.py runner/refs_sync.py \
      runner/secret_scan.py runner/secret-scan.toml runner/code_version.py runner/agent_checks.py /runner/
 # The image's "git" checks the options of the agent's read-only commands, then starts the real one (/usr/bin/git)
 COPY --chmod=755 runner/git_guard.py /usr/local/bin/git
 COPY runner/prompts/ /runner/prompts/
 COPY adapters/ /runner/adapters/
 COPY playbooks/ /runner/playbooks/
+# The starter of a client's glossary: its text, and its example rows, which are never a client's words (runner/glossary.py)
+COPY templates/memory/ /runner/templates/memory/
 
 COPY --from=code-version /CODE_VERSION /runner/CODE_VERSION
 

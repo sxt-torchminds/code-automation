@@ -56,6 +56,8 @@ Absent or empty means no OCA, exactly as before.
   licence a person has to look at, with the sentence people read in `text`. It never makes a stage fail. An empty list means nothing to say; a
   result without it is from before the runner looked, or from a draft that names no dependencies. `analyse` also returns the module's `license`, and each
   verified proposal its own `license_warnings`: what adding it would mean.
+- `analyse` returns `details.glossary` (`{state, examples, url, problem}`): whether the client's memory has a glossary with the client's own words (`there`,
+  `missing`, `empty`, `unknown`), and where to write it. A result without it is from a client without a memory repository, or from before the runner looked.
 - `build` and `review` get `input.oca_decisions` (`[{repo, modules, added, decided_by}]`) and follow them.
 - `build` and `review` return `details.oca_dependencies` (`[{module, repo, commit, license, direct}]`): every OCA
   module the change depends on, directly or through another, at the commit Gate 2 installed. The pull request lists

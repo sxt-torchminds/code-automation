@@ -62,7 +62,8 @@ class CodeVersion(unittest.TestCase):
 
     def setUp(self):
         self.root = tempfile.mkdtemp(dir=TMP)
-        for name in ("contract/a.json", "runner/app.py", "runner/tests/test_x.py", "runner/README.md", "adapters/x.py", "playbooks/p.md", "docs/d.md"):
+        for name in ("contract/a.json", "runner/app.py", "runner/tests/test_x.py", "runner/README.md", "adapters/x.py", "playbooks/p.md", "templates/memory/g.md",
+                     "docs/d.md"):
             write(os.path.join(self.root, name), name + "\n")
         write(os.path.join(self.root, ".gitignore"), "__pycache__/\n")
         self.git("init", "-q", "-b", "main")
@@ -128,7 +129,7 @@ class CodeVersion(unittest.TestCase):
                   for x in line.split()[1:-1] if not x.startswith("--") and not x.startswith(".")]
         self.assertIn("runner/app.py", copied)
         for name in copied:
-            self.assertIn(name.split("/")[0], code_version.IN_IMAGE, name)
+            self.assertTrue(any(f"{name}/".startswith(f"{folder}/") for folder in code_version.IN_IMAGE), name)
         left_out = {x.rsplit(")", 1)[1] for x in code_version.NOT_IN_IMAGE}
         self.assertFalse(left_out & {x.rstrip("/") for x in copied})
 

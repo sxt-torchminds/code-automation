@@ -1366,7 +1366,7 @@ if (inp.kind === 'start') {
     next = toGate('gate1', { stage: st, summary: b.summary, ts_draft: b.details?.ts_draft ?? '', documents: b.details?.documents ?? [],
       ts_version, module: b.details?.module ?? '',
       requirements: b.details?.requirements ?? [], requirements_problems: b.details?.requirements_problems ?? [],
-      license: b.details?.license ?? null, license_warnings: b.details?.license_warnings ?? [],
+      license: b.details?.license ?? null, license_warnings: b.details?.license_warnings ?? [], glossary: b.details?.glossary ?? null,
       category: cat.value, category_source: cat.source, category_reason: said?.reason ?? '', category_agent: said?.value ?? '',
       oca: b.details?.oca ?? null, client_oca: ocaNow() });
   } else if (st === 'review') {
@@ -1546,6 +1546,12 @@ if (gate === 'questions') {
           p.verified ? badge(`Available on ${run.version}`, C.ok, C.ok_soft) + `<br><span style="font-size:12px;color:${C.muted}">${esc(String(p.commit ?? '').slice(0, 12))}${Object.values(p.licenses ?? {}).length ? ' · ' + esc([...new Set(Object.values(p.licenses))].join(', ')) : ''}</span>`
             : badge('Cannot be added', C.bad, C.bad_soft) + `<br><span style="font-size:12px">${esc(p.problem ?? '')}</span>`]))
       : '');
+  // The client's glossary (the runner's glossary.facts): one quiet line, on the first draft only, when somebody has something to do.
+  const g = ctx.glossary, onGitHub = (label) => g.url ? link(g.url, label) : esc(label);
+  const glossaryText = !g || version > 1 ? ''
+    : g.state === 'missing' ? `None yet, so the agent asks when a word is unclear. ${onGitHub('Add one on GitHub')} for this client's later runs, or ask whoever looks after its memory repository.`
+    : g.state === 'empty' ? `Not filled in yet, so the agent asks when a word is unclear. ${onGitHub('Fill it in on GitHub')} for this client's later runs, or ask whoever looks after its memory repository.`
+    : (g.examples ?? []).length ? `Examples of the starter are still in it (${esc(g.examples.join(', '))}). The agent does not see them. ${onGitHub('Take them out on GitHub')}.` : '';
   // Licences: what the draft's dependencies, or a proposed OCA repository, may mean for the licence of the module. It asks nothing.
   const licenceTexts = [...(ctx.license_warnings ?? []).map((w) => w.text),
     ...addable.flatMap((p) => (p.license_warnings ?? []).map((w) => `If you add OCA/${p.repo}: ${w.text}`))];
@@ -1566,7 +1572,7 @@ if (gate === 'questions') {
     intro: `Check draft v${version} below and its acceptance criteria. <strong>Approve</strong> it to start the build, <strong>request changes</strong> to have the agent write a new draft, or <strong>reject</strong> it to close the run without building anything.`,
     content_html: callout(md(ctx.summary), C.accent, C.accent_soft) + '%%DRIVE%%'
       + factsTable([['Draft', `<strong>Technical spec draft v${version}</strong>`], ['Category', `<strong>${esc(catLabel(ctx.category))}</strong> · ${esc(catSource)}`],
-        ...(ctx.license != null ? [['Licence of the module', ctx.license ? esc(ctx.license) : 'not stated in the draft']] : []), ...(docs ? [['Documents read', docs]] : [])])
+        ...(ctx.license != null ? [['Licence of the module', ctx.license ? esc(ctx.license) : 'not stated in the draft']] : []), ...(docs ? [['Documents read', docs]] : []), ["Client's glossary", glossaryText]])
       + reqHtml + ocaHtml + licenceHtml + '<div style="height:12px"></div>' + md(ctx.ts_draft),
     fields: [{ name: 'decision', type: 'radio', label: 'Decision', options: ['Approve', 'Request changes', 'Reject'], required: true,
         hint: 'Request changes: the agent writes a new draft with your comment. Reject: the request is not needed or not right, so the run closes and the requester is told why.' },
@@ -3107,12 +3113,28 @@ const ent = check?.enterprise;
 const entRow = added && c.edition === 'enterprise' ? [['Odoo Enterprise for the checks', ent?.present
   ? badge('Available', C.ok, C.ok_soft) + ` branch ${esc(c.version)}` + (ent.commit ? ` <code>${esc(String(ent.commit).slice(0, 12))}</code>` : '')
   : badge('Not available', C.warn, C.warn_soft) + ' Runs are built and checked with Odoo Community only, so modules may not depend on Enterprise modules. To check with Enterprise, put a read-only token in secrets/odoo-enterprise/token on the runner (see secrets.example/README.md).' + (ent?.problem ? ` <span style="color:#6b7280">(${esc(ent.problem)})</span>` : '')]] : [];
+// The client's glossary (the runner's glossary.facts): information, never a refusal. Somebody has to write it, so the email says how.
+const g = added ? check?.glossary : null, todo = ['missing', 'empty'].includes(g?.state), left = (g?.examples ?? []).length;
+const glossaryRow = !g ? [] : [["Client's glossary", g.state === 'missing' ? badge('Not there yet', C.warn, C.warn_soft) + ' See below.'
+  : g.state === 'empty' ? badge('Not filled in yet', C.warn, C.warn_soft) + ' See below.'
+  : g.state === 'unknown' ? badge('Not known', C.warn, C.warn_soft) + ` <code>${esc(g.path)}</code> in the memory repository could not be read (${esc(g.problem)}). Please look there yourself.`
+  : badge('Found', C.ok, C.ok_soft) + (left ? ` Examples of the starter are still in it (${esc(g.examples.join(', '))}). The agent does not see them. ${link(g.url, 'Take them out on GitHub')}.` : '')]];
+const glossaryHtml = !todo ? '' : `<div style="font-weight:600;margin:20px 0 8px">What to do next: the client's glossary</div>`
+  + `<div style="margin:0 0 8px">The glossary says what the client's own words mean and what each one is in Odoo. The agent reads it in every run and uses these words in the design, on screens and in messages. `
+  + `Runs work without it: the agent then asks when the meaning of a word changes the design.</div>`
+  + `<ol style="margin:0 0 12px;padding-left:22px">`
+  + (g.state === 'missing'
+    ? `<li style="margin:0 0 6px">${link(g.url, 'Open the new file on GitHub')}. It is filled in with the starter. If it opens empty, name the file <code>${esc(g.path)}</code> and paste the text below.</li>`
+    : `<li style="margin:0 0 6px">${link(g.url, 'Open the file on GitHub')} (<code>${esc(g.path)}</code> in the memory repository). If the table is gone, paste the text below.</li>`)
+  + `<li style="margin:0 0 6px">Replace the two example rows with the client's own words, together with somebody who knows the client. Five to ten words are a good start. Example rows that stay as they are do not count.</li>`
+  + `<li style="margin:0 0 6px">Commit it. The client's next run uses it.</li></ol>`
+  + `<pre style="margin:0;padding:12px 14px;border-radius:8px;border:1px solid ${C.line};background:${C.bg};color:${C.ink};font-size:12px;line-height:1.5;white-space:pre-wrap;word-break:break-word">${esc(g.starter)}</pre>`;
 const checks = added ? factsTable([
   ['GitHub App on the code repo', yes(check?.code_repo?.installed, 'Installed', 'Not installed') + ` ${check?.code_repo?.branch_exists ? 'branch ' + esc(c.default_branch) + ' found' : ''}`],
   ['GitHub App on the memory repo', yes(check?.memory_repo?.installed, 'Installed', 'Not installed')],
-  ...ocaChecks, ...entRow,
+  ...ocaChecks, ...entRow, ...glossaryRow,
   ['Checked', check?.simulated ? badge('Simulated (automated test)', C.warn, C.warn_soft) : 'Live, against GitHub'],
-]) : setOca && ocaChecks.length ? factsTable([...ocaChecks,
+]) + glossaryHtml : setOca && ocaChecks.length ? factsTable([...ocaChecks,
   ['Checked', check?.simulated ? badge('Simulated (automated test)', C.warn, C.warn_soft) : 'Live, against GitHub']]) : '';
 const formNote = setOca ? '' : forms.updated.length
   ? `The Start a code run form now ${added ? 'lists' : 'no longer lists'} this client (${esc(forms.updated.join(', '))}).`

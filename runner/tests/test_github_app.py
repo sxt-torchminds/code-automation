@@ -51,6 +51,7 @@ class FakeGitHub:
                         22: {"contents": "write", "metadata": "read"}}
         self.branches = {"acme-co/acme-addons": {"main", "develop"}, "our-co/memory-acme": {"main"}}
         self.archived = set()
+        self.files = {}                   # (repo, path) -> text, or the HTTP status GitHub answers
         # pull requests: number -> (head branch, state, merged, merged_by); reviews of pull request 5
         self.pulls = {5: ("run/R-20261220-7", "open", False, None), 6: ("run/R-20261220-8", "closed", True, "dev-d"),
                       7: ("run/R-20261220-9", "closed", False, None), 8: ("feature/x", "open", False, None)}
@@ -88,7 +89,7 @@ class FakeGitHub:
             except (InvalidSignature, AssertionError, ValueError) as e:
                 return 401, {"message": f"A JSON web token could not be decoded ({e})"}
         if parts == ["app"]:
-            return 200, {"slug": "code-automation-test", "owner": {"login": "our-co"}}
+            return 200, {"slug": "our-code-app", "owner": {"login": "our-co"}}
         if parts == ["app", "installations"]:
             return 200, [{"id": 22, "account": {"login": "our-co"}}, {"id": 11, "account": {"login": "acme-co"}}]
         if parts[0] == "repos" and parts[-1] == "installation":
@@ -115,6 +116,13 @@ class FakeGitHub:
                 return 404, {"message": "Not Found"}
             if len(parts) == 3:
                 return 200, {"full_name": repo, "private": True, "default_branch": "main", "archived": repo in self.archived}
+            if parts[3] == "contents":
+                text = self.files.get((repo, "/".join(parts[4:])), 404)
+                if isinstance(text, int):
+                    return text, {"message": "Not Found"}
+                if text is None:                                     # over 1 MB: GitHub sends no text
+                    return 200, {"type": "file", "encoding": "none", "content": ""}
+                return 200, {"type": "file", "encoding": "base64", "content": base64.encodebytes(text.encode()).decode()}
             if parts[3] == "branches":
                 return (200, {"name": parts[4]}) if parts[4] in self.branches[repo] else (404, {"message": "Branch not found"})
             if parts[3] == "pulls" and len(parts) == 5 and int(parts[4]) in self.pulls:
@@ -177,6 +185,7 @@ os.environ.update(GITHUB_APP_DIR=APP_DIR, GITHUB_API_URL=f"http://127.0.0.1:{SER
                   CONTRACT_DIR=CONTRACT, SECRETS_DIR=APP_DIR, WORK_DIR=os.path.join(APP_DIR, "work"))
 sys.path.insert(0, RUNNER)
 import app  # noqa: E402
+import glossary  # noqa: E402
 import stages  # noqa: E402
 
 CODE, MEMORY = "https://github.com/acme-co/acme-addons.git", "https://github.com/our-co/memory-acme.git"
@@ -188,7 +197,7 @@ def write(name, text):
 
 
 def set_up_app():
-    write("app.json", json.dumps({"app_id": APP_ID, "slug": "code-automation-test", "owner": "our-co"}))
+    write("app.json", json.dumps({"app_id": APP_ID, "slug": "our-code-app", "owner": "our-co"}))
     write("private-key.pem", KEY.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
                                                serialization.NoEncryption()).decode())
     write("webhook-secret", "test-webhook-secret")
@@ -231,11 +240,12 @@ class WithApp(unittest.TestCase):
         app.TOKENS.clear()
         FAKE.token_requests.clear()
         FAKE.archived.clear()
+        FAKE.files.clear()
 
     def test_selftest(self):
         result = app.check_github()
         self.assertTrue(result["ok"], result)
-        self.assertEqual((result["app"], result["installed_on"]), ("code-automation-test", ["acme-co", "our-co"]))
+        self.assertEqual((result["app"], result["installed_on"]), ("our-code-app", ["acme-co", "our-co"]))
 
     def test_client_ok_with_tokens_limited_to_each_repo(self):
         status, body = app.check_client({"code_repo": CODE, "memory_repo": MEMORY, "default_branch": "develop"})
@@ -278,6 +288,31 @@ class WithApp(unittest.TestCase):
         FAKE.archived.add("our-co/memory-acme")
         _, body = app.check_client({"code_repo": CODE, "memory_repo": MEMORY})
         self.assertIn("archived", body["problems"][0])
+
+    def test_the_clients_glossary(self):
+        """A client without a glossary, or whose glossary cannot be read, is still a good client."""
+        place, own = ("our-co/memory-acme", "client/glossary.md"), "| Voucher | A paid order | `sale.order` | A discount |"
+        for text, state, examples in ((404, "missing", []), (glossary.STARTER, "empty", ["Job", "Site"]), (own, "there", []),
+                                      (glossary.STARTER + own, "there", ["Job", "Site"])):
+            FAKE.files[place] = text
+            status, body = app.check_client({"code_repo": CODE, "memory_repo": MEMORY})
+            self.assertEqual((status, body["ok"], body["problems"]), (200, True, []))
+            self.assertEqual((body["glossary"]["state"], body["glossary"]["examples"]), (state, examples))
+            self.assertEqual("starter" in body["glossary"], state in ("missing", "empty"), "the text to fill in, when it is needed")
+            self.assertIn("/our-co/memory-acme/" + ("new/main?" if state == "missing" else "edit/main/client/"), body["glossary"]["url"])
+        for trouble in (500, 403, None):
+            FAKE.files[place] = trouble
+            _, body = app.check_client({"code_repo": CODE, "memory_repo": MEMORY})
+            self.assertEqual((body["ok"], body["glossary"]["state"]), (True, "unknown"))
+            self.assertTrue(body["glossary"]["problem"])
+        self.assertEqual({m for m, path in FAKE.calls if "/contents/" in path}, {"GET"}, "nothing is written")
+        _, body = app.check_client({"code_repo": CODE, "memory_repo": "https://github.com/our-co/other.git"})
+        self.assertNotIn("glossary", body, "the repository itself cannot be reached: that is what is said")
+
+    def test_the_simulated_glossary(self):
+        for name, state in (("memory-x", "there"), ("memory-x-no-glossary", "missing"), ("memory-x-starter-glossary", "empty"), ("memory-x-unread-glossary", "unknown")):
+            _, body = app.check_client({"code_repo": CODE, "memory_repo": f"https://github.com/our-co/{name}.git", "simulate": "ok"})
+            self.assertEqual((body["ok"], body["glossary"]["state"]), (True, state))
 
     def test_bad_input_is_refused_before_github(self):
         status, body = app.check_client({"code_repo": "https://gitlab.com/a/b.git", "memory_repo": CODE,

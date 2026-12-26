@@ -15,7 +15,7 @@ import tempfile
 
 PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "CODE_VERSION")
 # The files of the repository that go into the image, as folders, and what of them does not. A test compares this with the Dockerfile.
-IN_IMAGE = ("contract", "runner", "adapters", "playbooks")
+IN_IMAGE = ("contract", "runner", "adapters", "playbooks", "templates/memory")
 NOT_IN_IMAGE = (":(exclude)runner/tests", ":(exclude)runner/README.md", ":(exclude)contract/README.md")
 UNKNOWN = "commit not known"
 

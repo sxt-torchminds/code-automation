@@ -11,6 +11,7 @@ test can prove that each piece of information reached the stage that needs it.
 """
 import re
 
+import glossary
 import traceability
 
 QUESTIONS = {
@@ -24,7 +25,7 @@ QUESTIONS = {
 }
 LARGE_SPEC_MARK = "[large-spec]"   # test hook: a project name containing this gets a ~200 KB spec draft
 OCA_MARK = "[oca]"                 # test hook: analyse proposes OCA repositories for Gate 1 (one checked, one not)
-NO_LIST_MARK = "[no-list]"                    # test hook: analyse returns no list of requirements, as before there was one
+NO_LIST_MARK = "[no-list]"                    # test hook: analyse returns no list of requirements and nothing about the glossary, as older runners
 WRONG_LIST_MARK = "[wrong-list]"              # test hook: the list still has mistakes after the round of corrections
 AGPL_MARK = "[agpl]"                # test hook: the module is under AGPL-3 (otherwise LGPL-3), so its OCA dependencies need no licence warning
 SECRET_MARK = "[secret]"           # test hook: a failing build is one the secret scan stopped, so it never reached GitHub
@@ -162,6 +163,16 @@ def data_model(module):
             "    self._check_credit_limit()", "    return super().action_confirm()", "```"]
 
 
+# Test hook: the end of the memory repository's name says which glossary the client has; any other name: one with the client's words
+GLOSSARY = {"-no-glossary": None, "-starter-glossary": glossary.STARTER, "-mixed-glossary": glossary.STARTER + "| Voucher | A paid order | `sale.order` | |"}
+
+
+def glossary_facts(repo):
+    if repo.endswith("-unread-glossary"):
+        return glossary.facts(repo, "main", problem="GitHub answered HTTP 500 (simulated)")
+    return glossary.facts(repo, "main", next((text for end, text in GLOSSARY.items() if repo.endswith(end)), "| Voucher | A paid order | `sale.order` | |"))
+
+
 def analyse(request, outcome):
     project = request.get("project", "")
     if outcome == "needs_input":
@@ -200,6 +211,8 @@ def analyse(request, outcome):
                         **({"requirements": rows} if rows else {}), **({"requirements_problems": problems} if problems else {}),
                         "category": suggest_category(request),
                         **({"license": licence(request), "license_warnings": licence_warnings(request)} if client_oca(request) or proposals else {}),
+                        **({"glossary": glossary_facts(re.sub(r"^https://github\.com/|\.git$", "", request["client_profile"]["memory_repo"]))}
+                           if (request.get("client_profile") or {}).get("memory_repo") and NO_LIST_MARK not in project else {}),
                         "acceptance_criteria": acs,
                         "documents": [{k: d[k] for k in ("kind", "name", "bytes", "sha256")} for d in docs],
                         **({"oca": {"repos": [{"repo": r, "commit": c} for r, c in client_oca(request).items()],
