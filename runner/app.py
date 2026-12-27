@@ -1559,9 +1559,20 @@ def worker():
             run_job(job)
 
 
+def n8n_has_finished(refusal):
+    """Whether n8n's 409 says that the execution is over ("has finished already", "has finished with error"), not "is running already"."""
+    try:
+        return b"finished" in refusal.read(10_000)
+    except Exception:                                        # the connection broke: not known, so the result is sent again
+        return False
+
+
 def deliver(job, retry_delays=CALLBACK_RETRY_DELAYS, timeout=30):
     """POSTs the result to n8n's resume URL. 2xx: n8n went on. 4xx: n8n will never accept it (the
-    execution was stopped, already resumed, or its wait limit passed). Other errors are retried."""
+    execution was stopped, already resumed, or its wait limit passed). Other errors are retried.
+    A 409 is final only when the execution has finished. Else n8n still works on it: a stage that ends at once can be
+    faster than n8n, which sends the stage first and then goes to sleep. Trying again is safe: n8n takes a result only for
+    the stage it waits for (request_id), and a gate refuses the runner's token (403)."""
     request = job["request"]
     url = callback_url(request["resume_url"])
     body = json.dumps(job["result"], ensure_ascii=False).encode("utf-8")
@@ -1581,6 +1592,8 @@ def deliver(job, retry_delays=CALLBACK_RETRY_DELAYS, timeout=30):
                 status = resp.status
         except urllib.error.HTTPError as e:
             status, last_error = e.code, f"HTTP {e.code}"
+            if status == 409 and not n8n_has_finished(e):
+                status, last_error = None, "HTTP 409: n8n does not wait for the result yet"
         except Exception as e:
             status, last_error = None, str(e)[:300]
         if status and 200 <= status < 300:

@@ -40,7 +40,7 @@ SUITES = {
     "test_memory.py": "what is written to a client's memory repository",
     "test_oca_pins.py": "the fixed commits of a client's OCA repositories",
     "test_run_record.py": "what the run record says about the runner's version and the agent's checks",
-    "test_stop.py": "ending the stage of a stopped run",
+    "test_stop.py": "ending the stage of a stopped run, and results n8n does not take at once",
     "test_cleanup.py": "the removal of old workspaces",
     "test_stages.py": "the stages, with a scripted stand-in for Claude; also that every place knows the same categories",
 }

@@ -1,6 +1,7 @@
 """
 Tests for stopping a run (POST /runs/<run_id>/stop), with real processes and the runner's real HTTP service, in a temporary
 folder. No Claude, no GitHub, no sandbox: those are in test_stages.py (class StopRun, and Sandbox for the Gate 2 check).
+Also what the runner does when n8n does not take a result.
 
     docker cp runner/tests/test_stop.py code-automation-runner-1:/tmp/test_stop.py
     docker exec -e RUNNER_DIR=/runner code-automation-runner-1 python3 /tmp/test_stop.py
@@ -58,14 +59,18 @@ class Stop(unittest.TestCase):
         self.assertTrue(app.WORK_DIR.startswith(TMP) and app.JOBS_DIR.startswith(TMP), "the test would touch the runner's real data")
         shutil.rmtree(TMP, ignore_errors=True)
         os.makedirs(app.JOBS_DIR)
-        self.lines, self.results = [], []
+        self.lines, self.results, self.refusals = [], [], []                # refusals: what n8n answers first, before it takes a result
         test = self
 
         class N8n(http.server.BaseHTTPRequestHandler):
             def do_POST(self):
-                test.results.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
-                self.send_response(200)
+                result = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                status, message = test.refusals.pop(0) if test.refusals else (200, "")
+                if status == 200:
+                    test.results.append(result)
+                self.send_response(status)
                 self.end_headers()
+                self.wfile.write(json.dumps({"code": status, "message": message}).encode())
 
             def log_message(self, *a):
                 pass
@@ -211,6 +216,25 @@ class Stop(unittest.TestCase):
             self.assertRaises(app.StageStopped, app.github, "POST", "/repos/x/y/pulls", "t", delays=(0, 0, 0),
                               before=lambda: app.not_stopped(job))
         self.assertEqual(len(tries), 1)
+
+    def test_a_result_that_comes_before_n8n_waits_for_it(self):
+        """n8n sends the stage and only then goes to sleep. Until it sleeps it answers 409, in its own words (waiting-webhooks.js)."""
+        def deliver(*refusals):
+            self.results.clear()
+            self.lines.clear()
+            self.refusals[:] = refusals
+            job = {"request": self.request(A), "result": {"run_id": A}, "state": "finished"}
+            took = app.deliver(job, retry_delays=(0, 0, 0))
+            return took, job["state"], len(self.results), [event for event, _ in self.lines if event.startswith("callback")]
+        for early in ('The execution "7" is running already.', 'The execution "7" is about to resume.'):
+            with self.subTest(early):
+                self.assertEqual(deliver((409, early), (409, early)),
+                                 (True, "delivered", 1, ["callback_retry", "callback_retry", "callback_sent"]))
+        self.assertEqual(deliver(*[(409, "The execution is running already.")] * 3)[:3], (False, "undeliverable", 0), "not for ever")
+        for status, final in ((409, 'The execution "7 has finished already.'), (409, 'The execution "7" has finished with error.'),
+                              (403, "Authorization data is wrong!"), (404, 'The execution "7" does not exist.')):
+            with self.subTest(final):
+                self.assertEqual(deliver((status, final)), (False, "undeliverable", 0, ["callback_gave_up"]), "n8n never takes it")
 
     def test_a_restart_after_a_stop(self):
         """The stop outlives the runner: nothing of the run starts or is reported, and later stages are refused."""

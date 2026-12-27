@@ -45,6 +45,10 @@ tests that need no Odoo and no secret for every push and pull request. 7 is buil
 one of its dependencies. 6 is built and tested on the laptop: people hear when a client has no glossary. 10 is built and
 tested on the laptop: the release notes and what a deployment needs are kept with the as-built spec.
 
+**Update, 2026-12-27:** a live run with the real Claude (Odoo 16.0) went through every gate and used G, M, H, I, 7, 6 and 10. It showed one fault, now corrected (under G).
+The tests showed another: a stage that ended within a second or two could be faster than n8n, which was not waiting yet and refused the result. The runner gave
+up, so the run waited for its whole time limit. The runner now sends such a result again (`runner/README.md`, Safety nets).
+
 ## 1. The order I recommend
 
 | Step | What | Size | Why here |
