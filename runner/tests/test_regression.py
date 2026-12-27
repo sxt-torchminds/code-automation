@@ -38,20 +38,28 @@ class Rules(unittest.TestCase):
         for text in ("- Standard tests: /sale:TestSaleOrder, /stock:TestPacking.test_pack",
                      "**Standard tests:** `/sale:TestSaleOrder` and `/stock:TestPacking.test_pack` (they confirm orders)",
                      "### Standard tests:\n\n- `/sale:TestSaleOrder`: confirms orders\n- `/stock:TestPacking.test_pack`\n\nMore text /x:TestNot",
-                     "Standard tests:\n* /sale:TestSaleOrder\n* /stock:TestPacking.test_pack\n* /sale:TestSaleOrder\n## Next\n/y:TestNot"):
+                     "Standard tests:\n* /sale:TestSaleOrder\n* /stock:TestPacking.test_pack\n* /sale:TestSaleOrder\n## Next\n/y:TestNot",
+                     # the label as code, as the prompt shows it: the live run of 27 December 2026 wrote it so, and Gate 2 said "names none"
+                     "- `Standard tests:` /sale:TestSaleOrder, /stock:TestPacking.test_pack\n- `Data removed on purpose:` none",
+                     "- `Standard tests`: `/sale:TestSaleOrder`, `/stock:TestPacking.test_pack`",
+                     "+ **`Standard tests:`**\n  - `/sale:TestSaleOrder`\n  - `/stock:TestPacking.test_pack`\n+ **`Data removed on purpose:`** none"):
             with self.subTest(text=text):
                 self.assertEqual(read(text), ([one, two], ""))
         for text in ("no such line, only /sale:TestSaleOrder in the text", "- Standard tests: none (a new screen of its own)",
-                     "**Standard tests:** None.", "- Standard tests:\n- Data removed on purpose: none"):
+                     "**Standard tests:** None.", "- Standard tests:\n- Data removed on purpose: none", "- `Standard tests:` none",
+                     "- `Standard tests:`\n- `Data removed on purpose:` none", "| FS-01 | Standard tests: /base:TestPartner | AC-1 |"):
             with self.subTest(text=text):
                 self.assertEqual(read(text), ([], ""))
-        self.assertIn("cannot be read", read("- Standard tests: the usual ones of sale")[1])
+        for text in ("- Standard tests: the usual ones of sale", "1. Standard tests: /sale:TestSaleOrder", "The standard tests: /sale:TestSaleOrder"):
+            with self.subTest(text=text):
+                self.assertIn("cannot be read", read(text)[1], "never taken for none")
         self.assertIn("at most 10", read("Standard tests: " + ", ".join(f"/sale:Test{n}" for n in range(11)))[1])
 
     def test_the_line_with_removed_data(self):
         read = regression.removed_on_purpose
-        self.assertEqual(read("- Data removed on purpose: `x.thing.x_old`, x_note"), {"x.thing.x_old", "x_note"})
-        for text in ("", "- Data removed on purpose: none", "x_old is removed"):
+        for text in ("- Data removed on purpose: `x.thing.x_old`, x_note", "- `Data removed on purpose:` `x.thing.x_old`, x_note"):
+            self.assertEqual(read(text), {"x.thing.x_old", "x_note"})
+        for text in ("", "- Data removed on purpose: none", "- `Data removed on purpose:` none", "x_old is removed"):
             self.assertEqual(read(text), set())
 
     @unittest.skipUnless(os.path.isdir(SOURCE), "Odoo's source is not here (scripts/ci.py on GitHub)")
@@ -336,7 +344,7 @@ class Upgrades(unittest.TestCase):
         self.fails(c["standard_tests"], "fail with the change and not without it", "TestPartner.")
 
     def test_k_standard_tests_pass(self):
-        c = self.judge({"docs/x.md": "x"}, thing(), "- Standard tests: `/base:TestPartner`")
+        c = self.judge({"docs/x.md": "x"}, thing(), "- `Standard tests:` `/base:TestPartner`")
         self.passes(c["standard_tests"], "of standard Odoo pass with the change: /base:TestPartner")
 
     def test_l_a_standard_test_that_does_not_exist(self):

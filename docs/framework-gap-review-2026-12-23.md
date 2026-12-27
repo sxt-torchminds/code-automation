@@ -155,7 +155,8 @@ Do this before their delivery, with a small dummy playbook as the test.
   chosen standard tests named in the approved spec. Running every standard test would be slow, so keep the list short.
 - **Fixed 2026-12-25:** as proposed (`runner/README.md`, Upgrade and regression), with test records in the old version, so that lost or unfit data is
   found, and a comparison without the change, so that an older failure is not blamed on it. *Tried* on all eight modules of the test clients (five on 20.0, three on 16.0):
-  each upgrade passes. Not yet seen with the real Claude.
+  each upgrade passes. The upgrade check was seen with the real Claude on 2026-12-25. **Corrected 2026-12-27:** in a live run on Odoo 16.0 the agent wrote the label
+  as code (`Standard tests:`), as the prompt shows it. Gate 2 could not read that, ran none of the four tests and said that the specification names none.
 
 ### H. Medium: the as-built spec is not kept with the code
 

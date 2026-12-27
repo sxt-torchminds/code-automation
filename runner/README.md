@@ -311,7 +311,8 @@ has the module already. So three more checks run once the module installs and it
   names the field. The result shows both cases to the reviewer.
 - **The spec** has two lines for this, written at analyse and approved at Gate 1: `Standard tests:` (`/module:TestClass` or
   `/module:TestClass.test_name`, at most ten) and `Data removed on purpose:` (`model.field`). A named test that does not exist goes back to the
-  agent once, before Gate 1. A spec from before this check has neither line: then no standard test is run.
+  agent once, before Gate 1. The labels may be plain, bold or written as code. A line about standard tests that cannot be read goes back in the same way, and
+  is never taken for "none". A spec from before this check has neither line: then no standard test is run.
 - **Time.** Only for a module the client has already. Measured on the test clients' eight modules: 30 seconds to 2 minutes more for each full run of the
   checks, about half as long again on Odoo 20.0 and up to twice as long on 16.0. Limits: 20 minutes for
   `upgrade` and `dependents` together (`CHECK_UPGRADE_TIMEOUT`), 10 for the standard tests (`CHECK_STANDARD_TIMEOUT`).

@@ -49,8 +49,9 @@ class Stop(Exception):
 # ---------------------------------------------------------------- what the approved specification says
 
 def listed(text, label):
-    """The text after "<label>:" in the specification: the rest of the line, and the lines of the list below it. None: no such line."""
-    m = re.search(rf"^[ \t>#*_-]*{re.escape(label)}[*_` \t]*:(.*)$", text, re.M | re.I)
+    """The text after "<label>:" in the specification: the rest of the line, and the lines of the list below it. None: no such line.
+    The label may be written as Markdown allows: in a list, bold, or as code (`Standard tests:`), as the prompt itself shows it."""
+    m = re.search(rf"^[ \t>#*_`+-]*{re.escape(label)}[*_` \t]*:(.*)$", text, re.M | re.I)
     if not m:
         return None
     found, blank = [m.group(1)], False
@@ -59,7 +60,7 @@ def listed(text, label):
             if blank:
                 break
             blank = True
-        elif re.match(r"\s*([-*+]|\d+\.)\s", line) and not re.match(r"[ \t>#*_-]*[A-Z][^:/`]{3,40}[*_]*:", line):
+        elif re.match(r"\s*([-*+]|\d+\.)\s", line) and not re.match(r"[ \t>#*_`+-]*[A-Z][^:/`]{3,40}[*_`]*:", line):
             found.append(line)
             blank = False
         elif blank or re.match(r"\s*(#|\|)", line) or not line.startswith((" ", "\t")):
@@ -73,14 +74,20 @@ def says_none(text):
     return bool(re.match(r"[*_`\s]*(none|no |not needed|n/a|-)", text, re.I)) or not text
 
 
+UNREADABLE = 'the line "Standard tests:" cannot be read: write each one as /module:TestClass or /module:TestClass.test_name'
+
+
 def named_standard_tests(text):
     """([(module, class, method or "")], problem) of the line "Standard tests:"."""
     part = listed(text, "Standard tests")
     if part is None:
+        # said in a form that cannot be read: a person approved these tests, so never take it for "none". (A table row quotes a requirement.)
+        if re.search(r"^(?![ \t]*\|).*\bstandard tests\b[^\w\n]{0,6}:", text, re.M | re.I):
+            return [], UNREADABLE
         return [], ""
     found = list(dict.fromkeys((m[1], m[2], m[3] or "") for m in NAMED_TEST.finditer(part)))
     if not found and not says_none(part):
-        return [], 'the line "Standard tests:" cannot be read: write each one as /module:TestClass or /module:TestClass.test_name'
+        return [], UNREADABLE
     if len(found) > MAX_STANDARD:
         return [], f"{len(found)} standard tests are named; at most {MAX_STANDARD} are possible"
     return found, ""
