@@ -521,16 +521,25 @@ middle of a run.
 ## Testing
 
 ```
-python n8n/tests/run_tests.py                       # all scenarios, about 35 minutes
+python n8n/tests/run_tests.py                       # all scenarios, about 20 minutes
 python n8n/tests/run_tests.py happy github           # some of them
 ```
 
 Each scenario starts a real run through the Intake API, reads the real emails in Mailpit, opens and submits the real
 decision pages, sends GitHub webhook deliveries signed with the app's webhook secret (as GitHub does) and checks the
-record through the n8n API. `python n8n/tests/run_tests_extra.py` (about 55 minutes) covers the rarer paths: a merge that is not
+record through the n8n API. `python n8n/tests/run_tests_extra.py` (about 40 minutes) covers the rarer paths: a merge that is not
 verified, by all three ways it is learned (record, log, Gate 4 page, admin email), and one that cannot be checked at that moment; who
 gets which email, every expiry (the as-built spec is filed although nobody answered Gate 5), results the simulation cannot give (among them a retro without a spec, and a memory repository that refuses), size limits, a stage waiting in the runner's queue,
 n8n waking a run too early (below), runs that two versions of the runner worked on, and stopped runs: n8n's Retry, a record from before the version was kept, a stage that had just ended, a runner that does not answer, a mail server that is away, the daily email about lost runs and a refused API key. Run one suite at a time. The runner has its own tests (runner README, Tests).
+
+- **The tests wait for what they need, not for a time.** n8n saves a run's status first; the events, the link and the email follow, and last the execution
+  goes to sleep. So a gate counts as open only when n8n waits there, and its link is the one with the run's current token: a gate that opens again sends a new
+  one. A run counts as finished when its execution has ended (`wait_for`, `decision_link` and `wait_until` in `run_tests.py`). Use these three in a new
+  scenario too, not a longer sleep.
+- **Address:** `http://127.0.0.1:5679`, and `http://127.0.0.1:8025` for Mailpit. On Windows `localhost` costs about 2 seconds for each request, because it tries
+  IPv6 first, where Docker does not listen. `N8N_URL` and `MAILPIT_URL` change them. With `localhost` the tests pass too: the first suite then took 54 minutes, not 18.
+- **Measured on the laptop:** 18 and 36 minutes in the split layout, 23 and 39 in the all-in-one layout. Before, with `localhost`, each took about 50.
+- Each suite first waits until the runner has no stage at work or in its queue, at most 20 minutes, and starts nothing if it stays busy.
 
 The agent's Markdown (spec drafts, findings, release notes) is turned into HTML by one file, `n8n/markdown.js`, which
 `build_workflows.py` puts into the nodes that need it: one parser, with one style for pages and emails and one for

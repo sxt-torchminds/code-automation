@@ -22,7 +22,7 @@ from datetime import datetime, timedelta, timezone
 
 import run_tests as t
 from run_tests import Fail, check, close, decide, decision_link, github, http, kinds, mail_html, mails, pr_payload, \
-    run_row, start, strip, wait_for
+    run_row, start, strip, wait_for, wait_until
 
 RUNNER_TOKEN = t.secret("runner_token")
 N8N_CONTAINER = os.environ.get("N8N_CONTAINER", "n8n-local-n8n-1")
@@ -70,13 +70,6 @@ def together(*jobs):
         raise Fail(" || ".join(errors))
 
 
-def wait_until(ready, problem, timeout=60):
-    end = time.time() + timeout
-    while not ready():
-        check(time.time() < end, problem)
-        time.sleep(2)
-
-
 def to_gate3(run):
     wait_for(run, "waiting: Gate 1")
     decide(run, "gate1", {"decision": "Approve", "comment": ""})
@@ -114,7 +107,7 @@ def t_build_round_limit():
     to_gate3(run)
     for i in range(3):
         wait_for(run, lambda r, i=i: r["status"] == "waiting: Gate 3" and r["rounds_build"] == i + 1, what=f"Gate 3 round {i + 1}")
-        decide(run, "gate3", {"outcome": "Changes requested", "comment": f"Round {i + 1}: still wrong."}, nth=i)
+        decide(run, "gate3", {"outcome": "Changes requested", "comment": f"Round {i + 1}: still wrong."})
     row = wait_for(run, "failed: build")
     check("needed more than 3 rounds" in row["summary"] and row["gate3"].count("changes requested") == 3, f"{row['summary']} / {row['gate3']}")
     check(t.mail_waiting(run, "stopped at the build stage", 60), "no failure email")
@@ -188,7 +181,7 @@ def t_github_closed():
     _, page = decide(button, "gate3", {"simulate": "changes_requested"})
     check("GitHub confirms: changes requested" in strip(page), strip(page)[:300])
     wait_for(button, lambda r: r["status"] == "waiting: Gate 3" and r["rounds_build"] == 2, what="Gate 3, build round 2")
-    _, page = decide(button, "gate3", {"simulate": "closed"}, nth=1)
+    _, page = decide(button, "gate3", {"simulate": "closed"})
     check("GitHub confirms: closed" in strip(page) and "The run is closed" in strip(page), strip(page)[:300])
     for run in (hook, missed, button):
         row = wait_for(run, "closed: not merged")
@@ -232,7 +225,7 @@ def t_merge_not_verified():
         check("Do not release the change to production" in strip(body), strip(body)[:400])
         decide(run, "gate4", {"outcome": "UAT failed", "defects": "1", "comment": "The merged change was not reviewed."})
         wait_for(run, lambda r: r["status"] == "waiting: Gate 3" and r["rounds_build"] == 2, what="Gate 3, build round 2")
-        decide(run, "gate3", {"simulate": "closed"}, nth=1)
+        decide(run, "gate3", {"simulate": "closed"})
         wait_for(run, "closed: not merged")
 
     together(*[lambda r=r: reported(r) for r in (hook, missed, button)])
@@ -367,7 +360,7 @@ def t_delivered():
         for attempt in (1, 2, 3):
             deliver(run, "analyse", attempt, "failed", error={"code": "timeout", "message": "The stage ran past its time limit.", "retryable": True})
             if attempt < 3:
-                decide(run, "retry", {"decision": "Retry", "comment": ""}, nth=attempt - 1)
+                decide(run, "retry", {"decision": "Retry", "comment": ""})
         row = wait_for(run, "failed: analyse")
         check("already failed after 2 retries" in row["summary"] and row["rounds_analyse"] == 1, f"{row['summary']} rounds {row['rounds_analyse']}")
 
@@ -450,7 +443,8 @@ def t_delivered():
         deliver(run, "analyse", 1, "needs_input", questions="not a list")
         row = wait_for(run, "failed: workflow error")
         check("Compose the gate" in row["summary"] and row["finished_at"] and not row["pending_gate"], row["summary"])
-        check(any(k[0] == "run finished" and k[3] == "failed: workflow error" for k in kinds(run)), "the crash is not logged")
+        # the error workflow, an execution of its own, logs it after it has closed the run
+        wait_until(lambda: any(k[0] == "run finished" and k[3] == "failed: workflow error" for k in kinds(run)), "the crash is not logged")
         q = urllib.parse.urlencode({"query": f'subject:"Workflow failed" subject:"{run}"', "limit": 10})
         found = json.loads(http("GET", f"{t.MAILPIT}/api/v1/search?{q}")[1]).get("messages", [])
         check(found, "no alert email")
@@ -847,6 +841,7 @@ def main():
     if unknown:
         raise SystemExit(f"unknown scenario(s): {', '.join(unknown)}; known: {', '.join(SCENARIOS)}")
     t.SCENARIOS = SCENARIOS
+    t.runner_free()
     print(f"Running {len(names)} extra scenario(s) against {t.N8N} ({t.LAYOUT} layout: /webhook/{t.P}/...)")
     before = t.test_settings()                                     # as run_tests.py
     try:

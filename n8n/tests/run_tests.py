@@ -37,8 +37,9 @@ from datetime import datetime, timedelta, timezone
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
-N8N = os.environ.get("N8N_URL", "http://localhost:5679")
-MAILPIT = os.environ.get("MAILPIT_URL", "http://localhost:8025")
+# 127.0.0.1, not localhost: Windows tries localhost's IPv6 address first, where Docker does not listen, and every request then takes 2 seconds
+N8N = os.environ.get("N8N_URL", "http://127.0.0.1:5679").rstrip("/")
+MAILPIT = os.environ.get("MAILPIT_URL", "http://127.0.0.1:8025").rstrip("/")
 RUNNER_CONTAINER = os.environ.get("RUNNER_CONTAINER", "code-automation-runner-1")
 SPEC = os.path.join(ROOT, "templates", "examples", "FS-SAL-07-credit-limit.md")
 REPO = "sxt-torchminds/pilot-odoo20-addons"
@@ -159,18 +160,59 @@ def start(mode, project, **over):
     return json.loads(text)["run_id"]
 
 
+ANSWERED = {}   # run -> the tokens of the gates this script has answered
+
+
+def execution_state(row):
+    """What n8n says about the run's execution (running, waiting, success, canceled ...), or "gone". At a gate it is the one that waits
+    there: n8n's Retry goes on in another one than the run started in."""
+    waits = re.search(r"/webhook-waiting/(\d+)", row.get("resume_url") or "")
+    code, text = http("GET", f"{N8N}/api/v1/executions/{waits[1] if waits else row['execution_id']}", headers={"X-N8N-API-KEY": API_KEY})
+    check(code in (200, 404), f"n8n API, the execution of {row['run_id']}: HTTP {code} {text[:200]}")
+    return json.loads(text)["status"] if code == 200 else "gone"
+
+
+def missing(row):
+    """What does not belong to the run's status yet, or "". n8n saves the status first. At a gate the events, the link's token with
+    pending_since, and the email follow, and last the execution goes to sleep: only then the gate is open. At the end of a run the events and
+    the last emails follow, and last the execution ends."""
+    if row["status"].startswith("waiting: "):
+        if not (row.get("pending_gate") and row.get("gate_token") and row.get("pending_since")):
+            return "the gate has no link yet"
+        if row["gate_token"] in ANSWERED.get(row["run_id"], ()):
+            return "the run has not taken the last answer yet"
+        state = execution_state(row)
+        return "" if state == "waiting" else f"the execution does not wait at the gate, it is {state}"
+    if row.get("finished_at"):
+        state = execution_state(row)
+        return f"the execution has not ended, it is {state}" if state in ("new", "running", "waiting") else ""
+    return ""
+
+
 def wait_for(run_id, want, timeout=300, what=None):
-    """Waits until the run's status equals want (or matches it, if want is a function)."""
+    """Waits until the run's status equals want (or matches it, if want is a function) and everything that belongs to it is there (missing):
+    the gate is open, or the run has really ended."""
     end, last = time.time() + timeout, None
     while time.time() < end:
         row = run_row(run_id)
         last = row and row.get("status")
         if row and (want(row) if callable(want) else last == want):
-            return row
-        if row and row.get("finished_at") and not callable(want) and last != want:
+            open_point = missing(row)
+            if not open_point:
+                return row
+            last = f"{last}, but {open_point}"
+        elif row and row.get("finished_at") and not callable(want):
             raise Fail(f"{run_id}: expected status '{want}', but the run finished as '{last}': {row.get('summary')}")
-        time.sleep(3)
+        time.sleep(1)
     raise Fail(f"{run_id}: no status '{what or want}' within {timeout} s (last: {last})")
+
+
+def wait_until(ready, problem, timeout=60):
+    """Waits until ready() is true, for what n8n saves or sends a moment later than what the test has seen already."""
+    end = time.time() + timeout
+    while not ready():
+        check(time.time() < end, problem)
+        time.sleep(1)
 
 
 def new_row(run_id):
@@ -215,33 +257,45 @@ def mail_waiting(run_id, contains, timeout=120, copies=False):
             return found[-1]
         if time.time() > end:
             raise Fail(f"{run_id}: no email '{contains}' within {timeout} s")
-        time.sleep(3)
+        time.sleep(1)
 
 
 def mail_html(msg):
     return json.loads(http("GET", f"{MAILPIT}/api/v1/message/{msg['ID']}")[1])["HTML"]
 
 
-def decision_link(run_id, gate, nth=-1, reminder=False):
-    """The decision link of the latest email for this gate (gate emails carry the gate in their link)."""
-    end = time.time() + 60
+PUBLIC = []   # n8n_url, read once
+
+
+def decision_link(run_id, gate, reminder=False, over=False):
+    """The email of the gate that is open now, and its link: the one with the run's current token. A gate that opens again sends a new link, and
+    its earlier emails are still in the mailbox. over: the latest email of a gate that is no longer open, to read it or to try its old link.
+    The link starts with n8n_url, the address for people's browsers; the tests ask the same n8n at N8N."""
+    if not PUBLIC:
+        PUBLIC.append(settings()["n8n_url"].rstrip("/"))
+    end, why = time.time() + 60, "the run is not there"
     while time.time() < end:
-        found = []
-        for m in mails(run_id):
-            if ("] Reminder ·" in m["Subject"]) != reminder:
-                continue
-            for href in re.findall(r'href="([^"]+/webhook/' + P + r'/decision\?[^"]+)"', mail_html(m)):
-                href = html.unescape(href)
-                if f"gate={gate}&" in href:
-                    found.append((m, href))
-        if found and (nth < 0 and len(found) >= -nth or nth >= 0 and len(found) > nth):
-            return found[nth]
-        time.sleep(2)
-    raise Fail(f"{run_id}: no {'reminder' if reminder else 'gate'} email for {gate}")
+        row = run_row(run_id)
+        if row and not over:
+            why = missing(row) if row.get("pending_gate") == gate else f"the run is {row['status']}"
+        if over or row and not why:
+            why = "no email has its link"
+            for m in reversed(mails(run_id)):
+                if ("] Reminder ·" in m["Subject"]) != reminder:
+                    continue
+                for href in re.findall(r'href="([^"]+/webhook/' + P + r'/decision\?[^"]+)"', mail_html(m)):
+                    href = html.unescape(href)
+                    q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(href).query))
+                    if q.get("gate") == gate and (over or q.get("token") == row["gate_token"]):
+                        check(href.startswith(PUBLIC[0] + "/webhook/"), f"{run_id}: the link of {gate} does not start with n8n_url: {href.split('?')[0]}")
+                        return m, N8N + href[len(PUBLIC[0]):]
+        time.sleep(1)
+    raise Fail(f"{run_id}: no {'reminder' if reminder else 'gate'} email for {gate}: {why}")
 
 
-def decide(run_id, gate, fields, nth=-1, expect=200):
-    msg, link = decision_link(run_id, gate, nth)
+def decide(run_id, gate, fields, expect=200):
+    """Answers the open gate on its page. A page without a form is the confirmation: from then on the gate is not open any more (missing)."""
+    msg, link = decision_link(run_id, gate)
     code, page = http("GET", link)
     check(code == 200, f"{run_id}: decision page for {gate} answered {code}")
     check("<form" in page and "Code automation" in page, f"{run_id}: decision page for {gate} has no form")
@@ -251,6 +305,8 @@ def decide(run_id, gate, fields, nth=-1, expect=200):
               re.findall(r'<input type="radio" name="([^"]+)" value="([^"]*)"[^>]*\bchecked', page)}
     code, page = http("POST", link.split("?")[0], form={**q, **preset, **fields})
     check(code == expect, f"{run_id}: answering {gate} gave {code}, expected {expect}: {strip(page)[:300]}")
+    if code == 200 and "<form" not in page:
+        ANSWERED.setdefault(run_id, set()).add(q["token"])
     return link, page
 
 
@@ -409,7 +465,7 @@ def t_happy():
     check(row["gate1"].startswith("approved") and "merged" in row["gate3"] and "released" in row["gate4"], f"gate columns: {row}")
     # the figures of the final commit, with the reviewer's fixes, not the build's
     check(row["gate2"].startswith("passed") and "5 of 5 passed" in row["gate2"], f"gate2: {row['gate2']}")
-    gate3 = strip(mail_html(decision_link(run, "gate3")[0]))
+    gate3 = strip(mail_html(decision_link(run, "gate3", over=True)[0]))
     check("93% (80% needed)" in gate3 and "91%" not in gate3, "Gate 3 shows the checks from before the review's fixes")
     check("upgrade Passed main's version" in gate3 and "standard tests Passed 12 test(s)" in gate3 and "upgrade ok (main's version" in row["gate2"],
           f"Gate 3 or the record lacks the upgrade and regression checks: {gate3[:1500]}")
@@ -491,7 +547,7 @@ def t_questions_reject():
     decide(run, "gate1", {"decision": "Request changes", "comment": ""}, expect=400)          # comment required
     decide(run, "gate1", {"decision": "Request changes", "comment": "Add a test for zero limits."})
     wait_for(run, lambda r: r["status"] == "waiting: Gate 1" and r["rounds_analyse"] == 2, what="Gate 1, round 2")
-    msg, _ = decision_link(run, "gate1", nth=1)                     # the second Gate 1 email
+    msg, _ = decision_link(run, "gate1")                            # the second Gate 1 email
     check("Add a test for zero limits." in strip(mail_html(msg)), "Gate 1 feedback not sent to analyse")
     check("draft v2" in strip(mail_html(msg)), "the second draft is not called v2")
     second = runner_request(f"{run}-analyse-3")["input"]           # analyse-2 answered the questions
@@ -641,7 +697,7 @@ def t_drive():
     check(any(k[0] == "document saved" for k in kinds(other)), "the saved document is not logged")
     decide(other, "gate1", {"decision": "Request changes", "comment": "Second draft for the Drive test."})
     wait_for(other, lambda r: r["status"] == "waiting: Gate 1" and r["rounds_analyse"] == 2, what="Gate 1, draft 2")
-    msg2, _ = decision_link(other, "gate1", nth=1)   # the second Gate 1 email: the run shows waiting just before it is sent
+    msg2, _ = decision_link(other, "gate1")           # the second Gate 1 email
     check([a["FileName"] for a in attachments(msg2)] == [f"{other} TS draft v2.docx"], "draft 2 is not attached as v2")
     check("Drive revision" in run_row(other)["gate1"], f"the decision does not name the Drive revision: {run_row(other)['gate1']}")
     close(other)
@@ -724,7 +780,7 @@ def t_gate2_fail():
         check(f"run/{stop}" in text, f"Gate 2 {where} does not name the branch")
     title = "Gate 2 · automated checks"
     mail_waiting(stop, title, copies=True)
-    copy = mails(stop, title, copies=True)
+    copy = [m for m in mails(stop, title, copies=True) if "Reminder ·" not in m["Subject"]]     # the reminders scenario reminds of every open run
     check(len(copy) == 1 and to_of(copy[0]) == sorted(admins()) and "<a " not in mail_html(copy[0]), "the admins' copy of the Gate 2 email")
     decide(stop, "gate2", {"comment": "no decision given"}, expect=400)
     _, done = decide(stop, "gate2", {"decision": "Stop", "comment": "The client dropped the request."})
@@ -1196,7 +1252,7 @@ def t_stopped_not():
     lost = lost_run("Deleted in n8n", lambda run: check(close_run(run, closed_by="admin@code-automation.test")[1]["state"] == "open",
                                                         "an admin could close a waiting run"))
     crashed = lost_run("Deleted in n8n, too")
-    _, link = decision_link(lost, "gate1")
+    _, link = decision_link(lost, "gate1", over=True)
     code, body = close_run(lost)
     check(code == 409 and body["state"] == "lost" and "deleted" in body["message"], f"{code} {body}")
     look_for_stops()
@@ -1240,15 +1296,17 @@ def t_reminders():
     check(not mails(run, "] Reminder ·"), "a reminder came too early")
     remind(49)
     _, link = decision_link(run, "gate1", reminder=True)
+    # n8n notes the reminder after it has sent it. (Its own checks are 15 minutes apart.)
+    noted = lambda n: sum(k[0] == "reminder sent" for k in kinds(run)) == n                                                # noqa: E731
+    wait_until(lambda: noted(1) and run_row(run)["reminded_at"], "the reminder was not noted")
     remind(60)
     time.sleep(8)
     check(len(mails(run, "] Reminder ·")) == 1, "a second reminder within 24 hours")
     remind(74)
-    end = time.time() + 30
-    while len(mails(run, "] Reminder ·")) < 2 and time.time() < end:
-        time.sleep(2)
-    check(len(mails(run, "] Reminder ·")) == 2, "no reminder after 24 more hours")
-    check(sum(k[0] == "reminder sent" for k in kinds(run)) == 2, "reminders not logged")
+    wait_until(lambda: len(mails(run, "] Reminder ·")) >= 2, "no reminder after 24 more hours")
+    wait_until(lambda: noted(2), "reminders not logged")
+    wait_until(lambda: len(mails(run, "Reminder ·", copies=True)) >= 2, "no admin copies of the reminders")
+    check(len(mails(run, "] Reminder ·")) == 2, "more than one reminder after 24 more hours")
     check(http("GET", link)[0] == 200, "the reminder link does not work")
     time.sleep(5)
     copies = mails(run, "Reminder ·", copies=True)
@@ -1975,6 +2033,23 @@ ALONE = {"stopped", "stopped_stage", "priority", "expiry", "clients", "glossary"
 # which republishes the intake workflow (webhooks blink), and oca_sync adds a client row the intake form does not list
 
 
+def runner_free():
+    """Waits until the runner has nothing to do. The last suite may have left slow stages in its queue, and a full queue refuses new ones. A live run
+    counts too: the tests never run next to one."""
+    def jobs():
+        out = subprocess.run(["docker", "exec", RUNNER_CONTAINER, "python3", "-c",
+                              "import urllib.request as u; print(u.urlopen('http://127.0.0.1:8000/health').read().decode())"], capture_output=True, text=True).stdout
+        return json.loads(out)["jobs"]
+    end, now = time.time() + 1200, jobs()
+    if now["running"] or now["queued"]:
+        print(f"Waiting for the runner: {now['running']} stage(s) at work, {now['queued']} in its queue", flush=True)
+    while now["running"] or now["queued"]:
+        if time.time() > end:
+            raise SystemExit(f"The runner is still busy after 20 minutes ({now}): look at docker compose logs runner. No test was started.")
+        time.sleep(3)
+        now = jobs()
+
+
 def run_one(name):
     t0 = time.time()
     try:
@@ -1994,6 +2069,7 @@ def main():
     unknown = [n for n in names if n not in SCENARIOS]
     if unknown:
         raise SystemExit(f"unknown scenario(s): {', '.join(unknown)}; known: {', '.join(SCENARIOS)}")
+    runner_free()
     print(f"Running {len(names)} scenario(s) against {N8N} ({LAYOUT} layout: /webhook/{P}/...)")
     results = []
     # Test runs never write to the real Google Drive: Drive is off while they start (the drive scenario turns it on

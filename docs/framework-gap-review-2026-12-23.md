@@ -48,6 +48,8 @@ tested on the laptop: the release notes and what a deployment needs are kept wit
 **Update, 2026-12-27:** a live run with the real Claude (Odoo 16.0) went through every gate and used G, M, H, I, 7, 6 and 10. It showed one fault, now corrected (under G).
 The tests showed another: a stage that ended within a second or two could be faster than n8n, which was not waiting yet and refused the result. The runner gave
 up, so the run waited for its whole time limit. The runner now sends such a result again (`runner/README.md`, Safety nets).
+An addition that is not in the lists below is built too: W, the n8n tests wait for the real state of a run instead of for a time
+(`n8n/README.md`, Testing).
 
 ## 1. The order I recommend
 
