@@ -280,6 +280,18 @@ code that answer it.
 - **What it does not prove:** that the list has every requirement of the document, or that a criterion really answers it. The person at Gate 1 judges
   that. Change requests (CR-n) are in the table "Tests written first", not in this one. The report of a run that was stopped in n8n does not have the table.
 
+**The module's name** (`name_taken`, `name_section` and `wrong_name` in `stages.py`). Without `module_name` in the request the agent chooses the name, as `prompts/analyse.md` says. With it:
+
+- **Before Claude is called** the runner looks whether the name can work. Taken are the modules of standard Odoo, of Odoo Enterprise (also for a Community client, when its source is
+  configured) and of the client's OCA repositories, the words of the Python language, and a folder in the client's repository that is no module. The stage then fails with the
+  reason, costs nothing and is not offered for retry. A module the client's repository has is fine: the change is made in it.
+- **The agent is told** to use exactly this name, before the rule for names in the client's memory, and to ask when the documents change another module of the client.
+- **The runner checks the draft:** the field `module`, and that the text people approve names it too. A mistake goes back once, together with the other corrections. After that the
+  stage fails, so a draft with another name never reaches Gate 1 unnoticed.
+- **A person who names another module later** (an answer, a change request, a note) counts more. The draft then has to say who and where (`module_reason`), and Gate 1 shows it with the
+  first name. The runner cannot judge whether that reason is true: the person at Gate 1 does. The new name must be free as well.
+- **Later stages** use the module of the approved draft (`run.json`), as always. The rules for how a name is written are n8n's (`n8n/README.md`, Intake API) and the contract's.
+
 **Which code ran, and how often the agent checked** (`code_version.py`, `agent_checks.py`). Two facts for the run record (`ca_runs`, `n8n/README.md`),
 so that runs before and after a change of the framework can be compared.
 

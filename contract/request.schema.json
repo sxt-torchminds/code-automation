@@ -59,6 +59,11 @@
       "enum": ["low", "normal", "high"],
       "description": "From the intake form. The runner's queue starts high before normal before low (oldest first among equals; long waits move up)."
     },
+    "module_name": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{1,62}$",
+      "description": "Optional. The technical name of the module, when the requester asked for one; absent: the agent chooses it. analyse must use exactly this name, unless a person names another one later (answers, feedback, notes). The later stages get the name of the approved draft."
+    },
     "base_branch": {
       "type": "string",
       "pattern": "^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$",

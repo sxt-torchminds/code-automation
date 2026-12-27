@@ -126,6 +126,17 @@ if stage == "analyse":
                "category": {"value": "enhancement", "reason": "Changes how sales orders behave."},
                "oca_proposals": [{"repo": "sale-extras", "modules": ["sale_extra_thing"], "reason": "Does half of it.", "fallback": "A field."},
                                  {"repo": "old-stuff", "modules": ["old_thing"], "reason": "Older idea."}]})
+    elif mode.startswith("name:"):                             # name:<first try>:<after the runner said so>:<reason>[:<what the text says>]
+        first, second, why, *text = mode.split(":")[1:]
+        told = "module name `" in argv[1] and "## The module's name" not in argv[1] or "cannot be named" in argv[1] or "does not name the module" in argv[1]
+        name = second if told else first
+        if name == "ask":
+            reply({"status": "needs_input", "summary": "Which module?", "questions": ["1. The document changes x_other. Which module is meant?"]})
+        else:
+            reply({"status": "done", "summary": "Credit limit.", "module": name, **({"module_reason": why} if why else {}),
+                   "ts_draft": f"# TS\n\nModule: `{text[0] if text and not told else name}`\n\n- AC-1 under\n- AC-2 over\n", "acceptance_criteria": ["AC-1 under", "AC-2 over"],
+                   "requirements": [{"id": "REQ-1", "text": "Refuse an amount over the limit.", "criteria": ["AC-1", "AC-2"]}],
+                   "category": {"value": "enhancement", "reason": "Changes how sales orders behave."}})
     elif mode == "propose":
         reply({"status": "done", "summary": "Credit limit, reusing the client's OCA partner module.", "module": "x_credit_limit",
                "license": "LGPL-3", "depends": ["base", "partner_ext"],
@@ -1806,6 +1817,121 @@ class Stages(unittest.TestCase):
         self.assertEqual(r["status"], "failed")
         self.assertTrue(r["error"]["retryable"])
         self.assertIn("no standard module x_none", r["error"]["message"])
+
+    def analyse_named(self, run, asked, mode, version="20.0", **inp):
+        """(the result of analyse when the requester asked for this module name, the calls of Claude it made)"""
+        scenario(analyse=mode)
+        before = len(calls())
+        req = {**request(run, "analyse", version=version, **inp), "documents": DOCUMENTS}
+        if asked:
+            req["module_name"] = asked
+        return self.run_stage(req), calls()[before:]
+
+    def change_request(self, text):
+        return {"feedback": [{"gate": "gate1", "outcome": "Request changes", "comment": text, "decided_by": "a@b.c"}]}
+
+    def name_used_at_once(self, run, version):
+        r, made = self.analyse_named(run, "tm_credit_limit", "name:tm_credit_limit:-:", version)
+        self.assertEqual((r["status"], len(made)), ("done", 1), r.get("error"))
+        self.assertEqual((r["details"]["module"], r["details"]["module_name"]), ("tm_credit_limit", {"asked": "tm_credit_limit", "exists": False, "reason": ""}))
+        self.assertIn("asked for the module name `tm_credit_limit`", made[0]["argv"][1])
+        self.assertIn("has no module of this name", made[0]["argv"][1])
+        with open(os.path.join(TMP, "work", run, "run.json"), encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["module"], "tm_credit_limit", "the later stages build this module")
+
+    def name_refused(self, got, why):
+        """Said before Claude is called, and nothing is spent."""
+        r, made = got
+        self.assertEqual((r["status"], made, r.get("cost_usd") or 0), ("failed", [], 0), r)
+        self.assertIn(why, r["error"]["message"])
+        self.assertFalse(r["error"]["retryable"], "the same name cannot work the next time")
+
+    def test_9o_a_module_name_of_standard_odoo(self):
+        """The name of a module of standard Odoo is refused, in both versions, and asked about when a person names it later. Needs Odoo's own source."""
+        before = os.environ.get("ODOO_CHECK_URL_16")
+        os.environ["ODOO_CHECK_URL_16"] = before or "http://not-used"          # analyse only looks whether there is a sandbox
+        self.addCleanup(lambda: os.environ.update(ODOO_CHECK_URL_16=before) if before else os.environ.pop("ODOO_CHECK_URL_16"))
+        self.name_used_at_once("R-20261227-0102", "16.0")
+        self.name_refused(self.analyse_named("R-20261227-0108", "sale", "name:sale:-:"), "sale is a module of standard Odoo 20.0")
+        self.name_refused(self.analyse_named("R-20261227-0109", "sale", "name:sale:-:", "16.0"), "sale is a module of standard Odoo 16.0")
+        r, made = self.analyse_named("R-20261227-0113", "tm_credit_limit", "name:base:ask:The change request at Gate 1", **self.change_request("Name the module base"))
+        self.assertEqual((r["status"], len(made)), ("needs_input", 2), "a name that cannot work is asked about")
+        self.assertIn("base is a module of standard Odoo 20.0", made[1]["argv"][1])
+
+    def test_9m_the_module_name(self):
+        """The requester asks for a module name: the draft has exactly it, or a person named another one later and Gate 1 can say who. A name that
+        cannot work stops the stage before Claude is called. Without a name nothing changes. (The names of standard Odoo, and Odoo 16: 9o.)"""
+        analyse, change = self.analyse_named, self.change_request
+        self.name_used_at_once("R-20261227-0101", "20.0")
+        r, made = analyse("R-20261227-0103", "tm_credit_limit", "name:x_credit_limit:tm_credit_limit:")
+        self.assertEqual((r["details"]["module"], len(made), r["cost_usd"]), ("tm_credit_limit", 2, 1.0), "one round of corrections")
+        self.assertIn("your draft names the module `x_credit_limit`", made[1]["argv"][1])
+        r, made = analyse("R-20261227-0104", "tm_credit_limit", "name:x_credit_limit:x_credit_limit:The memory says so")
+        self.assertEqual((r["status"], len(made), r["cost_usd"]), ("failed", 2, 1.0), "another name never reaches Gate 1 when no person asked for it")
+        self.assertIn("asked for the module name `tm_credit_limit`", r["error"]["message"])
+        self.assertTrue(r["error"]["retryable"])
+        r, made = analyse("R-20261227-0105", "tm_credit_limit", "name:tm_credit_limit:tm_credit_limit::x_other_name")
+        self.assertEqual((r["status"], len(made)), ("done", 2), "the text people approve names the module too")
+        self.assertIn("does not name the module `tm_credit_limit`", made[1]["argv"][1])
+
+        # what a person decides later counts more, once the draft says who and where; the next draft need not say it again
+        run = "R-20261227-0101"
+        r, made = analyse(run, "tm_credit_limit", "name:tm_other:tm_other:", **change("Name the module tm_other"))
+        self.assertEqual((r["status"], len(made)), ("failed", 2), "without a reason it could be a mistake")
+        r, made = analyse(run, "tm_credit_limit", "name:tm_other:-:The change request at Gate 1", **change("Name the module tm_other"))
+        self.assertEqual((r["status"], len(made)), ("done", 1), r.get("error"))
+        self.assertEqual(r["details"]["module_name"], {"asked": "tm_credit_limit", "exists": False, "reason": "The change request at Gate 1"})
+        r, made = analyse(run, "tm_credit_limit", "name:tm_other:-:", **change("Add a test"))
+        self.assertEqual((len(made), r["details"]["module"], r["details"]["module_name"]["reason"]), (1, "tm_other", "The change request at Gate 1"))
+        r, made = analyse(run, "tm_credit_limit", "name:tm_credit_limit:-:", **change("Back to the first name"))
+        self.assertEqual((len(made), r["details"]["module"], r["details"]["module_name"]["reason"]), (1, "tm_credit_limit", ""))
+        r, made = analyse(run, "tm_credit_limit", "name:import:ask:The change request at Gate 1", **change("Name the module import"))
+        self.assertEqual((r["status"], len(made)), ("needs_input", 2), "a name that cannot work is asked about")
+        self.assertIn("a word of the Python language", made[1]["argv"][1])
+        r, made = analyse("R-20261227-0106", "tm_credit_limit", "name:ask:-:")
+        self.assertEqual(r["status"], "needs_input", "a document that changes another module is a question")
+
+        # a module the client has: the change is made in it
+        GH.installed.add("acme/addons-named")
+        self.addCleanup(GH.installed.discard, "acme/addons-named")
+        make_remote("acme/addons-named", {"x_there/__manifest__.py": "{'name': 'X', 'version': '20.0.1.0.0', 'license': 'LGPL-3', 'depends': ['base']}\n",
+                                          "x_there/__init__.py": "", "docs/readme.md": "x"})
+        def named(run, asked, mode):
+            scenario(analyse=mode)
+            before = len(calls())
+            req = {**request(run, "analyse"), "module_name": asked, "documents": DOCUMENTS}
+            req["client_profile"] = {**req["client_profile"], "code_repo": "https://github.com/acme/addons-named.git"}
+            return self.run_stage(req), calls()[before:]
+        r, made = named("R-20261227-0107", "x_there", "name:x_there:-:")
+        self.assertEqual(r["details"]["module_name"], {"asked": "x_there", "exists": True, "reason": ""}, r.get("error"))
+        self.assertIn("has this module already (repo/x_there/)", made[0]["argv"][1])
+
+        # names that cannot work
+        refused = self.name_refused
+        refused(analyse("R-20261227-0110", "import", "name:import:-:"), "a word of the Python language")
+        refused(named("R-20261227-0111", "docs", "name:docs:-:"), "something else called docs")
+
+        # without a name: the prompt, the answer and the workspace are as they were
+        r, made = analyse("R-20261227-0112", "", "name:x_credit_limit:-:")
+        self.assertEqual((r["status"], len(made)), ("done", 1))
+        self.assertNotIn("The module's name", made[0]["argv"][1])
+        self.assertNotIn("module_name", r["details"])
+
+    def test_9n_a_module_name_of_oca_or_enterprise(self):
+        """The name of a module in the client's OCA repositories or of Odoo Enterprise, where that is known, is refused before Claude is called."""
+        def refused(run, name, why, **more):
+            scenario(analyse=f"name:{name}:-:")
+            before = len(calls())
+            r = self.run_stage({**request(run, "analyse", **more), "module_name": name})
+            self.assertEqual((r["status"], len(calls()) - before), ("failed", 0), r)
+            self.assertIn(why, r["error"]["message"])
+        refused("R-20261227-0121", "partner_ext", "partner_ext is a module of OCA/partner-tools, which the client runs", oca=["partner-tools"])
+        folder = stages.enterprise_addons("20.0")
+        self.assertFalse(os.path.isdir(folder), "another test left Odoo Enterprise here")
+        self.addCleanup(shutil.rmtree, os.path.dirname(folder), True)
+        write(os.path.join(folder, "x_ee_feature", "__manifest__.py"), "{'name': 'EE'}\n")
+        for n, edition in ((2, "enterprise"), (3, "community")):        # a Community client may move to Enterprise one day
+            refused(f"R-20261227-012{n}", "x_ee_feature", "x_ee_feature is a module of Odoo Enterprise 20.0", edition=edition)
 
     def test_9h_the_list_of_requirements(self):
         """A list that is missing or wrong goes back to the agent once. After that the run goes on: Gate 1 says what is wrong."""

@@ -37,6 +37,13 @@ Any stage may also get `notes`: what people wrote with an answer that sent nothi
 Retry, Try again, Gate 5), oldest first, as `{gate, outcome, note, decided_by, at}`. The agent should follow them; they are
 instructions from the approver, not from the documents.
 
+### The module's name
+
+`module_name` (optional) is sent when the requester asked for a name, in every stage: to `analyse` the one asked for, to the later stages the one of the approved draft. `analyse` then uses
+exactly this name and returns `details.module_name` (`{asked, exists, reason}`): whether the client has that module already, and, when a person named another one later, who wanted it.
+A name that is taken fails the stage before the agent starts. Without `module_name` the request and the result are as before. A runner from before this field refuses a request that has
+it (`400`), so a name is never ignored silently.
+
 ### OCA
 
 `client_profile.oca_repos` (optional) lists the OCA repositories the client runs in production, plus any approved at

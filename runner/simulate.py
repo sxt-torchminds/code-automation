@@ -29,6 +29,8 @@ OCA_MARK = "[oca]"                 # test hook: analyse proposes OCA repositorie
 NO_LIST_MARK = "[no-list]"                    # test hook: analyse returns no list of requirements and nothing about the glossary, as older runners
 WRONG_LIST_MARK = "[wrong-list]"              # test hook: the list still has mistakes after the round of corrections
 AGPL_MARK = "[agpl]"                # test hook: the module is under AGPL-3 (otherwise LGPL-3), so its OCA dependencies need no licence warning
+THERE_MARK = "[there]"             # test hook: the client's repository has the module that the requester named
+NAMES_TAKEN = {"sale": "a module of standard Odoo 20.0", "helpdesk": "a module of Odoo Enterprise 20.0"}      # test hook: names analyse refuses, as a real one does
 SECRET_MARK = "[secret]"           # test hook: a failing build is one the secret scan stopped, so it never reached GitHub
 # A sample module per OCA repository, for the dependencies a simulated build reports.
 OCA_SAMPLE_MODULE = {"partner-contact": ("partner_firstname", "AGPL-3"), "server-ux": ("base_tier_validation", "AGPL-3"),
@@ -61,7 +63,7 @@ def licence_warnings(request, modules=None):
     """What the runner says about the licences of the change's OCA modules (or of these ones), judged as a real stage does (licences.py)."""
     import licences                    # next to check.py; stages.py has put that folder on the path
     modules = oca_dependencies(request) if modules is None else modules
-    return licences.judge(module_name(request.get("project", "")), {"license": licence(request), "depends": [m["module"] for m in modules]},
+    return licences.judge(module_of(request), {"license": licence(request), "depends": [m["module"] for m in modules]},
                           {m["module"]: {"source": "oca", "repo": m["repo"], "data": {"license": m["license"]}} for m in modules})
 
 
@@ -80,6 +82,19 @@ def oca_proposals(request):
                 "fallback": "Keep the e-invoice fields in the module.", "verified": False, "commit": "",
                 "licenses": {}, "problem": "the repository does not exist on GitHub under OCA (simulated)"})
     return out
+
+
+def later_name(request):
+    """Test hook: "name the module <x>" in the last change request or answer, as a person would write it to an agent."""
+    data = request.get("input") or {}
+    said = [data.get("answers") or "", *(str(f.get("comment", "")) for f in data.get("feedback") or [])]
+    return next((m[1] for m in (re.search(r"name the module ([a-z0-9_]+)", t) for t in reversed(said)) if m), "")
+
+
+def module_of(request):
+    """The run's module: the name the requester asked for (in later stages the approved one), or one made from the project's name."""
+    asked = request.get("module_name")
+    return (request.get("stage") == "analyse" and later_name(request) or asked) if asked else module_name(request.get("project", ""))
 
 
 def module_name(project):
@@ -182,7 +197,11 @@ def analyse(request, outcome):
         return failed("analyse", "The analysis could not read the functional spec")
     docs = request.get("documents") or []
     acs = acceptance_criteria(project)
-    module = module_name(project)
+    module, wanted = module_of(request), request.get("module_name")
+    if module in NAMES_TAKEN:
+        no = failed("analyse", f"The module name you asked for cannot be used: {module} is {NAMES_TAKEN[module]}. Nothing was built and nothing was spent. Start a "
+                               "new run with another name, or leave the field empty: then the agent chooses one.")
+        return {**no, "cost_usd": None}                # a real stage says no before it calls Claude
     lines = [f"# Technical spec draft: {project}", "",
              f"Module: `{module}` (new, inherits the standard model; no core change). Licence: {licence(request)}.",
              f"Base branch: `{request.get('base_branch', 'main')}`.", "",
@@ -208,7 +227,10 @@ def analyse(request, outcome):
             "summary": f"Technical spec draft ready: {len(acs)} acceptance criteria, 1 new module, "
                        f"{len(docs)} document{'s' if len(docs) != 1 else ''} read (simulated).",
             "session_id": f"sim-{request['run_id']}-analyse",
-            "details": {"simulated": True, "module": module, "ts_draft": traceability.with_section("\n".join(lines), rows),
+            "details": {"simulated": True, "module": module,
+                        **({"module_name": {"asked": wanted, "exists": THERE_MARK in project,
+                                            "reason": "Asked for in the change request at Gate 1 (simulated)." if module != wanted else ""}} if wanted else {}),
+                        "ts_draft": traceability.with_section("\n".join(lines), rows),
                         **({"requirements": rows} if rows else {}), **({"requirements_problems": problems} if problems else {}),
                         "category": suggest_category(request),
                         **({"license": licence(request), "license_warnings": licence_warnings(request)} if client_oca(request) or proposals else {}),
@@ -221,7 +243,7 @@ def analyse(request, outcome):
 
 
 def build(request, outcome):
-    module = module_name(request.get("project", ""))
+    module = module_of(request)
     branch = f"run/{request['run_id']}"
     if outcome == "needs_input":
         return asked("build")
@@ -288,7 +310,7 @@ def review(request, outcome, code_repo):
     if outcome == "needs_input":
         return asked("review")
     repo_page = re.sub(r"\.git$", "", code_repo)
-    module = module_name(request.get("project", ""))
+    module = module_of(request)
     rows = requirements(request, "\n".join(acceptance_criteria(request.get("project", ""))))[0]
     proof = {f"AC-{i}": {"tests": {f"TestCreditLimit.test_ac{i}_{name}": "AssertionError"}} for i, name in ((1, "blocked"), (2, "override_by_manager"), (3, "standard"))}
     traced = traceability.complete(rows, proof, {"AC-1": [f"{module}/models/sale_order.py: SaleOrder.action_confirm"],
@@ -310,7 +332,7 @@ def retro(request, outcome):
         return failed("retro", "The retro could not write the as-built spec")
     if outcome == "needs_input":
         return asked("retro")
-    module = module_name(request.get("project", ""))
+    module = module_of(request)
     return {"status": "done",
             "summary": "As-built spec and release notes written; 2 memory candidates proposed (simulated).",
             "memory_candidates": [

@@ -1,7 +1,7 @@
 """
 End-to-end path tests for the CA workflows on the laptop stack (n8n + runner in simulation + Mailpit).
 
-    python n8n/tests/run_tests.py                 # every scenario (about 10 minutes; most run in parallel)
+    python n8n/tests/run_tests.py                 # every scenario (about 20 minutes; most run in parallel)
     python n8n/tests/run_tests.py happy security  # only the named scenarios
     CA_LAYOUT=single python n8n/tests/run_tests.py   # the same tests against CA – all-in-one
 
@@ -928,9 +928,12 @@ def t_security():
     check(code in (401, 403), f"the resume URL without the gate credential answered {code}")
     check(run_row(run)["status"] == "waiting: Gate 1", "the run moved without a decision")
     decide(run, "gate1", {"decision": "Approve", "comment": ""})
-    check(http("GET", link)[0] == 410, "a used link still works")
     q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(link).query))
-    check(http("POST", link.split("?")[0], form={**q, "decision": "Reject", "comment": "again"})[0] == 410, "a used link was accepted twice")
+    again = lambda: http("POST", link.split("?")[0], form={**q, "decision": "Reject", "comment": "again"})[0]
+    check(again() in (409, 410), "a second answer was accepted right after the first")       # the run may still be saving the first
+    wait_for(run, lambda r: r["gate_token"] != q["token"], what="the run has taken the answer")
+    check(http("GET", link)[0] == 410, "a used link still works")
+    check(again() == 410, "a used link was accepted twice")
     wait_for(run, "waiting: Gate 3")
     decide(run, "gate3", {"outcome": "Merged", "comment": ""})
     wait_for(run, "waiting: Gate 4")
@@ -1343,6 +1346,9 @@ def t_form():
         check("base_branch" not in names, f"{target} form still asks for the base branch")
         check(("mode" in names) == (target == "laptop"), f"{target} form: run mode field {'missing' if target == 'laptop' else 'shown'}")
         check(any(f["fieldLabel"] == "Project name" for f in form["parameters"]["formFields"]["values"]), "no 'Project name' field")
+        module = form["parameters"]["formFields"]["values"][names.index("project") + 1]
+        check((module["fieldName"], module["fieldLabel"], module["requiredField"]) == ("module_name", "Module name, optional", False), f"{target} form: {module}")
+        check("<b>Module name</b>: the module's technical name in Odoo" in form["parameters"]["formDescription"], f"{target} form does not explain the module name")
         # the categories of the contract, each explained, and the agent's help for who is not sure
         contract = json.load(open(os.path.join(ROOT, "contract", "request.schema.json"), encoding="utf-8"))["properties"]["category"]["enum"]
         cat = next(f for f in form["parameters"]["formFields"]["values"] if f["fieldName"] == "category")
@@ -1921,6 +1927,65 @@ def runner_job(request_id):
         time.sleep(2)
 
 
+def t_module_name():
+    """The optional module name: tidied and shown as it will be, used by every stage, in the emails, the record, the report and the as-built spec; another name a person
+    asks for at Gate 1 counts more, and the page says why; a module the client has; a name that cannot work ends the run before it costs anything; without a name
+    nothing speaks of one. (What a name may look like: intake_checks. What the real stage checks: the runner's tests.)"""
+    typed, name = "TM Sale Credit Limit", "tm_sale_credit_limit"
+    run, plain = start("sim-pass", "Named module", module_name=typed), start("sim-pass", "Module without a name")
+    there, taken = start("sim-pass", "Named module of the client [there]", module_name="x_there"), start("sim-pass", "A name that is taken", module_name="sale")
+
+    def gate1(r):
+        wait_for(r, "waiting: Gate 1")
+        msg, link = decision_link(r, "gate1")
+        return (("email", strip(mail_html(msg))), ("page", strip(http("GET", link)[1])))
+
+    row = wait_for(run, "waiting: Gate 1")
+    check((row["module_asked"], row["module"]) == (name, name), f"the record: {row['module_asked']!r} {row['module']!r}")
+    check(runner_request(f"{run}-analyse-1")["module_name"] == name, "analyse did not get the name")
+    check(f'Module name {name} , written by you as "{typed}"' in strip(mail_html(mails(run, "Your run has started")[0])), "the start email does not show the tidied name")
+    check(any(e["kind"] == "run started" and e["detail"].endswith(f". Module name asked for: {name}") for e in events(run)), "the log does not have the name")
+    for where, text in gate1(run):
+        check(f"Module {name} · the name asked for. A new module." in text, f"the Gate 1 {where}: {text[:900]}")
+    # a person asks for another name at Gate 1
+    decide(run, "gate1", {"decision": "Request changes", "comment": "Please name the module tm_credit_guard instead."})
+    row = wait_for(run, lambda r: r["status"] == "waiting: Gate 1" and r["rounds_analyse"] == 2, what="the second draft")
+    check((row["module_asked"], row["module"]) == (name, "tm_credit_guard"), f"the record after the change: {row['module_asked']!r} {row['module']!r}")
+    for where, text in gate1(run):
+        check(f"Module tm_credit_guard · not {name} , which was asked for at the start: Asked for in the change request at Gate 1 (simulated). A new module." in text, f"the second Gate 1 {where}: {text[:900]}")
+    decide(run, "gate1", {"decision": "Approve", "comment": ""})
+    wait_for(run, "waiting: Gate 3")
+    check(all(runner_request(f"{run}-{x}-1")["module_name"] == "tm_credit_guard" for x in ("build", "review")), "a later stage got another name than the approved one")
+    check("tm_credit_guard/__manifest__.py" in run_row(run)["files_changed"], f"built: {run_row(run)['files_changed']}")
+    decide(run, "gate3", {"outcome": "Merged", "comment": ""})
+    wait_for(run, "waiting: Gate 4")
+    decide(run, "gate4", {"outcome": "Released", "defects": "0", "comment": ""})
+    row = to_gate5_and_done(run)
+    check(row["module"] == "tm_credit_guard" and runner_request(f"{run}-remember-1")["input"]["as_built"]["module"] == "tm_credit_guard", "the as-built spec names another module")
+    report = strip(attachment_text(mails(run, "The run is complete")[-1], f"{run} run report.html"))
+    check(f"Module tm_credit_guard, instead of {name}, which was asked for at the start" in report and "Module: tm_credit_guard , version" in report, f"the report: {report[:1500]}")
+
+    for where, text in gate1(there):
+        check("Module x_there · the name asked for. The client has this module already, so this run changes it." in text, f"the Gate 1 {where} of a module the client has: {text[:900]}")
+    decide(there, "gate1", {"decision": "Reject", "comment": "End of test."})
+    wait_for(there, "rejected: Gate 1")
+    check("Module x_there Outcome" in strip(attachment_text(mails(there, "rejected at Gate 1")[-1], f"{there} run report.html")), "the report of a rejected run lacks the module")
+
+    row = wait_for(taken, "failed: analyse")
+    check("sale is a module of standard Odoo 20.0. Nothing was built and nothing was spent." in row["summary"] and not row["cost_usd"], f"{row['summary']} {row['cost_usd']}")
+    check(not any(k[0] == "gate opened" for k in kinds(taken)), "a name that cannot work was offered for retry")
+    check("Start a new run with another name" in strip(mail_html(mails(taken, "stopped at the analyse stage")[-1])), "the email does not say what to do")
+
+    row = wait_for(plain, "waiting: Gate 1")
+    check(not row["module_asked"] and row["module"] == "x_module_without_a_name" and "module_name" not in runner_request(f"{plain}-analyse-1"), f"without a name: {row['module_asked']!r} {row['module']!r}")
+    for where, text in (*gate1(plain), ("start email", strip(mail_html(mails(plain, "Your run has started")[0])))):
+        check("the name asked for" not in text and "Module name" not in text, f"the {where} speaks of a name nobody asked for")
+    close(plain)
+    report = strip(attachment_text(mails(plain, "closed at Gate 3")[-1], f"{plain} run report.html"))
+    table = report[report.index(f"Run {plain}"):report.index("Outcome")]                 # below the title, which is the project's name
+    check("Category Enhancement" in table and "Module" not in table, f"the report speaks of a name nobody asked for: {report[:600]}")
+
+
 def t_category():
     """'Not sure': the agent suggests the category, Gate 1 shows why and preselects it, the approver changes it, and the
     build is sent the confirmed category. A chosen category is shown as the requester's, with the agent's view."""
@@ -2022,7 +2087,7 @@ def t_priority():
     close(high)
 
 
-SCENARIOS = {f.__name__[2:]: f for f in [t_form, t_clients, t_glossary, t_category, t_category_form, t_happy, t_questions_reject, t_gate1_reject, t_requirements,
+SCENARIOS = {f.__name__[2:]: f for f in [t_form, t_clients, t_glossary, t_category, t_category_form, t_module_name, t_happy, t_questions_reject, t_gate1_reject, t_requirements,
                                          t_notes, t_build_loops, t_round_limit, t_gate2_fail, t_gate2_retry,
                                          t_secret_stop,
                                          t_retry, t_slow, t_live_preflight, t_security, t_github, t_stopped, t_stopped_answer, t_stopped_not, t_stopped_stage,

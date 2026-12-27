@@ -242,7 +242,7 @@ page into a Google Doc or export it as Word). Set it up once:
 
 ```json
 {"client": "pilot", "project": "Credit limit check on sales orders", "category": "enhancement", "priority": "normal",
- "mode": "live", "requested_by": "someone@company.com",
+ "mode": "live", "requested_by": "someone@company.com", "module_name": "tm_sale_credit_limit",
  "documents": [{"kind": "FS", "name": "FS-SAL-07.md", "media_type": "text/markdown", "content_base64": "..."}]}
 ```
 
@@ -271,6 +271,20 @@ first (oldest first among equals; a stage that has waited an hour moves up a lev
 (`main` when not set). The form has no base branch field, so form runs always use the client's default branch.
 Each run keeps a copy of its client's repositories, Odoo version and edition (`ca_runs`), and sends them to the runner
 with every stage (`client_profile`); editing the client later does not change a run already started.
+
+`module_name` is optional, as on the form (*Module name, optional*): the technical name of the module, which is also its folder in the client's repository.
+
+- **Empty:** the agent chooses the name, by the rules and the client's memory.
+- **A name:** the agent has to use exactly this one, also when the client's memory has another rule for names. It is 2 to 63 characters: letters a to z, digits and `_`, a letter
+  first. Capital letters and spaces are tidied (`TM Sale Credit Limit` becomes `tm_sale_credit_limit`), and the *run started* email shows both. Anything else is refused with
+  the reason, like every other mistake in a request.
+- **The name of a module the client has already:** the change is made in that module. Gate 1 says so.
+- **A name that is taken** (a module of standard Odoo, of Odoo Enterprise where its source is configured, or of the client's OCA repositories): the runner says so before the agent
+  starts, so the run ends as `failed: analyse` with the reason and costs nothing (`runner/README.md`, The module's name).
+- **Another name later:** ask for it at Gate 1 with *Request changes*. That counts more than the form; the next draft's page names both and says why.
+- `ca_runs` has the name asked for (`module_asked`) and the module the run builds (`module`, known after analyse). Gate 1, the *run started* email and the run report show the name only
+  when one was asked for. The branch (`run/R-…`) and the repository keep their names.
+- Two open runs with the same new name do not see each other: the pull request that is merged second has a conflict on GitHub.
 
 `mode` (optional, default `live`) is `live` or a test scenario (`sim-pass`, `sim-questions`, `sim-build-questions`, `sim-gate2-fail`, `sim-gate2-retry`,
 `sim-review-retry`, `sim-slow`, `sim-github`): test scenarios are answered by the runner's simulation (no AI, no cost).
@@ -557,6 +571,7 @@ node n8n/tests/test_markdown.js [file.md ...]
 | `clients` | Admin token required; every bad field listed; an Odoo version the runner cannot build refused with the reason; duplicate name or repo refused; a repo the app cannot reach refused; a new client is saved, put on the intake form, confirmed by email, and starts runs from its own branch with its own profile; deactivated, it is off the form and refused (GitHub check simulated) |
 | `category` | "Not sure": analyse suggests the category, Gate 1 shows why and preselects it, the submitter changes it, the build gets the confirmed one; a chosen category the agent agrees with is a fact, not a field; one it disputes is asked, the requester's preselected |
 | `category_form` | The category Form on every way in: chosen by the requester, suggested by the agent and confirmed, and chosen at Gate 1 instead of another one; Gate 1 offers the three categories, the record and events show Form, the build is sent `form` |
+| `module_name` | A module name written with capitals and spaces is tidied, shown in the *run started* email and at Gate 1, and sent to every stage; another one asked for with Request changes replaces it, and the page, the record, the report and the as-built spec have the new one; a module the client has is named as such; a name that is taken ends the run before it costs anything, without a retry; without a name no email, page or report speaks of one (the rules for a name: `intake_checks`) |
 | `happy` | The release notes and what a deployment needs go to the memory with the as-built spec, and are one section of the report; Gate 1 lists each requirement without a criterion or only partly covered, with the reason, and the report has the table from requirement to test; every gate by its page, Gate 4 released, a lesson kept with edited wording and one added by the submitter; record, events, memory decisions, closing email with the run report summary and the full report attached (every section), cost per stage in the record; the FS file reaches the runner byte for byte (SHA-256); the spec's field table and code block are real ones on the page, in the email and in the report |
 | `questions_reject` | Questions loop; the answers reach analyse; Gate 1 Request changes needs a comment, reaches analyse as feedback (not a note), the next draft is v2 and the record names v1; closed at Gate 3 |
 | `requirements` | A draft without a list of requirements (project name with `[no-list]`): Gate 1 and the report say nothing about it. A list with mistakes (`[wrong-list]`): Gate 1 names each one; rejected there, the report shows the planned table without tests and code |
@@ -570,7 +585,7 @@ node n8n/tests/test_markdown.js [file.md ...]
 | `retry` | A temporary review failure: Retry continues with a new attempt; Stop fails the run |
 | `slow` | No result within the wait limit opens the retry gate; the late result of the first attempt is ignored |
 | `live_preflight` | Live mode reaches the real runner stages: for a client whose repository the GitHub App cannot reach, analyse stops before Claude is called (nothing spent) and the run fails with the plain reason |
-| `security` | API token required; every bad field reported; forged, other-gate and used links refused; the resume URL alone cannot wake a run; bad answers re-shown; a level other than client or project refused |
+| `security` | API token required; every bad field reported; forged, other-gate and used links refused; a second answer right after the first refused; the resume URL alone cannot wake a run; bad answers re-shown; a level other than client or project refused |
 | `github_missed` | Missed deliveries (the merge check of the extra scenario `merge_not_verified` covers unapproved merges): a gate opened moments ago and an open pull request are left alone; a change request found on GitHub (with its line comment) decides Gate 3, recorded as found by the check and logged as caught up; the merge is then found at once with Check GitHub now |
 | `cost_limit` | The limit reached before review opens the Cost limit gate (review not sent); a limit at or below the amount spent, or none, is refused; Continue goes on with the new limit (logged, the comment reaches the agent); Stop ends as `failed: cost limit` with an email; reached when a person asks for another build after a failed Gate 2, Continue sends that build with what failed; past the limit after the retro, the lessons and the spec are still filed |
 | `github` | The Gate 3 page offers no hand-made outcome, and a Merged posted to it anyway is refused while the pull request is open; GitHub's ping answered; unsigned, wrongly signed and malformed deliveries refused (401); events from other repos, other branches, unknown runs and approvals ignored and logged; changes requested (with the review's line comments, simulated) and merge wake the run; a late event is ignored |

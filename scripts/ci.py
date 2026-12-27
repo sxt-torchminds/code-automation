@@ -53,7 +53,8 @@ PART = {
         "4a_each_stage_costs_only_its_own_calls", "4b_every_promised_document_fits",
         "4d_lessons_carry_the_local_date", "5_refusals", "6_model_settings", "7b_a_commit_that_cannot_be_had", "9_oca_library",
         "9f_time_for_the_checks", "9i_the_table_in_the_pull_request", "9j_licences_at_gate1", "9k_licences_of_the_change",
-        "9l_the_clients_glossary")),
+        "9l_the_clients_glossary", "9m_the_module_name",
+        "9n_a_module_name_of_oca_or_enterprise")),
         "TestFirst.test_h_an_interruption_does_not_repeat_the_tests_step"],
 }
 

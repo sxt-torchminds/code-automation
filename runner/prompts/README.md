@@ -13,6 +13,8 @@ for a run of category `<category>`, the runner reads `playbooks/<category>/syste
 | `review.md` | A second agent reviews the change against the spec, fixes what it finds and names the code of each criterion |
 | `retro.md` | As-built spec, release notes (with what people must configure) and lessons for the client's memory |
 
+When the requester asked for a module name, the runner adds a section "The module's name" to the analyse prompt; `analyse.md` itself stays the same.
+
 The runner adds the run's facts (`CLAUDE.md` in the run's workspace), the conventions (`rules/`, see
 `adapters/README.md` and `playbooks/README.md`), the answers, the feedback of change requests
 and the notes people wrote at the gates. The `remember` stage needs no agent: the runner writes the lessons kept at

@@ -142,6 +142,8 @@ TABLES = {
         ("memory_repo", "string"), ("system", "string"), ("version", "string"), ("edition", "string"), ("status", "string"),
         ("stage", "string"), ("requested_by", "string"), ("approver", "string"), ("curator", "string"),
         ("fs_file", "string"), ("ts_file", "string"), ("documents", "string"),
+        # The module the run builds (known after analyse), and the name the requester asked for (empty: the agent chose it)
+        ("module", "string"), ("module_asked", "string"),
         ("rounds_analyse", "number"), ("rounds_build", "number"),
         ("gate1", "string"), ("gate2", "string"), ("gate3", "string"), ("gate4", "string"), ("gate5", "string"),
         ("branch", "string"), ("pr_url", "string"), ("commit", "string"), ("session_id", "string"),
@@ -207,7 +209,7 @@ TABLES = {
 }
 COLTYPE = {t: dict(cols) for t, cols in TABLES.items()}
 # ca_runs columns the state machine recomputes at every step (the row is a projection of the run's history)
-STATE_COLUMNS = ["status", "stage", "category", "rounds_analyse", "rounds_build", "gate1", "gate2", "gate3", "gate4",
+STATE_COLUMNS = ["status", "stage", "category", "module", "rounds_analyse", "rounds_build", "gate1", "gate2", "gate3", "gate4",
                  "gate5", "branch", "pr_url", "commit", "session_id", "summary", "cost_usd", "cost_limit_usd",
                  "cost_by_stage", "agent_minutes", "files_changed", "pending_gate",
                  "gate_token", "gate_page", "resume_url", "pending_since", "gate_expires_at", "reminded_at",
@@ -433,6 +435,20 @@ const ocaChanges = (before, now) => [...new Set([...before, ...now].map((e) => e
   const kind = !b ? 'added' : !n ? 'removed' : b.commit === n.commit ? '' : b.commit ? 'updated' : 'commit fixed';
   return { repo, kind, commit_before: b?.commit ?? '', commit_after: n?.commit ?? '' };
 }).filter((x) => x.kind);
+"""
+
+# The module name a requester may ask for: its rules, once, for the form and the API. What needs the client's repositories (is the name taken?) is
+# checked by the runner before Claude is called (runner/stages.py, name_taken).
+MODULE_NAME_JS = r"""
+// ---- the module name (generated). Only capital letters and spaces are tidied; anything else that is wrong is said, never changed silently.
+const moduleName = (v) => {
+  const typed = String(v ?? '').trim(), name = typed.toLowerCase().replace(/\s+/g, '_');
+  const why = !name ? '' : /^[0-9]/.test(name) ? 'it starts with a digit; start with a letter'
+    : !/^[a-z0-9_]+$/.test(name) ? 'use only the letters a to z, digits and underscores (_)'
+    : !/^[a-z]/.test(name) ? 'start with a letter'
+    : name.length < 2 ? 'it is too short' : name.length > 63 ? `it has ${name.length} characters; at most 63 are possible` : '';
+  return { name, typed, error: why ? `Module name "${typed.slice(0, 80)}" cannot be used: ${why}. For example: tm_sale_credit_limit. Leave it empty and the agent chooses one.` : '' };
+};
 """
 
 # The same, for emails and pages (needs esc and C of the shared design).
@@ -1273,6 +1289,9 @@ function retryInput(stage) {
   return input;
 }
 
+// The module the run builds: the one of the last draft.
+const moduleNow = () => doneOf('analyse')?.details?.module ?? '';
+
 function toStage(stage, cause, extra) {
   const earlier = sendsOf(stage);
   const attempt = earlier.length + 1;
@@ -1293,6 +1312,8 @@ function toStage(stage, cause, extra) {
   const request = { contract_version: '1', request_id: `${run.run_id}-${stage}-${attempt}`, run_id: run.run_id,
     client: run.client, project: run.project, category: categoryNow().value, priority: run.priority,
     base_branch: run.base_branch, requested_by: run.requested_by, stage,
+    // only when the requester asked for a name: analyse gets that one, the later stages the one of the approved draft
+    ...(run.module_name ? { module_name: stage === 'analyse' ? run.module_name : moduleNow() || run.module_name } : {}),
     client_profile: { code_repo: run.code_repo, memory_repo: run.memory_repo, system: run.system, version: run.version, edition: run.edition,
       ...(ocaNow().length ? { oca_repos: ocaWords(ocaNow()) } : {}) },
     input: cause === 'retry' ? retryInput(stage) : stageInput(stage, extra) };
@@ -1325,7 +1346,7 @@ const checksText = (checks) => Object.entries(checks ?? {}).map(([n, c]) => `${n
 
 let next;
 if (inp.kind === 'start') {
-  ev('run started', { actor: run.requested_by, detail: `${run.mode === 'live' ? 'Live' : 'Test mode ' + run.mode}. Documents: ${run.doc_summary}${run.login ? `. Sent from the form, signed in to n8n as ${run.login}` : ''}` });
+  ev('run started', { actor: run.requested_by, detail: `${run.mode === 'live' ? 'Live' : 'Test mode ' + run.mode}. Documents: ${run.doc_summary}${run.module_name ? `. Module name asked for: ${run.module_name}` : ''}${run.login ? `. Sent from the form, signed in to n8n as ${run.login}` : ''}` });
   next = toStage('analyse', 'intake');
 } else if (inp.kind === 'stage_result') {
   const b = inp.body, st = inp.stage;
@@ -1365,7 +1386,7 @@ if (inp.kind === 'start') {
     // Each draft has a version number (v1, v2 after a change request ...), so a decision names the draft it judged.
     const ts_version = results.filter((r) => r.stage === 'analyse' && r.body?.status === 'done').length;
     next = toGate('gate1', { stage: st, summary: b.summary, ts_draft: b.details?.ts_draft ?? '', documents: b.details?.documents ?? [],
-      ts_version, module: b.details?.module ?? '',
+      ts_version, module: b.details?.module ?? '', module_name: b.details?.module_name ?? null,
       requirements: b.details?.requirements ?? [], requirements_problems: b.details?.requirements_problems ?? [],
       license: b.details?.license ?? null, license_warnings: b.details?.license_warnings ?? [], glossary: b.details?.glossary ?? null,
       category: cat.value, category_source: cat.source, category_reason: said?.reason ?? '', category_agent: said?.value ?? '',
@@ -1470,7 +1491,7 @@ const buildChecks = ran.filter((r) => r.stage === 'build').reduce((t, r) => addB
 const row = {
   status: next.action === 'stage' ? STATUS[next.stage] : next.action === 'gate' ? `waiting: ${GATE_NAMES[next.gate]}` : finishStatus,
   stage: all.filter((s) => s.action === 'stage').at(-1)?.stage ?? 'analyse',
-  category: categoryNow().value,
+  category: categoryNow().value, module: moduleNow(),
   rounds_analyse: rounds('analyse'), rounds_build: rounds('build'),
   gate1: gateHist('gate1'), gate3: gateHist('gate3'), gate4: gateHist('gate4'), gate5: gateHist('gate5'),
   // the latest automatic result, then what people decided about failed ones
@@ -1569,10 +1590,14 @@ if (gate === 'questions') {
     + (uncovered.length ? dataTable(['Requirement', 'What it asks for', 'Acceptance criteria', 'Not covered, and why'], uncovered.map((r) => [`<strong>${esc(r.id)}</strong>`, esc(r.text),
         (r.criteria ?? []).length ? esc(r.criteria.join(', ')) : badge('None', C.warn, C.warn_soft), esc(r.reason || 'no reason was given')]))
       + `<div style="font-size:13px;color:${C.muted}">The table at the end of the draft shows all of them. Request changes if one of these must be built now.</div>` : '');
+  // The module's name, when the requester asked for one: that one, or the one a person asked for later. A module the client has is changed.
+  const mn = ctx.module_name, moduleText = !mn ? '' : `<strong><code>${esc(ctx.module)}</code></strong> · `
+    + (ctx.module === mn.asked ? 'the name asked for. ' : `not <code>${esc(mn.asked)}</code>, which was asked for at the start: ${esc(mn.reason || 'no reason was given')} `)
+    + (mn.exists ? '<strong>The client has this module already, so this run changes it.</strong>' : 'A new module.');
   page = { kicker: 'Gate 1 · specification', title: 'Approve the technical specification',
     intro: `Check draft v${version} below and its acceptance criteria. <strong>Approve</strong> it to start the build, <strong>request changes</strong> to have the agent write a new draft, or <strong>reject</strong> it to close the run without building anything.`,
     content_html: callout(md(ctx.summary), C.accent, C.accent_soft) + '%%DRIVE%%'
-      + factsTable([['Draft', `<strong>Technical spec draft v${version}</strong>`], ['Category', `<strong>${esc(catLabel(ctx.category))}</strong> · ${esc(catSource)}`],
+      + factsTable([['Draft', `<strong>Technical spec draft v${version}</strong>`], ['Module', moduleText], ['Category', `<strong>${esc(catLabel(ctx.category))}</strong> · ${esc(catSource)}`],
         ...(ctx.license != null ? [['Licence of the module', ctx.license ? esc(ctx.license) : 'not stated in the draft']] : []), ...(docs ? [['Documents read', docs]] : []), ["Client's glossary", glossaryText]])
       + reqHtml + ocaHtml + licenceHtml + '<div style="height:12px"></div>' + md(ctx.ts_draft),
     fields: [{ name: 'decision', type: 'radio', label: 'Decision', options: ['Approve', 'Request changes', 'Reject'], required: true,
@@ -1807,6 +1832,7 @@ if (finishing) {
     + (retroB?.details?.ts_asbuilt ? `<h2>As-built technical specification</h2>` + docMd(retroB.details.ts_asbuilt, 2) : '');
   report = { html: docHtml({ kicker: 'Run report', title: run.project, rows: [
       ['Run', esc(run.run_id)], ['Client', esc(`${run.client_name ?? run.client} (${run.client})`)], ['Category', esc(catLabel(row?.category ?? run.category))],
+      ...(run.module_name ? [['Module', row?.module ? esc(row.module) + (row.module !== run.module_name ? `, instead of ${esc(run.module_name)}, which was asked for at the start` : '') : `${esc(run.module_name)}, asked for`]] : []),
       ['Outcome', `<b>${esc(STATUS_WORDS[notice] ?? row?.status ?? notice)}</b>`], ['Requested by', esc(run.requested_by || 'not given (API)')], ['Decisions by', esc(run.approver)],
       ['Started', esc(when(run.started_at))], ['Finished', esc(when($now.toISO()))], ['Lead time', esc(lead)], ['Agent time', agentTime],
       ['Agent cost', esc(usdText(cost, run.mode))], ['Pull request', pr ? `<a href="${esc(pr)}">${esc(pr)}</a>` : 'none'],
@@ -1821,7 +1847,8 @@ let n;
 if (notice === 'started') {
   n = { kicker: 'Run started', title: 'Your run has started',
     intro: 'The agent is analysing the specification. You get an email whenever the run needs your decision, and one when it ends.',
-    body: factsTable([['Repository', `<code>${esc(String(run.code_repo).replace(/^https:\/\/github\.com\/|\.git$/g, ''))}</code>`], ['Base branch', `<code>${esc(run.base_branch)}</code>`], ['Decisions by', esc(run.approver)]]) + '<div style="height:12px"></div>' + docsTable
+    body: factsTable([['Repository', `<code>${esc(String(run.code_repo).replace(/^https:\/\/github\.com\/|\.git$/g, ''))}</code>`], ['Base branch', `<code>${esc(run.base_branch)}</code>`],
+      ['Module name', run.module_name ? `<code>${esc(run.module_name)}</code>${run.module_typed !== run.module_name ? `, written by you as "${esc(run.module_typed)}"` : ''}` : ''], ['Decisions by', esc(run.approver)]]) + '<div style="height:12px"></div>' + docsTable
       + `<div style="font-weight:600;margin:16px 0 8px">What happens next</div><ol style="margin:0;padding-left:22px"><li>Analyse: questions if needed, then a technical spec draft</li><li>Gate 1: you approve the spec, ask for changes or reject it</li><li>Build: tests first, then code; Gate 2 checks it automatically</li><li>Review, then Gate 3: a developer other than you approves the pull request in a GitHub review and merges it</li>${run.gate4_enabled ? '<li>Gate 4: you record the UAT result and the release</li>' : ''}<li>Retro, then Gate 5: you keep, edit or reject the lessons</li></ol>` };
 } else if (notice === 'rejected') {
   n = { kicker: 'Run not started', title: 'The run could not start',
@@ -2062,6 +2089,8 @@ return [{ json: { client_folder: j.files ? j.files[0] : { id: j.id, name: j.name
         wf.link(n(failing), then, 1)
 
 
+MODULE_HELP = ("the module's technical name in Odoo and its folder in the GitHub repository. It is hard to change after the installation. Leave it empty "
+               "and the agent chooses one. The name of a module the client has already means: change that module.")
 CATEGORY_AUTO_LABEL = "Not sure, let the AI suggest"   # category "auto": analyse suggests, Gate 1 confirms
 
 
@@ -2087,13 +2116,16 @@ def build_code_run(target):
         "formDescription": "Submit one specification. The agent analyses it and builds the change. Every "
                            "question and decision comes to your company email, so enter your own address.\n\n"
                            "Which category to choose:\n"
-                           + "\n".join(f"<b>{c.capitalize()}</b>: {CATEGORY_HELP[c]}" for c in CATEGORIES),
+                           + "\n".join(f"<b>{c.capitalize()}</b>: {CATEGORY_HELP[c]}" for c in CATEGORIES)
+                           + "\n\n<b>Module name</b>: " + MODULE_HELP,
         "formFields": {"values": [
             EMAIL_FIELD,
             {"fieldLabel": "Client", "fieldName": "client", "fieldType": "dropdown", "requiredField": True,
              "fieldOptions": {"values": [{"option": CLIENT_PLACEHOLDER}]}},
             {"fieldLabel": "Project name", "fieldName": "project", "fieldType": "text",
              "placeholder": "e.g. Credit limit check on sales orders", "requiredField": True},
+            {"fieldLabel": "Module name, optional", "fieldName": "module_name", "fieldType": "text",
+             "placeholder": "e.g. tm_sale_credit_limit", "requiredField": False},
             {"fieldLabel": "Category", "fieldName": "category", "fieldType": "dropdown", "requiredField": True,
              "defaultValue": "Enhancement", "fieldOptions": {"values": [{"option": c.capitalize()} for c in CATEGORIES]
                                                              + [{"option": CATEGORY_AUTO_LABEL}]}},
@@ -2137,7 +2169,7 @@ for (const [key, meta] of Object.entries(item.binary ?? {{}})) {{
     content_base64: buf.toString('base64') }});
 }}
 const client = (String(f.client ?? '').match(/\\(([a-z0-9-]+)\\)$/) ?? [])[1] ?? f.client;   // 'Acme Sdn Bhd (acme)' -> acme
-return [{{ json: {{ source: 'form', client, project: f.project,
+return [{{ json: {{ source: 'form', client, project: f.project, module_name: f.module_name ?? '',
   category: f.category === {json.dumps(CATEGORY_AUTO_LABEL)} ? 'auto' : f.category, priority: f.priority,
   base_branch: '', mode: f.mode === undefined ? 'live' : (MODES[f.mode] ?? 'invalid'), requested_by: f.email ?? '', login: f.user?.email ?? '', documents }} }}];
 """)
@@ -2147,7 +2179,7 @@ return [{{ json: {{ source: 'form', client, project: f.project,
     read_settings(wf, "Read settings for the API", (-1700, 300))
     read_clients(wf, "Read clients for the API", (-1460, 300))
     # The intake checks, shared by the API path (which must answer before it joins the form path) and 'New run'.
-    check_js = PEOPLE_JS + OCA_JS + f"""
+    check_js = PEOPLE_JS + OCA_JS + MODULE_NAME_JS + f"""
 function checkIntake(intake, rows, s) {{
   // rows: ca_clients. Only active clients can start runs; each run starts from its client's default branch.
   const known = Object.fromEntries((rows ?? []).filter((r) => r?.client && r.active !== false).map((r) => [r.client, r]));
@@ -2168,6 +2200,8 @@ function checkIntake(intake, rows, s) {{
   const project = String(intake.project ?? '').trim(), base_branch = String(intake.base_branch ?? '').trim() || profile?.default_branch || 'main';
   if (!profile) errors.push(CLIENTS.length ? `Client must be one of: ${{CLIENTS.join(', ')}}.` : 'No client is registered yet: an admin adds one with the Add a client form.');
   if (project.length < 3 || project.length > 200) errors.push('Project name must be 3 to 200 characters.');
+  const wanted = moduleName(intake.module_name);
+  if (wanted.error) errors.push(wanted.error);
   if (!{json.dumps(CATEGORIES + ["auto"])}.includes(category)) errors.push('Category must be {", ".join(c.capitalize() for c in CATEGORIES)} or auto (the agent suggests one).');
   if (!['low', 'normal', 'high'].includes(priority)) errors.push('Priority must be Low, Normal or High.');
   if (!/^[A-Za-z0-9][A-Za-z0-9._\\/-]{{0,99}}$/.test(base_branch) || base_branch.includes('..')) errors.push('Base branch is not a valid branch name.');
@@ -2183,7 +2217,7 @@ function checkIntake(intake, rows, s) {{
     if (d.bytes > MAX) errors.push(`${{d.name}}: larger than {MAX_DOC_MB} MB.`);
   }}
   if (new Set(docs.map((d) => d.kind)).size !== docs.length) errors.push('Each kind of document may be sent once.');
-  return {{ errors, client, category, priority, project: project.slice(0, 200), base_branch,
+  return {{ errors, client, category, priority, project: project.slice(0, 200), module_name: wanted.name.slice(0, 100), module_typed: wanted.typed.slice(0, 100), base_branch,
     mode: MODES.includes(intake.mode) ? intake.mode : 'invalid', docs, requested_by: person.email,
     profile: {{ code_repo: profile?.code_repo ?? '', memory_repo: profile?.memory_repo ?? '', system: profile?.system ?? '',
       version: profile?.version ?? '', edition: profile?.edition ?? '', oca_repos: badOca.length ? [] : oca_repos }},
@@ -2201,7 +2235,7 @@ const documents = (Array.isArray(b.documents) ? b.documents : []).map((d) => {
   return { kind: String(d?.kind ?? '').toUpperCase(), name: String(d?.name ?? ''), media_type: String(d?.media_type ?? ''),
     bytes: Math.floor(content.replace(/=+$/, '').length * 3 / 4), content_base64: content };
 });
-const intake = { source: 'api', client: b.client, project: b.project, category: b.category, priority: b.priority ?? 'normal',
+const intake = { source: 'api', client: b.client, project: b.project, module_name: b.module_name ?? '', category: b.category, priority: b.priority ?? 'normal',
   base_branch: b.base_branch ?? '', mode: b.mode ?? 'live', requested_by: b.requested_by ?? '', documents };
 return [{ json: { ...intake, run_id: newRunId(), errors: checkIntake(intake, $('Read clients for the API').all().map((i) => i.json), $('Read settings for the API').first().json).errors } }];
 """)
@@ -2226,6 +2260,7 @@ return [{{ json: {{
   execution_id: String($execution.id),
   source: intake.source, errors,
   client, project, category, priority, base_branch,
+  module_name: c.module_name, module_typed: c.module_typed,   // the name the requester asked for (empty: the agent chooses), and as it was typed
   ...c.profile,   // the client as registered now: code_repo, memory_repo, system, version, edition, oca_repos
   mode: c.mode,
   requested_by: c.requested_by,
@@ -2254,7 +2289,7 @@ return [{{ json: {{
     runs_cols = {k: f"={{{{ {RUN}.{k} }}}}" for k in ("run_id", "client", "project", "category", "priority", "mode",
                                                       "base_branch", "code_repo", "memory_repo", "system", "version",
                                                       "edition", "requested_by", "approver", "curator", "fs_file",
-                                                      "ts_file", "execution_id", "started_at")}
+                                                      "ts_file", "execution_id", "started_at")} | {"module_asked": f"={{{{ {RUN}.module_name }}}}"}
     insert(wf, "Log new run", (-20, -100), "ca_runs", runs_cols | {
         "status": "analysing", "stage": "analyse", "documents": f"={{{{ {RUN}.doc_summary }}}}",
         "oca_repos": f"={{{{ ({RUN}.oca_repos ?? []).join(', ') }}}}",
@@ -3700,7 +3735,7 @@ const body = callout(esc(what), C.warn, C.warn_soft)
   + `<div style="font-size:13px;color:${C.muted};margin-top:16px">The run report (what changed, the checks, every decision, time and cost) is attached.</div>`;
 const clientName = client?.display_name || row.client;
 const report = { html: docHtml({ kicker: 'Run report', title: row.project, rows: [
-    ['Run', esc(row.run_id)], ['Client', esc(`${clientName} (${row.client})`)], ['Category', esc(catLabel(row.category))], ['Outcome', `<b>${lost ? 'Closed by an admin' : 'Stopped in n8n'}</b>`],
+    ['Run', esc(row.run_id)], ['Client', esc(`${clientName} (${row.client})`)], ['Category', esc(catLabel(row.category))], ...(row.module_asked ? [['Module', esc(row.module || `${row.module_asked}, asked for`)]] : []), ['Outcome', `<b>${lost ? 'Closed by an admin' : 'Stopped in n8n'}</b>`],
     ['Requested by', esc(row.requested_by || 'not given (API)')], ['Decisions by', esc(row.approver)], ['Started', esc(when(row.started_at))], ['Closed', esc(when(row.finished_at))],
     ['Lead time', esc(lead)], ['Agent time', `${Number(row.agent_minutes) || 0} min`], ['Agent cost', esc(costText)],
     ['Pull request', row.pr_url ? `<a href="${esc(row.pr_url)}">${esc(row.pr_url)}</a>` : 'none'], ['Branch', esc(row.branch || 'none')], ['Commit', esc(row.commit || 'none')],

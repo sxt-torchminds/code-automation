@@ -1,7 +1,7 @@
 """
 More end-to-end paths of the CA workflows: the branches run_tests.py does not reach. Same stack, same helpers, no AI, no cost.
 
-    python n8n/tests/run_tests_extra.py                  # every scenario (about 20 minutes)
+    python n8n/tests/run_tests_extra.py                  # every scenario (about 40 minutes)
     python n8n/tests/run_tests_extra.py expiries delivered   # only the named scenarios
 
 Never run it at the same time as run_tests.py: both change ca_settings for a moment and need the runner's queue.
@@ -242,6 +242,13 @@ def t_intake_checks():
         "priority": ({"priority": "urgent"}, "Priority must be"),
         "branch": ({"base_branch": "a..b"}, "Base branch is not a valid"),
         "mode": ({"mode": "sim-nothing"}, "Run mode is not one of"),
+        "module, a digit first": ({"module_name": "2nd_limit"}, 'Module name "2nd_limit" cannot be used: it starts with a digit'),
+        "module, a hyphen": ({"module_name": "tm-credit-limit"}, "use only the letters a to z, digits and underscores"),
+        "module, another alphabet": ({"module_name": "tm_größe"}, "use only the letters a to z, digits and underscores"),
+        "module, an underscore first": ({"module_name": "_limit"}, "start with a letter"),
+        "module, one letter": ({"module_name": "x"}, "it is too short"),
+        "module, too long": ({"module_name": "x" * 64}, "it has 64 characters; at most 63 are possible"),
+        "module, a path": ({"module_name": "../x"}, "use only the letters a to z, digits and underscores"),
         "outside address": ({"requested_by": "someone@example.com"}, "Company email must end with"),
         "look-alike domain": ({"requested_by": f"someone@{t.TEST_DOMAIN}.example.com"}, "Company email must end with"),
         "two addresses": ({"requested_by": f"a@{t.TEST_DOMAIN}, b@example.com"}, "must be one email address"),
@@ -268,11 +275,11 @@ def t_intake_checks():
     # every kind and type at once, text that would break a page left as text
     name = 'Quotes "&" <script>alert(1)</script> check'
     docs = [doc_of("FS", "f.docx"), doc_of("TS", "t.pdf"), doc_of("BRS", "b.txt"), doc_of("CFD", "c.md")]
-    code, ans = post_run(project=name, documents=docs, category="Report", priority="HIGH")
+    code, ans = post_run(project=name, documents=docs, category="Report", priority="HIGH", module_name="  " + "X" * 63 + " ")
     check(code == 202, f"four documents: {code} {ans}")
     run = ans["run_id"]
     row = wait_for(run, "waiting: Gate 1")
-    check(row["project"] == name and row["category"] == "report" and row["priority"] == "high", f"record: {row}")
+    check(row["project"] == name and row["category"] == "report" and row["priority"] == "high" and row["module_asked"] == "x" * 63, f"record: {row}")
     msg, link = decision_link(run, "gate1")
     for where, page in (("page", http("GET", link)[1]), ("email", mail_html(msg))):
         check("<script>alert(1)" not in page and "&lt;script&gt;alert(1)" in page, f"the project name is not escaped on the Gate 1 {where}")

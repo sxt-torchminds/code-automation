@@ -57,6 +57,7 @@ import contextlib
 import glob
 import hashlib
 import json
+import keyword
 import os
 import random
 import re
@@ -179,7 +180,9 @@ QUESTIONS = {"type": "array", "items": {"type": "string", "maxLength": 2000}, "m
 SCHEMAS = {
     "analyse": {"type": "object", "additionalProperties": False, "required": ["status", "summary"], "properties": {
         "status": {"enum": ["done", "needs_input"]}, "summary": {"type": "string", "maxLength": 4000},
-        "questions": QUESTIONS, "module": {"type": "string"}, "license": {"type": "string"},
+        "questions": QUESTIONS, "module": {"type": "string"},
+        "module_reason": {"type": "string", "description": "Only when a person asked for a module name and a later decision names another one."},
+        "license": {"type": "string"},
         "depends": {"type": "array", "maxItems": 100, "items": {"type": "string"}}, "ts_draft": {"type": "string"},
         "acceptance_criteria": {"type": "array", "items": {"type": "string"}},
         "requirements": {"type": "array", "maxItems": traceability.MAX_ROWS, "items": {
@@ -832,7 +835,7 @@ def make(h):
 
 - Client: {r['client']} · system: Odoo {p.get('version')} {p.get('edition', '')} · category: {r['category']}
 - Requested by: {r.get('requested_by', '')} · base branch: {f['base']} · run branch: {f['branch']}
-- Module: {f['module'] or 'decided at analyse'}
+- Module: {f['module'] or (f"{r['module_name']} (the name the requester asked for)" if r.get('module_name') else 'decided at analyse')}
 
 ## Workspace (this folder)
 
@@ -1585,32 +1588,91 @@ Rules:
             return [], []
         return traceability.read(answer.get("requirements"), str(answer.get("ts_draft") or ""), bool(r.get("documents")))
 
+    def module_there(f, name):
+        """Does the client's base branch have this module already?"""
+        return os.path.isfile(os.path.join(f["repo"], name, "__manifest__.py"))
+
+    def name_taken(f, name):
+        """Why the run's module cannot have this name, or "". A module the client's own repository has is fine: the run changes it."""
+        if keyword.iskeyword(name):
+            return f"{name} is a word of the Python language, so Odoo could not load the module"
+        for what, folder in ((f"a module of standard Odoo {f['series']}", os.path.join(f["source"], "addons")),
+                             (f"a module of Odoo Enterprise {f['series']}", enterprise_addons(f["series"]))):
+            if os.path.isdir(os.path.join(folder, name)):
+                return f"{name} is {what}"
+        if module_there(f, name):
+            return ""
+        if os.path.lexists(os.path.join(f["repo"], name)):
+            return f"the client's repository has something else called {name}, which is not an Odoo module"
+        repo = next((repo for repo, entry in f["oca_library"].items() if name in (entry.get("modules") or {})), "")
+        return f"{name} is a module of OCA/{repo}, which the client runs" if repo else ""
+
+    def name_section(f, asked):
+        """What the agent is told when the requester asked for a module name. Without one the prompt is as it always was."""
+        return (f"\n\n## The module's name\n\nThe requester asked for the module name `{asked}`. Return exactly this name in the field `module`, and use it in "
+                "the specification. It counts more than the rules for module names above and in the client's memory; every other name (models, "
+                "fields, groups) follows the rules as usual.\n"
+                + (f"- The client's repository has this module already (repo/{asked}/): the change is made in it. Say so in the summary.\n" if module_there(f, asked) else
+                   "- The client's repository has no module of this name, so it is a new one.\n")
+                + "- When the documents ask for a change in another module that the client has already, do not guess which one is meant: ask "
+                  "(status \"needs_input\").\n"
+                  "- When a person names another module in an answer, a change request or a note, that later decision counts: use that name, and say in "
+                  "`module_reason`, in one sentence, who asked for it and where. Otherwise leave `module_reason` out.")
+
+    def wrong_name(r, f, answer):
+        """What is wrong with the module name of a draft when the requester asked for one, or "". Another name is right only when a person
+        asked for it later: then the draft says so, and Gate 1 shows it."""
+        asked = r.get("module_name")
+        if not asked or answer["status"] != "done":
+            return ""
+        name, inp = str(answer.get("module", "")).strip(), r.get("input") or {}
+        if name != asked:
+            if not (inp.get("answers") or inp.get("feedback") or inp.get("notes")):
+                return f"The requester asked for the module name `{asked}`, but your draft names the module `{name}`. Use `{asked}`, in the field `module` and in the specification."
+            if not str(answer.get("module_reason") or "").strip() and name != (state(f["ws"]).get("module_change") or {}).get("name"):
+                return (f"The requester asked for the module name `{asked}`, but your draft names the module `{name}`. Use `{asked}`, unless a person named another "
+                        "module in an answer, a change request or a note: then say who and where in the field `module_reason`.")
+            taken = name_taken(f, name) if MODULE_NAME.match(name) else f"{name} is not a valid module name"
+            if taken:
+                return f"The module cannot be named `{name}`: {taken}. Ask the person for another name (status \"needs_input\")."
+        if not re.search(rf"(?<![a-z0-9_]){re.escape(name)}(?![a-z0-9_])", str(answer.get("ts_draft") or "")):
+            return f"The specification does not name the module `{name}`. Name it there too: people approve the text."
+        return ""
+
     def analyse(job):
         r = job["request"]
         inp = r.get("input") or {}
         f = prepare(job, {"contents": "read"})
         git(job, f["repo"], "checkout", "-q", "--detach", f"origin/{f['base']}")     # the base branch as it is now
+        wanted = r.get("module_name") or ""
+        taken = name_taken(f, wanted) if wanted else ""
+        if taken:                      # before Claude is called: nothing is spent
+            raise AgentFailed(f"The module name you asked for cannot be used: {taken}. Nothing was built and nothing was spent. Start a new run with "
+                              "another name, or leave the field empty: then the agent chooses one.", False)
         st = state(f["ws"])
         resume = st.get("sessions", {}).get("analyse") if (inp.get("answers") or inp.get("feedback")) else None
         # the number Gate 1 and Google Drive show for this draft (rounds that only asked questions do not count)
         version = len(glob.glob(os.path.join(f["ws"], "report", "ts_draft_v*.md"))) + 1
         number = (f"\n\n## Draft number\n\nA draft you return now is draft v{version}. Where the specification or the "
                   f"summary names its version, write v{version}.")
-        answer, session, cost = agent(job, "analyse", instructions(r["category"], "analyse") + from_people(inp, "analyse") + number, f,
-                                      resume)
+        answer, session, cost = agent(job, "analyse", instructions(r["category"], "analyse") + from_people(inp, "analyse")
+                                      + (name_section(f, wanted) if wanted else "") + number, f, resume)
         state(f["ws"], sessions={**st.get("sessions", {}), "analyse": session})
-        wrong, (rows, untraced) = wrong_standard_tests(f, answer), requirements_of(r, answer)
-        if wrong or untraced:          # found now, and not by Gate 2 or a person after the spec was approved. One round of corrections
-            h.log("draft_corrections", run_id=r["run_id"], standard_tests=wrong[:10], requirements=untraced[:10])
+        wrong, (rows, untraced), misnamed = wrong_standard_tests(f, answer), requirements_of(r, answer), wrong_name(r, f, answer)
+        if wrong or untraced or misnamed:          # found now, and not by Gate 2 or a person after the spec was approved. One round of corrections
+            h.log("draft_corrections", run_id=r["run_id"], standard_tests=wrong[:10], requirements=untraced[:10], **({"module": misnamed} if misnamed else {}))
             listed = lambda items: "\n".join(f"- {x}" for x in items)      # noqa: E731
             answer, session, cost = agent(job, "analyse", "\n\n".join([
+                *([misnamed] if misnamed else []),
                 *(["The line \"Standard tests:\" of your draft names tests that Gate 2 cannot run:\n\n" + listed(wrong)
                    + "\n\nLook in the Odoo source for ones that exist, or write none with the reason."] if wrong else []),
                 *(["The list of requirements (the field requirements) and the acceptance criteria of your draft do not fit together:\n\n"
                    + listed(untraced) + "\n\nCorrect the list. When a criterion is missing, add it to the draft too."] if untraced else []),
                 "Return the whole answer again, the draft included, and change nothing else."]), f, session)
             state(f["ws"], sessions={**st.get("sessions", {}), "analyse": session})
-            wrong, (rows, untraced) = wrong_standard_tests(f, answer), requirements_of(r, answer)
+            wrong, (rows, untraced), misnamed = wrong_standard_tests(f, answer), requirements_of(r, answer), wrong_name(r, f, answer)
+            if misnamed:
+                raise AgentFailed(f"The draft still does not have the right module name. {misnamed}"[:1500], True, cost, session)
             if wrong:
                 raise AgentFailed("The draft still names standard Odoo tests that cannot be run: " + "; ".join(wrong)[:1500], True, cost, session)
         if answer["status"] == "needs_input":
@@ -1625,11 +1687,15 @@ Rules:
         category = answer.get("category") or {}
         proposals = verify_proposals(job, answer.get("oca_proposals") or [], f["oca"], f["series"])
         licence, licence_warnings = planned_licences(f, answer, proposals)
-        state(f["ws"], module=module, requirements=rows, license=licence)
+        # another name than the one asked for: who wanted it. Kept, so that a later draft does not have to say it again
+        change = None if not wanted or module == wanted else {"name": module, "reason": str(answer.get("module_reason") or "").strip()[:500]
+                                                           or (st.get("module_change") or {}).get("reason", "")}
+        state(f["ws"], module=module, requirements=rows, license=licence, module_change=change)
         oca = ({"oca": {"repos": [{"repo": n, "commit": e.get("commit", "")} for n, e in f["oca_library"].items()],
                         "proposals": proposals}} if f["oca"] or proposals else {})
         return {"status": "done", "summary": answer["summary"], "session_id": session, "cost_usd": cost,
                 "details": {**oca, "module": module, "ts_draft": draft[:400000],
+                            **({"module_name": {"asked": wanted, "exists": module_there(f, module), "reason": (change or {}).get("reason", "")}} if wanted else {}),
                             "acceptance_criteria": [str(a) for a in answer.get("acceptance_criteria") or []][:100],
                             **({"license": licence, "license_warnings": licence_warnings} if licence_warnings is not None else {}),
                             **({"requirements": rows} if rows or untraced else {}),
