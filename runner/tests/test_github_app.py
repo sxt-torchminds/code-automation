@@ -514,6 +514,34 @@ class LostConnections(unittest.TestCase):
         self.assertEqual(result["status"], "done", result)
         self.assertEqual(self.waits, [2, 2])
 
+    def test_a_token_that_ends_during_a_stage(self):
+        """The real stage table with the runner's real store of tokens: the token is used again while it is valid, and its end between the
+        clone and the push brings a new one, also when the stage began with a token of an earlier stage."""
+        bare = os.path.join(APP_DIR, "remotes", "our-co", "memory-acme.git")
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", bare], check=True)
+        self.addCleanup(shutil.rmtree, os.path.join(APP_DIR, "remotes"))
+        earlier = app.installation_token(22, ["memory-acme"], {"contents": "write"})
+        FAKE.token_requests.clear()
+        used, real = [], app.subprocess.Popen
+
+        def start(argv, *a, **k):
+            if "GH_TOKEN" in (k.get("env") or {}):
+                used.append((next(x for x in argv if x in ("clone", "push")), k["env"]["GH_TOKEN"]))
+            if "commit" in argv:                                                # an hour later
+                for key, (token, _) in list(app.TOKENS.items()):
+                    app.TOKENS[key] = (token, datetime.now(timezone.utc) - timedelta(minutes=2))
+            return real(argv, *a, **k)
+        job = {"request": {"run_id": "R-20261220-0002", "request_id": "R-20261220-0002-remember-1", "stage": "remember",
+                           "client": "acme", "project": "Limits", "client_profile": {"memory_repo": MEMORY},
+                           "input": {"entries": [{"id": "M1", "statement": "Keep it valid.", "level": "client"}]}}}
+        with mock.patch.object(stages, "GIT_BASE_URL", "file://" + os.path.join(APP_DIR, "remotes")), mock.patch.object(app.subprocess, "Popen", start):
+            result = app.STAGES["remember"][1](job)
+        self.assertEqual(result["status"], "done", result)
+        self.assertEqual([what for what, _ in used], ["clone", "push"])
+        self.assertEqual(used[0][1], earlier, "still valid, so it is used again")
+        self.assertNotEqual(used[1][1], earlier, "the push had the expired token")
+        self.assertEqual(len(FAKE.token_requests), 1)
+
     def test_git_messages(self):
         """What the installed git really says: a lost connection and a server error are worth another try, a refusal is not."""
         answers = {"empty": b"", "503": b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n",

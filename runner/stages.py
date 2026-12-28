@@ -34,8 +34,8 @@ Who does what:
   - Everything the runner sends to GitHub passes the secret scan first (secret_scan.py): the files of the commit, the
     pull request's text, the lessons. A secret in the code stops the push; in a text it is taken out.
   - The runner clones, commits, pushes and opens the pull request with a GitHub App installation token that is
-    limited to the client's repositories and expires within an hour. The token reaches git through the environment
-    (credential helper), never a URL or a file.
+    limited to the client's repositories and expires within an hour. A stage can take longer, so it asks for a valid one
+    right before each use (Token). The token reaches git through the environment (credential helper), never a URL or a file.
   - Gate 2 is judged by the runner's own run of the checks after the agent has finished (adapters/odoo/check.py), in a
     sandbox that gets a copy of the module and the spec and has no access to this workspace (runner/check_server.py).
 
@@ -330,6 +330,21 @@ def connection_lost(git_error):
     return bool(CONNECTION_LOST.search(git_error)) and not REFUSED.search(git_error)
 
 
+class Token:
+    """GitHub's permission for one repository in one stage. GitHub's tokens live for an hour, and Claude can work longer than what is left of
+    it, so nothing keeps the token itself: whoever needs it calls this, right before each use, and gets one that is valid for at least 5 more
+    minutes (app.installation_token: the same one again, or a new one)."""
+
+    def __init__(self, ask):
+        self.ask, self.used = ask, []            # used: every token of this stage, for the secret scan
+
+    def __call__(self):
+        token = self.ask()
+        if token not in self.used:
+            self.used.append(token)
+        return token
+
+
 # The only Git settings the runner accepts in a clone the agent has worked in.
 GIT_SETTINGS = """[core]
 \trepositoryformatversion = 0
@@ -486,14 +501,16 @@ def make(h):
         return data
 
     def token_for(url, permissions):
-        """An installation token for one repository, limited to these permissions."""
+        """(repository, its Token), limited to these permissions. Asked for once here, so that a missing permission is known at once."""
         repo = h.repo_name(url)
         try:
             installation = h.installation_for(repo)
             if installation is None:
                 raise h.StageError(f"The GitHub App is not installed on {repo}, so the runner cannot reach it. Install "
                                    "the app on the repository (GitHub: the app's page, Install), then start the run again.")
-            return repo, h.installation_token(installation, [repo.split("/")[1]], permissions)
+            token = Token(lambda: h.installation_token(installation, [repo.split("/")[1]], permissions))
+            token()
+            return repo, token
         except h.GitHubNotSetUp as e:
             raise h.StageError(f"The GitHub App is not set up on this runner: {e}")
 
@@ -505,10 +522,12 @@ def make(h):
         cfg = ["-c", f"user.name={BOT_NAME}", "-c", f"user.email={BOT_EMAIL}", "-c", "advice.detachedHead=false",
                "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "diff.ignoreSubmodules=all"]
         if token:                       # git talks to GitHub: a lost connection is tried again, then a Retry gate
-            env["GH_TOKEN"] = token
             cfg += ["-c", "credential.helper=", "-c", f"credential.helper={h.GIT_CREDENTIAL_HELPER}",
                     "-c", "http.lowSpeedLimit=1", "-c", f"http.lowSpeedTime={GIT_STALL_SECONDS}"]
         for tried, delay in enumerate((*(h.GITHUB_RETRY_DELAYS if token else ()), None), start=1):
+            if token:
+                h.not_stopped(job)
+                env["GH_TOKEN"] = token()       # for every try: the last one may be minutes ago
             code, out, err = h.run_process(job, ["git", *cfg, *args], env, 900, cwd=cwd)
             if code in ok_codes:
                 return out.strip()
@@ -520,11 +539,11 @@ def make(h):
             h.log("github_retry", call=f"git {args[0]}", tried=tried, wait_seconds=delay, error=problem)
             h.pause(job, delay)
 
-    def github(job, method, path, **more):
-        """A GitHub REST call of a stage. A stopped run makes none: it is asked before every try. (The git commands and the
-        agent ask in run_process.)"""
+    def github(job, method, path, token, **more):
+        """A GitHub REST call of a stage, with a token that is valid now. A stopped run makes none: it is asked before every
+        try. (The git commands and the agent ask in run_process.)"""
         h.not_stopped(job)
-        return h.github(method, path, before=lambda: h.not_stopped(job), **more)
+        return h.github(method, path, auth=token(), before=lambda: h.not_stopped(job), **more)
 
     def remote(repo):
         return f"{GIT_BASE_URL}/{repo}.git"
@@ -1408,7 +1427,7 @@ Rules:
                 + rows + "\n\n") + enterprise
 
     def own_secrets(token):
-        return [token, *h.secret_values()]
+        return [*token.used, *h.secret_values()]
 
     def without_secrets(token, *texts):
         """The texts as they may go to GitHub, followed by the number of secrets that were taken out."""
@@ -1440,6 +1459,7 @@ Rules:
         replaces the merged one, and only that one (the lease)."""
         lease = [f"--force-with-lease=refs/heads/{f['branch']}:{f['replaces']}"] if f.get("replaces") else []
         reached = {**(job.get("reached") or {}), "branch": f["branch"], "commit": git(job, f["repo"], "rev-parse", "HEAD")}
+        f["token"]()                              # when GitHub gives none, or the run is stopped meanwhile, nothing was pushed for sure
         h.not_stopped(job)
         job["reached"] = {**reached, "push_unsure": True}       # what is on GitHub, should the run be stopped (app.stopped_result)
         git(job, f["repo"], "push", "-q", *lease, "origin", f"HEAD:refs/heads/{f['branch']}", token=f["token"])
@@ -1464,7 +1484,7 @@ Rules:
             return True
         owner = f["code_repo"].split("/")[0]
         status, prs = github(job, "GET", f"/repos/{f['code_repo']}/pulls?state=closed&head={owner}:{f['branch']}&per_page=100",
-                             auth=f["token"])
+                             token=f["token"])
         if status != 200 or not isinstance(prs, list):
             raise h.GitHubError(f"GitHub did not list the pull requests of {f['branch']} (HTTP {status})")
         return any(pr.get("merged_at") and pr["head"]["sha"] == tip and pr["base"]["ref"] == f["base"] for pr in prs)
@@ -1535,14 +1555,14 @@ Rules:
         def update_open_one():
             """Updates the branch's open pull request. None when there is none."""
             status, prs = github(job, "GET", f"/repos/{f['code_repo']}/pulls?state=open&head={owner}:{f['branch']}",
-                                 auth=f["token"])
+                                 token=f["token"])
             if status != 200 or not prs:
                 return None
-            return github(job, "PATCH", f"/repos/{f['code_repo']}/pulls/{prs[0]['number']}", auth=f["token"],
+            return github(job, "PATCH", f"/repos/{f['code_repo']}/pulls/{prs[0]['number']}", token=f["token"],
                           body={"title": title, "body": body})
 
         status, pr = update_open_one() or github(
-            job, "POST", f"/repos/{f['code_repo']}/pulls", auth=f["token"],
+            job, "POST", f"/repos/{f['code_repo']}/pulls", token=f["token"],
             body={"title": title, "head": f["branch"], "base": f["base"], "body": body})
         if status == 422:               # it exists already: an earlier try opened it, and only GitHub's answer was lost
             status, pr = update_open_one() or (status, pr)

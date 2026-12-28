@@ -68,9 +68,10 @@ read-only at `/run/github-app`; written by `scripts/github_app_setup.py`). For G
 Web Token with the key (RS256, 9 minutes), finds the app installation that covers a repository, and asks for an
 installation token limited to that repository and to the permissions needed (code repo: contents and pull requests
 write; memory repo: contents write). Tokens last an hour, are kept in memory only and reused until 5 minutes before
-they expire. The app reaches only repositories it is installed on. Without the app files the runner still serves
-simulations; the GitHub checks answer "not set up". Its unit tests use a
-pretend GitHub (Tests, below).
+they expire. A stage can take longer than that, so no stage keeps a token: it asks for a valid one right before each
+clone, fetch, push and call to GitHub, and before each further try of a git command (`Token` in `stages.py`). The app
+reaches only repositories it is installed on. Without the app files the runner still serves simulations; the GitHub
+checks answer "not set up". Its unit tests use a pretend GitHub (Tests, below).
 
 ## Safety nets
 
@@ -205,7 +206,8 @@ calls one unrequested. `review` also returns `checks`, of the final commit with 
 
 Checked against the real Claude Code: reads and searches outside the workspace, writes outside `repo/`, and other
 commands were all refused. **The agent never gets a GitHub token**: the runner clones, commits, pushes and opens the
-pull request with an installation token, which reaches git through the environment, never a URL or a file.
+pull request with an installation token that is valid at that moment. It reaches git through the environment, never a URL
+or a file.
 
 **Git and the agent's files.** Git can be told to start programs, by its settings and by hooks, so the runner never trusts
 what it finds in a clone the agent worked in: it writes the clone's settings anew before it uses it (`clean_git_settings`),

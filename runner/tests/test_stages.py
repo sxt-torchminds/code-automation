@@ -317,9 +317,13 @@ def sh(*args, cwd=None):
 
 FAKE_GIT = r'''#!/usr/bin/env python3
 """Stands in front of git: loses the connection of the next calls that git.json names, else it is the real git.
-"before": nothing reached GitHub. "after": the work was done, only the answer was lost."""
+"before": nothing reached GitHub. "after": the work was done, only the answer was lost.
+A token that has expired (tokens.json has the valid ones) is refused, in GitHub's own words."""
 import json, os, subprocess, sys
 here = os.path.dirname(os.path.abspath(__file__))
+if "GH_TOKEN" in os.environ and os.environ["GH_TOKEN"] not in json.load(open(os.path.join(here, "tokens.json"))):
+    sys.exit("remote: Invalid username or token. Password authentication is not supported for Git operations.\n"
+             "fatal: Authentication failed for 'https://github.com/x/y.git/'")
 path = os.path.join(here, "git.json")
 lost = json.load(open(path)) if os.path.exists(path) else []
 if lost and lost[0][0] in sys.argv[1:]:
@@ -352,18 +356,36 @@ class FakeGitHub:
         self.tokens, self.pulls, self.calls = [], {}, []
         self.on_call = None             # called after each call was made, before its answer
         self.answer_lost = False        # the next new pull request is opened, but its answer is lost and asked for again
+        self.on_token = None            # called whenever a stage asks for a token
+        self.clock, self.kept, self.issued = 0, {}, []        # minutes; (repos, permissions) -> the token to use again; every token
+
+    def minutes_pass(self, minutes):
+        """The clock moves on, and tokens expire: GitHub's live for an hour. git and the REST calls below refuse an expired one."""
+        self.clock += minutes
+        with open(os.path.join(BIN, "tokens.json"), "w") as f:
+            json.dump([t["token"] for t in self.issued if t["ends"] > self.clock], f)
 
     def installation_for(self, repo):
         return 7 if repo in self.installed else None
 
     def installation_token(self, installation, repos, permissions):
+        """As app.installation_token: the same token again, until 5 minutes before its end."""
+        if self.on_token:
+            self.on_token()
         self.tokens.append((tuple(repos), dict(permissions)))
-        return "ghs_test_token"
+        key = (tuple(repos), tuple(sorted(permissions.items())))
+        if key not in self.kept or self.kept[key]["ends"] - self.clock <= 5:
+            self.kept[key] = {"token": f"ghs_test_token_{len(self.issued)}", "ends": self.clock + 60, "repo": repos[0]}
+            self.issued.append(self.kept[key])
+            self.minutes_pass(0)
+        return self.kept[key]["token"]
 
     def github(self, method, path, auth, body=None, timeout=30, before=None):
         if before:
             before()
         self.calls.append((method, path, body))
+        if auth not in [t["token"] for t in self.issued if t["ends"] > self.clock]:
+            return 401, {"message": "Bad credentials"}
         if self.on_call:
             self.on_call(method, path)
         if method == "GET" and "/pulls?" in path:
@@ -2481,6 +2503,145 @@ class StopRun(Stages):
         with self.assertRaises(app.StageStopped):
             self.table["remember"][1](job)
         self.assertNotIn(run, sh("git", "--git-dir", os.path.join(REMOTES, "our-co/memory-acme.git"), "log", "--format=%s", "main"))
+
+
+class TokenEnds(TestFirst):
+    """GitHub's tokens live for an hour, and one that was asked for earlier is used again. However long Claude works, every push and
+    every call to GitHub has a token that is still valid (on 2026-12-28 a finished build was lost: its token was 47 minutes old at the start)."""
+    for _name in [n for n in dir(TestFirst) if n.startswith("test_")]:
+        locals()[_name] = None
+    del _name
+
+    @classmethod
+    def setUpClass(cls):
+        cls.table_helpers = helpers()
+        cls.table = stages.make(cls.table_helpers)
+
+    def setUp(self):
+        self.addCleanup(setattr, GH, "on_token", None)
+        GH.kept.clear()
+
+    def after(self, *does):
+        """does: (word, what to do) pairs. Done each time a command of a stage with this word has ended."""
+        real = app.run_process
+
+        def run_process(job, argv, *a, **k):
+            out = real(job, argv, *a, **k)
+            for word, do in does:
+                if any(x == word or x.endswith("/" + word) for x in argv):
+                    do()
+            return out
+        patch = mock.patch.object(self.table_helpers, "run_process", staticmethod(run_process))
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def issued_for(self, repo, since):
+        return len([t for t in GH.issued[since:] if t["repo"] == repo])
+
+    def test_a_an_old_token_at_the_start(self):
+        """As it happened: the token was 47 minutes old when the build began, and Claude worked for 15 minutes in each step."""
+        run, since = "R-20261228-0001", len(GH.issued)
+        self.prepared(run)
+        scenario()
+        GH.installation_token(7, ["acme-addons"], {"contents": "write", "pull_requests": "read"})        # an earlier run's build
+        GH.minutes_pass(47)
+        self.after(("claude", lambda: GH.minutes_pass(15)))
+        with self.without_checks():
+            r, steps = self.build(run)
+        self.assertEqual((steps, r["error"] if "error" in r else None), (["tests", ""], None))
+        self.assertEqual(len(self.log_of(run)), 2, "the tests and the code are on GitHub")
+        self.assertEqual(self.issued_for("acme-addons", since), 2, "one new token, when it was needed: not one for each call")
+
+    def test_b_steps_longer_than_a_tokens_life(self):
+        run, since = "R-20261228-0002", len(GH.issued)
+        self.prepared(run)
+        scenario()
+        self.after(("claude", lambda: GH.minutes_pass(70)))
+        with self.without_checks():
+            self.build(run)
+            self.assertEqual((len(self.log_of(run)), self.issued_for("acme-addons", since)), (2, 3))
+            r = self.run_stage(request(run, "review"))
+        self.assertEqual(r["status"], "done", r.get("error"))
+        self.assertEqual(len(self.log_of(run)), 3, "the reviewer's fixes are on GitHub")
+
+    def test_c_between_the_push_and_the_pull_request(self):
+        """The review pushes its fixes, then opens the pull request; a second review updates it."""
+        run = "R-20261228-0003"
+        self.prepared(run)
+        scenario()
+        with self.without_checks():
+            self.build(run)
+            self.after(("push", lambda: GH.minutes_pass(70)), ("claude", lambda: GH.minutes_pass(70)))
+            before = len(GH.pulls)
+            first, again = (self.run_stage(request(run, "review")) for _ in range(2))
+        self.assertEqual((first["status"], again["status"]), ("done", "done"), first.get("error") or again.get("error"))
+        self.assertEqual((len(GH.pulls), first["pull_request"]), (before + 1, again["pull_request"]))
+
+    def test_d_the_lessons(self):
+        run = "R-20261228-0004"
+        os.makedirs(os.path.join(TMP, "work", run), exist_ok=True)
+        self.after(("commit", lambda: GH.minutes_pass(70)))
+        r = self.run_stage(request(run, "remember", entries=[{"id": "M1", "statement": "Kept after an hour.", "level": "client"}]))
+        self.assertEqual(r["status"], "done", r.get("error"))
+        self.assertIn("Kept after an hour.", sh("git", "--git-dir", os.path.join(REMOTES, "our-co/memory-acme.git"), "show", "main:client/lessons.md"))
+
+    def test_e_between_two_tries(self):
+        """The connection is lost, and the token expires before the next try."""
+        run = "R-20261228-0005"
+        self.addCleanup(lose_connection)
+        self.prepared(run)
+        scenario()
+        patch = mock.patch.object(self.table_helpers, "pause", staticmethod(lambda job, seconds: GH.minutes_pass(70)))
+        patch.start()
+        self.addCleanup(patch.stop)
+        lose_connection(("push", "before"), ("push", "before"))
+        with self.without_checks():
+            self.build(run)
+        self.assertEqual(len(self.log_of(run)), 2)
+
+    def test_f_no_new_token_can_be_had(self):
+        """GitHub is away when the new token is needed: the stage can be tried again, and nothing Claude wrote is lost or paid twice."""
+        run = "R-20261228-0006"
+        self.prepared(run)
+        scenario()
+
+        def away():
+            raise app.GitHubError("GitHub could not be reached: timed out (tried 4 times)")
+        self.after(("claude", lambda: setattr(GH, "on_token", away)))
+        with self.without_checks():
+            r, steps = self.build(run, ok=False)
+            self.assertEqual((steps, r["error"]["retryable"], r["cost_usd"]), (["tests"], True, 0.75))
+            self.assertIn("GitHub could not be used: GitHub could not be reached", r["summary"])
+            GH.on_token = None
+            self.after(("claude", lambda: None))
+            r, steps = self.build(run)
+        self.assertEqual((steps, len(self.log_of(run))), ([""], 2), "the tests of the first try are used")
+
+    def test_g_stopped_while_a_new_token_is_asked_for(self):
+        """Nothing was pushed, so the record must not say that it is unsure."""
+        run = "R-20261228-0007"
+        self.addCleanup(app.STOPPED.clear)
+        self.prepared(run)
+        scenario()
+        self.after(("commit", lambda: setattr(GH, "on_token", lambda: app.save_stop(run))))
+        job = {"request": request(run, "build"), "state": "running", "accepted_at": app.now_iso(), "started_at": app.now_iso()}
+        with self.without_checks(), self.assertRaises(app.StageStopped):
+            self.table["build"][1](job)
+        self.assertFalse((job.get("reached") or {}).get("push_unsure"))
+        self.assertEqual(sh("git", "--git-dir", os.path.join(REMOTES, self.REPO + ".git"), "for-each-ref", f"refs/heads/run/{run}"), "")
+
+    def test_h_every_token_of_the_stage_is_a_secret(self):
+        """The scan before a push knows the token of now and the ones before it."""
+        run, since, known = "R-20261228-0008", len(GH.issued), []
+        self.prepared(run)
+        scenario()
+        self.after(("claude", lambda: GH.minutes_pass(70)))
+        clean = stages.secret_scan.clean_texts
+        with self.without_checks(), mock.patch.object(stages.secret_scan, "clean_texts", lambda texts, values: known.append(list(values)) or clean(texts, values)):
+            self.build(run)
+        used = [t["token"] for t in GH.issued[since:] if t["repo"] == "acme-addons"]
+        self.assertEqual(len(used), 3)
+        self.assertLessEqual(set(used[:2]), set(known[-1]))
 
 
 class Sandbox(unittest.TestCase):
