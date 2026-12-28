@@ -3,18 +3,15 @@
 Instructions for the agent, one folder per category of work (`enhancement/`, `report/`, `form/`, later `workflow/` …).
 The flow of a run is the same for every category; only the playbook changes.
 
-Each category folder may hold the files below. All three have a `guide.md` today; where another
-file is missing, the runner uses its built-in prompt (`runner/prompts/`).
+The runner reads the files below from a category's folder, and no others. All three have a `guide.md` today and need nothing else.
 
 | File | Purpose |
 |---|---|
 | `guide.md` | What to settle in the design, how to build, what to test and what to review for this category. The runner copies it into the run's workspace (`rules/<category>.md`) |
-| `system.md` | Rules added to the agent's system prompt for this category |
-| `stages/` | One prompt per stage: `analyse.md`, `build.md`, `review.md`, `retro.md` |
-| `ts_fields.md` | What the technical spec must contain for this category |
-| `checklist.md` | What the AI reviewer checks |
-| `test_template.py` | Test skeleton with acceptance-criterion (AC-ID) naming |
-| `done.md` | Definition of done |
+| `system.md` | Optional. Used **instead of** the built-in system prompt (`runner/prompts/system.md`), so it must repeat the rules there |
+| `stages/<stage>.md` | Optional: `analyse.md`, `tests.md`, `build.md`, `review.md`, `retro.md`. Each is used **instead of** the built-in prompt of that stage |
+
+What the spec must contain, the reviewer's questions and how to test belong in `guide.md`, under the heading of their stage.
 
 ## The categories
 

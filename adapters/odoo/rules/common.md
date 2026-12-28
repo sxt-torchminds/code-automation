@@ -15,7 +15,8 @@ When you change an existing module, keep its style and keep the change small: no
   (`<model>_views.xml`, `<module>_menus.xml`, `<model>_templates.xml` for portal pages), `security/`, `data/`,
   `wizard/`, `report/`, `controllers/` (`<module>.py`), `static/src/`, `tests/`.
 - Every Python file is imported in its folder's `__init__.py`; every XML and CSV file is listed in the manifest.
-  Otherwise Odoo silently never loads it.
+  Otherwise Odoo silently never loads it. Not imported: migration scripts and `tests/upgrade_data.py` (records for the
+  upgrade check).
 - Change nothing outside the module folder: no documents, diagrams or other modules (Gate 2 fails it).
 
 ## Manifest
@@ -24,8 +25,9 @@ When you change an existing module, keep its style and keep the change small: no
 - `data` order: groups, access rights, record rules, views, menus, other data.
 - A change to a module already in use raises its version. When stored data must change, add
   `migrations/<new version>/post-migrate.py` (or `pre-migrate.py`) with `def migrate(cr, version)`, safe to run twice,
-  that calls a normal method of the module so a test can cover it. Gate 2 only installs from scratch: say in your
-  report that the upgrade itself was not tested.
+  that calls a normal method of the module so a test can cover it. Gate 2 upgrades the version on the base branch, with
+  made-up records in it, to yours ("upgrade" check): say in your report what those records do not show about the client's
+  real data.
 - Python packages: `external_dependencies`, and only ones the spec names.
 
 ## XML
