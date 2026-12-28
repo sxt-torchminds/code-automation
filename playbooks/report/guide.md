@@ -1,7 +1,10 @@
 # Category guide: report
 
-Decide the kind first: (a) a printable document (QWeb PDF), (b) an analysis report (SQL view with list, pivot and
-graph), or (c) an export (XLSX or CSV).
+Lists, totals or analysis over many records. Not a report: a printed document for one business record, such as an
+invoice, a delivery slip or a label (category form).
+
+Decide the kind first: (a) a printable list or overview (QWeb PDF), (b) an analysis report (SQL view with list, pivot
+and graph), or (c) an export (XLSX or CSV).
 
 ## Settle in the design (analyse)
 
