@@ -53,6 +53,8 @@ Then do one of two things:
    - **enhancement**: changes or extends how the system works, including screens where users type
    - **report**: lists, totals or analysis over many records, on screen, printed or exported
    - **form**: a printed document for one business record, such as an invoice, a delivery slip or a label
+   - **workflow**: a business process in Odoo: the states of a record, who may move it from one to the next, approvals, reminders and
+     escalations. One more check or field on a step that exists is an enhancement
    When the work has parts of several, take the category of its main result.
 
    Also return **requirements**: every requirement of the specification documents in reading order, so that people see what each one leads to.

@@ -3,8 +3,8 @@
 A framework that turns an approved specification (FS and TS) into tested, reviewed code for Odoo, and later SAP.
 n8n runs the process, Claude Code does the engineering in a Docker "runner", and people approve at fixed gates.
 
-> Status: version 1 under construction (Odoo 16.0 and 20.0, Community and Enterprise; Enhancements, Reports and
-> Forms; one pilot client).
+> Status: version 1 under construction (Odoo 16.0 and 20.0, Community and Enterprise; Enhancements, Reports,
+> Forms and Workflows; one pilot client).
 
 ## Odoo versions and editions
 

@@ -100,7 +100,7 @@ sys.path.append(os.path.dirname(CHECK_SCRIPT))
 import licences  # noqa: E402  (adapters/odoo/licences.py: which licence of a dependency a person has to look at)
 import regression  # noqa: E402  (adapters/odoo/regression.py: what the approved spec says about regression)
 RULES_DIR = os.path.join(RUNNER_DIR, "adapters", "odoo", "rules")      # common.md, domain.md, oca.md and one file per series
-CATEGORIES = ("enhancement", "report", "form")                          # the categories a run can have (as in the contract)
+CATEGORIES = ("enhancement", "report", "form", "workflow")              # the categories a run can have (as in the contract)
 ODOO_SOURCE = os.environ.get("ODOO_SOURCE", "/usr/lib/python3/dist-packages/odoo")
 ODOO_SERIES = os.environ.get("ODOO_VERSION", "20.0")          # the Odoo this image runs (the default series)
 # The Odoo versions the framework builds and tests, Community and Enterprise alike: where the agent reads each one's

@@ -159,12 +159,14 @@ def received(request):
 
 
 def suggest_category(request):
-    """Which category the spec fits (simulated: a report or a form when the project name says so)."""
+    """Which category the spec fits (simulated: another one than enhancement when the project name says so)."""
     project = request.get("project", "").lower()
     if "report" in project:
         return {"value": "report", "reason": "The specification asks for totals over many records, so it is a report (simulated)."}
     if re.search(r"\bforms?\b", project):
         return {"value": "form", "reason": "The specification asks for a printed document per record, so it is a form (simulated)."}
+    if re.search(r"\b(workflow|approval)s?\b", project):
+        return {"value": "workflow", "reason": "The specification says who approves and what happens next, so it is a workflow (simulated)."}
     return {"value": "enhancement", "reason": "The specification changes how an existing business flow behaves, so it is an "
                                               "enhancement (simulated)."}
 
