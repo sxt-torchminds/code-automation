@@ -56,7 +56,7 @@ API_KEY, CA_TOKEN, ADMIN_TOKEN = secret("n8n_api_key"), secret("ca_api_token"), 
 WEBHOOK_SECRET = secret(os.path.join("github-app", "webhook-secret"))
 CODE_RUN_WF = {"split": "caCodeRun0000001", "single": "caAllInOne000001"}[LAYOUT]
 PRINT = threading.Lock()
-CATEGORIES = ["Enhancement", "Report", "Form", "Workflow"]     # as the forms and pages show them, in this order
+CATEGORIES = ["Enhancement", "Report", "Form", "Workflow", "Interface"]     # as the forms and pages show them, in this order
 
 
 class Fail(AssertionError):
@@ -2080,6 +2080,11 @@ def t_category_workflow():
     category_every_way("Workflow", "Approval of vehicle requests", "Workflow for site visits", "Approval workflow with a reminder")
 
 
+def t_category_interface():
+    """The category Interface, on every way into a run."""
+    category_every_way("Interface", "Carrier interface", "Exchange of orders with the web shop", "Interface for shipment messages")
+
+
 def t_priority():
     """The runner is busy: a high-priority stage that arrives later starts before a waiting low-priority one."""
     busy = start("sim-slow", "Priority: keeps the runner busy")
@@ -2103,7 +2108,7 @@ def t_priority():
     close(high)
 
 
-SCENARIOS = {f.__name__[2:]: f for f in [t_form, t_clients, t_glossary, t_category, t_category_form, t_category_workflow, t_module_name, t_happy, t_questions_reject, t_gate1_reject, t_requirements,
+SCENARIOS = {f.__name__[2:]: f for f in [t_form, t_clients, t_glossary, t_category, t_category_form, t_category_workflow, t_category_interface, t_module_name, t_happy, t_questions_reject, t_gate1_reject, t_requirements,
                                          t_notes, t_build_loops, t_round_limit, t_gate2_fail, t_gate2_retry,
                                          t_secret_stop,
                                          t_retry, t_slow, t_live_preflight, t_security, t_github, t_stopped, t_stopped_answer, t_stopped_not, t_stopped_stage,

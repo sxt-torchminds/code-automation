@@ -1,6 +1,6 @@
 # playbooks
 
-Instructions for the agent, one folder per category of work (`enhancement/`, `report/`, `form/`, `workflow/`, later `interface/` …).
+Instructions for the agent, one folder per category of work (`enhancement/`, `report/`, `form/`, `workflow/`, `interface/`, later `conversion/` …).
 The flow of a run is the same for every category; only the playbook changes.
 
 The runner reads the files below from a category's folder, and no others. Every category has a `guide.md` today and needs nothing else.
@@ -21,12 +21,13 @@ What the spec must contain, the reviewer's questions and how to test belong in `
 | `report` | Lists, totals or analysis over many records |
 | `form` | A printed document for one business record: invoice, delivery slip, label |
 | `workflow` | A business process in Odoo: states, who may move a record on, approvals, reminders and escalations. Not an n8n workflow |
+| `interface` | A repeated exchange of data with another system, in or out: messages, repeated and failed ones, sending again |
 
-The guide of `workflow` is a **first version, still to be reviewed**: it was written before the category's skill was there. It is proven with example
-modules on Odoo 16.0 and 20.0 and one run with the real Claude. Everything special to the category is in that one file, so it can be replaced without
-touching anything else.
+The guides of `workflow` and `interface` are **first versions, still to be reviewed**: they were written before the category's skill was there. Each is proven with
+example modules on Odoo 16.0 and 20.0 and one run with the real Claude. Everything special to a category is in that one file, so it can be replaced
+without touching anything else.
 
-To add one (for example `interface`):
+To add one (for example `conversion`):
 
 1. `playbooks/<category>/guide.md`: write the guide.
 2. `contract/request.schema.json`: add it to the `category` list. The intake form, the API check and Gate 1 read the list from there.

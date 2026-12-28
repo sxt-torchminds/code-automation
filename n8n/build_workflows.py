@@ -32,6 +32,7 @@ CATEGORY_HELP = {
     "report": "lists, totals or analysis over many records.",
     "form": "a printed document for one record, such as an invoice or a delivery slip.",
     "workflow": "a business process in Odoo: states, who may approve or refuse, reminders. One extra check is an Enhancement.",
+    "interface": "a repeated exchange of data with another system, in or out: messages, errors, sending again.",
 }
 with open(os.path.join(ROOT, "contract", "request.schema.json"), encoding="utf-8") as _f:
     CATEGORIES = [c for c in json.load(_f)["properties"]["category"]["enum"] if c != "auto"]

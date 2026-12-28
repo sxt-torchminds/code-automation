@@ -52,8 +52,8 @@ Two additions that are not in the lists below are built and tested on the laptop
 (`n8n/README.md`, Testing), and N, an optional module name on the start form (`n8n/README.md`, Intake API). N was not tried with the real Claude. A later idea: a
 prefix for module names per client.
 
-**Update, 2026-12-28:** the category Workflow is added in the same way as Form, with a first version of its guide. The teammates' skill for it is not there
-yet, so a person still has to review the guide (`playbooks/README.md`, The categories).
+**Update, 2026-12-28:** the categories Workflow and Interface are added in the same way as Form, each with a first version of its guide. The teammates'
+skills for them are not there yet, so a person still has to review the guides (`playbooks/README.md`, The categories).
 
 ## 1. The order I recommend
 
