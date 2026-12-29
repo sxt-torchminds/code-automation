@@ -8,20 +8,26 @@ values for the records of a module during its update (a migration script, rules/
 
 - Is a module needed? Odoo's own import (CSV or XLSX, external IDs, a test button) does simple records without code. Build when
   there are rules, several files that need each other, totals to compare, or the load is repeated. Say why.
-- For every file a sample with the real layout and invented rows: column names, encoding, separator, decimal sign, date
-  format, how "empty" looks. Without one, ask for it.
-- The field map, one line per column: source column, model and field, conversion, required or not, what an empty or unknown
-  value means. Columns that are not taken over are listed too, personal data above all.
-- Cleansing rules, numbered: spaces, capitals, code tables (country, unit, tax), too long values, duplicates (what makes two rows
-  the same, and which one wins).
-- The key: which column names a record for ever? A row whose record is there already: update (which fields), leave, or refuse?
-  Records people made by hand in Odoo: how are they recognised? A row that is missing in the next file: nothing happens?
-- The order of the files, and what is in Odoo before the first one.
-- How many rows, how long may it take, who runs it, and when?
-- Reconciliation: which counts and totals (amount per account and currency, quantity per warehouse), where does the figure of
-  the source come from, which difference is accepted, who signs?
-- Opening balances and stock: the date, the opposite account, open invoices one by one or as a total, lots, the cost.
-- The way back: what can be undone and until when, and what cannot (posted entries, updated values)?
+- What does each file look like: column names, encoding, separator, decimal sign, date format, how "empty" is written? Ask for a
+  sample with the real layout and invented rows when there is none.
+- Which column goes where? The field map, one line per column: source column, model and field, conversion, required or not, what
+  an empty or unknown value means.
+- Which columns are not taken over, and why? List them, personal data above all.
+- Which cleansing rules apply? Number them: spaces, capitals, code tables (country, unit, tax), too long values.
+- What makes two rows of a file duplicates, and which one wins?
+- Which column is the key that names a record for ever?
+- What happens with a row whose record is there already: update (which fields), leave, or refuse?
+- How are records recognised that people made by hand in Odoo?
+- What happens with a record whose row is missing in the next file: nothing?
+- In which order are the files loaded, and what must be in Odoo before the first one?
+- How many rows are there, and how long may a load take?
+- Who runs the load, and when: how many trials, and which date is the go-live?
+- Which counts and totals prove that the load is right (amount per account and currency, quantity per warehouse), and where does
+  the figure of the source come from?
+- Which difference is accepted, and who signs?
+- Are there opening balances or open invoices? If so: which date, which opposite account, invoices one by one or as a total?
+- Is there opening stock? If so: which date, which lots, which cost, and who books its opening value?
+- What can be undone, and until when? What cannot (posted entries, updated values)?
 
 ## Build
 
