@@ -75,7 +75,7 @@ enhancement).
 - Refuse, return, cancel and reset: old approval data and activities are gone, and submitting again works.
 - The scheduled action, with `freeze_time` (`from freezegun import freeze_time`): nothing before the limit, one after it, still
   one when it runs again, none after the decision. Call the method, not the `ir.cron` record. A method that uses
-  `_commit_progress` (20.0) cannot be called in a test, which must not commit: run it as `with self.enter_registry_test_mode():
+  `_commit_progress` (20.0) cannot be called in a test, which must not commit: run it as `with self.registry_test_mode():
   self.env.ref("<cron>").method_direct_trigger()`.
 - Nobody can approve: the message says so.
 - List in your report what a person must check: the emails, and the buttons as each role sees them.

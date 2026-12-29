@@ -2,6 +2,7 @@
 
 A repeated exchange of data with another system: Odoo sends, fetches or receives messages (JSON, XML, files), when something
 happens or on a schedule. Not an interface: data loaded once, for example when a client starts with Odoo.
+When the work is only that, say so in your questions instead of designing an interface.
 
 ## Settle in the design (analyse)
 
@@ -77,7 +78,7 @@ happens or on a schedule. Not an interface: data loaded once, for example when a
 - Success, refusal (4xx), 503, timeout and a broken answer (200 with HTML, a missing field): state, attempts, next attempt, and
   no second try where none is allowed. At the limit: `failed`, and one person told once. "Send again" works.
 - 20.0: a test must not commit, so a job with `_commit_progress` runs the way the scheduler does: `with
-  self.enter_registry_test_mode(): self.env.ref("<cron>").method_direct_trigger()`, then `self.env.invalidate_all()`. In 16.0
+  self.registry_test_mode(): self.env.ref("<cron>").method_direct_trigger()`, then `self.env.invalidate_all()`. In 16.0
   call its method.
 - A partner that hangs: the run stops taking messages in time, and the rest is still sent. An unexpected error in a route: the
   answer is 5xx, nothing is kept, and the partner's next try has its effect.

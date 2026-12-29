@@ -1,7 +1,8 @@
 # Category guide: enhancement
 
 Changing or extending what standard Odoo, an OCA module or the client's own module already does: new fields, changed
-computations, extra validations, extended standard methods.
+computations, extra validations, extended standard methods. Not an enhancement: a process with states, roles and approvals
+(category workflow), or a repeated exchange of data with another system (category interface).
 
 ## Settle in the design (analyse)
 
