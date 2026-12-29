@@ -93,11 +93,11 @@ def session_total(session, cost):
     return totals[session]
 def points(told):
     """The playbook checklist: an answer for every number in rules/. points-fix and ask-points-fix forget one until the runner says so,
-    points-bad always does, points-none returns no list."""
+    points-bad always does, points-none and copied return no list."""
     ids = [i for name in sorted(os.listdir("rules")) for i in re.findall(r"^- \((\w+-\d+)\) ", open(os.path.join("rules", name), encoding="utf-8").read(), re.M)]
     if mode == "points-bad" or mode in ("points-fix", "ask-points-fix") and not told:
         ids.remove("domain-2")
-    return [] if mode == "points-none" else [{"id": i, "result": "answered", "note": "The specification says so, AC-7."} for i in ids]
+    return [] if mode in ("points-none", "copied") else [{"id": i, "result": "answered", "note": "The specification says so, AC-7."} for i in ids]
 def reply(answer, cost=0.5, **extra):
     if stage == "analyse" and "playbook" in props:
         answer = {**answer, "playbook": points("The playbook checklist (the field playbook)" in argv[1])}
@@ -146,6 +146,11 @@ if stage == "analyse":
                    "ts_draft": f"# TS\n\nModule: `{text[0] if text and not told else name}`\n\n- AC-1 under\n- AC-2 over\n", "acceptance_criteria": ["AC-1 under", "AC-2 over"],
                    "requirements": [{"id": "REQ-1", "text": "Refuse an amount over the limit.", "criteria": ["AC-1", "AC-2"]}],
                    "category": {"value": "enhancement", "reason": "Changes how sales orders behave."}})
+    elif mode == "copied":                                    # the draft before, with the runner's tables, but without AC-2 and without any list
+        with open("report/ts_draft_v1.md", encoding="utf-8") as before:
+            draft = "".join(x for x in before if not x.startswith("- AC-2"))
+        reply({"status": "done", "summary": "Credit limit, one rule less.", "module": "x_credit_limit", "ts_draft": draft, "acceptance_criteria": ["AC-1 under"],
+               "category": {"value": "enhancement", "reason": "Changes how sales orders behave."}})
     elif mode == "propose":
         reply({"status": "done", "summary": "Credit limit, reusing the client's OCA partner module.", "module": "x_credit_limit",
                "license": "LGPL-3", "depends": ["base", "partner_ext"],
@@ -2042,6 +2047,24 @@ class Stages(unittest.TestCase):
         self.assertIn("add it to your questions", calls()[-1]["argv"][1])
         with open(os.path.join(calls()[-1]["cwd"], "run.json"), encoding="utf-8") as f:
             self.assertTrue(json.load(f)["asked"])
+
+    def test_9r_a_copied_draft_loses_the_old_tables(self):
+        """The next draft is a copy of the one before, with the runner's tables, but it has one criterion less and no lists. The old tables go, so
+        Gate 2 will not ask for a test of the criterion that was dropped, and Gate 1 says that the lists are missing."""
+        run, tables = "R-20261229-0620", ("## Requirements and acceptance criteria", "## Playbook checklist")
+        scenario(analyse="req")
+        first = self.run_stage({**request(run, "analyse"), "documents": DOCUMENTS})["details"]
+        self.assertTrue(all(t in first["ts_draft"] for t in tables))
+        scenario(analyse="copied")
+        r = self.run_stage({**request(run, "analyse"), "documents": DOCUMENTS})
+        self.assertEqual(r["status"], "done", r.get("error"))
+        draft = r["details"]["ts_draft"]
+        self.assertFalse([t for t in tables if t in draft], "an old table stands below the new draft")
+        self.assertEqual(set(re.findall(r"\bAC-(\d+)\b", draft)), {"1"}, "Gate 2 asks a test for every criterion it finds here")
+        self.assertIn("no list of requirements", r["details"]["requirements_problems"][0])
+        self.assertIn("no playbook checklist", r["details"]["playbook_problems"][0])
+        with open(os.path.join(TMP, "work", run, "report", "ts_draft_v2.md"), encoding="utf-8") as f:
+            self.assertEqual(f.read(), draft, "Gate 1 shows the draft that the build reads")
 
     def test_9q_the_points_of_the_real_playbooks(self):
         """Every guide has points the runner can number, and only the guide of the run's category counts, also when the agent chose it."""

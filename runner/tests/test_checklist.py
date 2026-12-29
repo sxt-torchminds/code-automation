@@ -117,7 +117,15 @@ class Section(unittest.TestCase):
         old = cl.with_section(DRAFT, cl.read(GOOD, POINTS, True)[0])
         self.assertIn(cl.HEADING, old)
         self.assertEqual(cl.with_section(old, []).rstrip(), DRAFT.rstrip())
-        self.assertEqual(cl.with_section(old + "\n## Notes\n\nKept.\n", []).count("Kept."), 1, "only the table goes")
+        for more in ("\n## Notes\n\nKept.\n", "\nKept.\n", "\n### Notes\n\nKept.\n"):
+            with self.subTest(below=more):
+                left = cl.with_section(old + more, [])
+                self.assertEqual((left.count("Kept."), left.count("report-1")), (1, 0), "only the table goes")
+
+    def test_a_checklist_the_agent_wrote_itself_stays(self):
+        """The agent may write its answers into the draft and forget the list. Nobody else has them, so they are not taken out."""
+        own = DRAFT + "\n## Playbook checklist\n\n| Point | Answer |\n|---|---|\n| report-1 | The sales team. |\n"
+        self.assertEqual(cl.with_section(own, []), own)
 
     def test_a_long_point_is_cut_between_words(self):
         text = cl.short("word " * 60)

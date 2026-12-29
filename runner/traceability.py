@@ -19,6 +19,8 @@ NAMED = re.compile(r"(?<![A-Za-z0-9])AC[-_ ]?(\d+)", re.I)                # as t
 RESERVED = re.compile(r"(?<![A-Za-z0-9])(?:AC|CR)[-_ ]?\d", re.I)         # what tests are named after: never the ID of a requirement
 HEADING = "Requirements and acceptance criteria"
 SECTION = re.compile(rf"^## {HEADING}[ \t]*\n.*?(?=^#{{1,2}} |\Z)", re.M | re.S)
+WRITTEN = "The runner wrote this table from the agent's list."
+TABLE = re.compile(rf"^## {HEADING}[ \t]*\n\s*[^\n]*{re.escape(WRITTEN)}[^\n]*\n\s*(?:\|[^\n]*(?:\n|\Z))+", re.M)     # exactly what section() writes
 MAX_ROWS, MAX_PROBLEMS = 200, 20
 
 
@@ -90,13 +92,14 @@ def section(rows):
     # a number in the customer's own words is not a criterion of this specification
     plain = lambda text: CRITERION.sub(lambda m: m[0] if f"AC-{int(m[1])}" in allowed else f"AC {m[1]}", cell(text))       # noqa: E731
     body = [[plain(r["id"]), plain(r["text"]), ", ".join(r["criteria"]) or "**None**", *([plain(r["reason"])] if reasons else [])] for r in rows]
-    return (f"## {HEADING}\n\nEvery requirement of the specification documents, and the acceptance criteria that show it is met. The runner "
-            f"wrote this table from the agent's list.\n\n{table(head, body)}\n")
+    return (f"## {HEADING}\n\nEvery requirement of the specification documents, and the acceptance criteria that show it is met. "
+            f"{WRITTEN}\n\n{table(head, body)}\n")
 
 
 def with_section(draft, rows):
-    """The draft with the table at its end, in the place of an earlier one."""
-    return f"{without_section(draft).rstrip()}\n\n{section(rows)}" if rows else draft
+    """The draft with the table at its end, in the place of an earlier one. Without rows, a table that the runner wrote for an earlier draft goes,
+    as Gate 2 would ask a test for each criterion in it. A section that the agent wrote itself stays: it can hold the draft's only criteria."""
+    return f"{without_section(draft).rstrip()}\n\n{section(rows)}" if rows else TABLE.sub("", draft)
 
 
 def places(given, repo, module):

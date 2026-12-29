@@ -13,6 +13,8 @@ SETTLE = re.compile(r"^## Settle in the design\b[^\n]*\n(.*?)(?=^#{1,2} |\Z)", r
 ITEM = re.compile(r"^- (.*(?:\n(?!- |\n).*)*)", re.M)                    # an item with its continuation lines
 HEADING = "Playbook checklist"
 SECTION = re.compile(rf"^## {HEADING}[ \t]*\n.*?(?=^#{{1,2}} |\Z)", re.M | re.S)
+WRITTEN = "The runner wrote this table from the agent's answers."
+TABLE = re.compile(rf"^## {HEADING}[ \t]*\n\s*[^\n]*{re.escape(WRITTEN)}[^\n]*\n\s*(?:\|[^\n]*(?:\n|\Z))+", re.M)     # exactly what with_section() writes
 RESULTS = {"answered": "Answered", "asked": "Asked", "not_applicable": "Does not apply", "missing": "**No answer**"}
 MAX_PROBLEMS = 20
 
@@ -73,11 +75,12 @@ def without_section(draft):
 
 def with_section(draft, rows):
     """The draft with the table at its end, in the place of an earlier one. AC-1 becomes AC 1: Gate 2 asks a test for every AC-n it finds, and
-    the draft's own text is where the criteria are. Without rows only the earlier table goes: its answers are about another draft."""
+    the draft's own text is where the criteria are. Without rows, a table that the runner wrote for an earlier draft goes, as its answers are
+    about that one. A checklist that the agent wrote itself stays."""
     if not rows:
-        return without_section(draft)
+        return TABLE.sub("", draft)
     plain = lambda text: re.sub(r"\b(AC|CR)-(?=\d)", r"\1 ", line(text)).replace("|", "\\|")                              # noqa: E731
     body = "\n".join(f"| {r['id']} | {plain(r['text'])} | {RESULTS[r['result']]} | {plain(r['note']) or '-'} |" for r in rows)
     return (f"{without_section(draft).rstrip()}\n\n## {HEADING}\n\nEvery point that the playbook tells the design to settle, and what the design says about "
-            f"it. The runner wrote this table from the agent's answers. Where it differs from the text above, the text counts.\n\n"
+            f"it. {WRITTEN} Where it differs from the text above, the text counts.\n\n"
             f"| Point | What to settle | Result | Answer or reason |\n|---|---|---|---|\n{body}\n")

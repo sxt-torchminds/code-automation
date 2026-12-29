@@ -276,6 +276,8 @@ left out.
 4. **The runner writes the table** at the end of the draft. Gate 1 lists the points that do not apply or have no answer (`details.playbook`,
    `details.playbook_problems`). A point that stays open does not stop the run, as a person decides there.
 
+- **A new draft without answers** never keeps the table of the draft before, when the agent copied it along. A checklist that the agent wrote into the draft
+  itself stays.
 - **What it does not prove:** that an answer is right or complete. The person at Gate 1 judges that.
 
 **From requirement to test** (`traceability.py`). Every change can be followed from a requirement of the customer's document to the criteria, tests and
@@ -292,6 +294,8 @@ code that answer it.
 
 - **The table never adds a criterion.** Gate 2 asks a test for every AC-n anywhere in the approved spec, so the table holds only numbers of the agent's
   own text, and a number in the customer's words is written without the dash (AC 12).
+- **A new draft without a list** never keeps the table of the draft before, when the agent copied it along: a criterion that only the old table names would
+  make Gate 2 ask for a test of it. A section that the agent wrote itself stays, as it can hold the draft's only criteria.
 - **Without a table, as before:** a run without a specification document, and a run whose draft was written before there was one.
 - **What it does not prove:** that the list has every requirement of the document, or that a criterion really answers it. The person at Gate 1 judges
   that. Change requests (CR-n) are in the table "Tests written first", not in this one. The report of a run that was stopped in n8n does not have the table.

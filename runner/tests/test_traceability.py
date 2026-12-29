@@ -140,6 +140,25 @@ class Section(unittest.TestCase):
     def test_no_rows_no_table(self):
         self.assertEqual(tr.with_section(DRAFT, []), DRAFT)
 
+    def test_a_new_draft_without_a_list_loses_the_old_table(self):
+        """The agent may copy its earlier draft, table included, and send no list. A criterion that only the old table still names would make
+        Gate 2 ask for a test of something nobody wants any more."""
+        for given in (GOOD, GOOD[:2]):                         # with and without the column for the reasons
+            old = tr.with_section(DRAFT, tr.read(given, DRAFT, True)[0])
+            copied = old.replace("- AC-3 Given a manager ...\n", "")
+            self.assertEqual(criteria_gate2_reads(copied), [1, 2, 3])
+            self.assertEqual(criteria_gate2_reads(tr.with_section(copied, [])), [1, 2])
+            self.assertEqual(tr.with_section(old, []).rstrip(), DRAFT.rstrip())
+            for more in ("\n## Notes\n\nKept.\n", "\nKept.\n", "\n### Notes\n\nKept.\n"):
+                with self.subTest(below=more):
+                    left = tr.with_section(old + more, [])
+                    self.assertEqual((left.count("Kept."), left.count("REQ-1")), (1, 0), "only the table goes")
+
+    def test_a_section_the_agent_wrote_itself_stays(self):
+        """Without a list, a section with the same heading can hold the only criteria of the draft: Gate 2 must still find them."""
+        own = "# TS\n\n## Requirements and acceptance criteria\n\n| FS-01 | AC-1 Given a limit ... |\n\n- AC-2 Given no limit ...\n"
+        self.assertEqual(tr.with_section(own, []), own)
+
     def test_an_old_table_does_not_hide_a_lost_criterion(self):
         """The criteria are read from the agent's own text, not from the table of the draft before."""
         old = tr.section(tr.read(GOOD, DRAFT, True)[0])
