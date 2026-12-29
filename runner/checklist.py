@@ -73,9 +73,9 @@ def without_section(draft):
 
 def with_section(draft, rows):
     """The draft with the table at its end, in the place of an earlier one. AC-1 becomes AC 1: Gate 2 asks a test for every AC-n it finds, and
-    the draft's own text is where the criteria are."""
+    the draft's own text is where the criteria are. Without rows only the earlier table goes: its answers are about another draft."""
     if not rows:
-        return draft
+        return without_section(draft)
     plain = lambda text: re.sub(r"\b(AC|CR)-(?=\d)", r"\1 ", line(text)).replace("|", "\\|")                              # noqa: E731
     body = "\n".join(f"| {r['id']} | {plain(r['text'])} | {RESULTS[r['result']]} | {plain(r['note']) or '-'} |" for r in rows)
     return (f"{without_section(draft).rstrip()}\n\n## {HEADING}\n\nEvery point that the playbook tells the design to settle, and what the design says about "

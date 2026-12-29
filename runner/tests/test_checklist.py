@@ -112,6 +112,13 @@ class Section(unittest.TestCase):
         self.assertEqual((again.count(cl.HEADING), again.count(tr.HEADING)), (1, 1))
         self.assertTrue(again.startswith(DRAFT.rstrip()))
 
+    def test_a_new_draft_without_a_list_loses_the_old_table(self):
+        """The agent may copy its earlier draft, table included, and send no list: old answers must not stand below a new design."""
+        old = cl.with_section(DRAFT, cl.read(GOOD, POINTS, True)[0])
+        self.assertIn(cl.HEADING, old)
+        self.assertEqual(cl.with_section(old, []).rstrip(), DRAFT.rstrip())
+        self.assertEqual(cl.with_section(old + "\n## Notes\n\nKept.\n", []).count("Kept."), 1, "only the table goes")
+
     def test_a_long_point_is_cut_between_words(self):
         text = cl.short("word " * 60)
         self.assertTrue(len(text) <= 164 and text.endswith("word ..."), text)
