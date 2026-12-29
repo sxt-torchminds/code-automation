@@ -445,7 +445,10 @@ def t_happy():
                      "AC-1, AC-2 The email to the finance team is left to a later project.", "None A speed goal: it depends on the client's server",
                      "Requirements and acceptance criteria Every requirement of the specification documents", "REQ-2 Records that follow the rule work as in standard Odoo. AC-3"):
             check(part in page, f"the Gate 1 {where} lacks {part!r}: {page[:2500]}")
-        check("does not fit the draft" not in page, f"the Gate 1 {where} speaks of a problem")
+        for part in ("Playbook checklist The design settles 2 of 3 points of the playbook.", "domain-3 Does it change data that is already stored? Does not apply The new field starts empty",
+                     "domain-2 Who may see and use it, and does it differ per company? Asked The override group, for all companies"):
+            check(part in page, f"the Gate 1 {where} lacks {part!r}: {page[:3500]}")
+        check("does not fit the draft" not in page and "is not complete" not in page, f"the Gate 1 {where} speaks of a problem")
         check("icence" not in page.replace("Licence: LGPL-3.", ""), f"the Gate 1 {where} speaks of licences without a reason")
     decide(run, "gate1", {"decision": "Approve", "comment": ""})
     wait_for(run, "waiting: Gate 3")
@@ -571,7 +574,7 @@ def t_requirements():
         run = start("sim-pass", "Older draft [no-list]")
         wait_for(run, "waiting: Gate 1")
         msg, link = decision_link(run, "gate1")
-        for word in ("Requirement", "glossary"):
+        for word in ("Requirement", "glossary", "Playbook checklist"):
             check(word not in strip(mail_html(msg)) + strip(http("GET", link)[1]), f"Gate 1 speaks of a {word} that the runner said nothing about")
         close(run)
         report = strip(attachment_text(mail_waiting(run, "closed"), f"{run} run report.html"))
@@ -583,7 +586,8 @@ def t_requirements():
         msg, link = decision_link(run, "gate1")
         for page in (strip(mail_html(msg)), strip(http("GET", link)[1])):
             for part in ("The list of requirements does not fit the draft.", "REQ-1 names AC-9, which the specification does not have", "AC-2: no requirement leads to it",
-                         "REQ-3 has no acceptance criterion and no reason", "None no reason was given"):
+                         "REQ-3 has no acceptance criterion and no reason", "None no reason was given", "The playbook checklist is not complete.",
+                         "domain-1 has no answer: Which standard model is the business object already?", "No answer no reason was given"):
                 check(part in page, f"Gate 1 lacks {part!r}: {page[:2500]}")
         decide(run, "gate1", {"decision": "Reject", "comment": "The list is not right."})
         wait_for(run, "rejected: Gate 1")

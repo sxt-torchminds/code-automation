@@ -1391,6 +1391,7 @@ if (inp.kind === 'start') {
     next = toGate('gate1', { stage: st, summary: b.summary, ts_draft: b.details?.ts_draft ?? '', documents: b.details?.documents ?? [],
       ts_version, module: b.details?.module ?? '', module_name: b.details?.module_name ?? null,
       requirements: b.details?.requirements ?? [], requirements_problems: b.details?.requirements_problems ?? [],
+      playbook: b.details?.playbook ?? [], playbook_problems: b.details?.playbook_problems ?? [],
       license: b.details?.license ?? null, license_warnings: b.details?.license_warnings ?? [], glossary: b.details?.glossary ?? null,
       category: cat.value, category_source: cat.source, category_reason: said?.reason ?? '', category_agent: said?.value ?? '',
       oca: b.details?.oca ?? null, client_oca: ocaNow() });
@@ -1593,6 +1594,18 @@ if (gate === 'questions') {
     + (uncovered.length ? dataTable(['Requirement', 'What it asks for', 'Acceptance criteria', 'Not covered, and why'], uncovered.map((r) => [`<strong>${esc(r.id)}</strong>`, esc(r.text),
         (r.criteria ?? []).length ? esc(r.criteria.join(', ')) : badge('None', C.warn, C.warn_soft), esc(r.reason || 'no reason was given')]))
       + `<div style="font-size:13px;color:${C.muted}">The table at the end of the draft shows all of them. Request changes if one of these must be built now.</div>` : '');
+  // The playbook checklist (the runner's checklist.py): how many points the design settles, and each one that does not apply or has no answer.
+  // Nothing for a draft from before there was a checklist.
+  const points = ctx.playbook ?? [], pointProblems = ctx.playbook_problems ?? [];
+  const settled = points.filter((p) => ['answered', 'asked'].includes(p.result)), otherPoints = points.filter((p) => !settled.includes(p));
+  const pointHtml = !points.length && !pointProblems.length ? '' : `<div style="font-weight:600;margin:16px 0 8px">Playbook checklist</div>`
+    + (pointProblems.length ? callout(`<strong>The playbook checklist is not complete.</strong> The agent could not correct it, so look at these points before you decide:`
+        + `<ul style="margin:8px 0 0;padding-left:20px">${pointProblems.map((p) => `<li>${esc(p)}</li>`).join('')}</ul>`, C.warn, C.warn_soft) : '')
+    + (points.length ? `<div style="margin:0 0 8px">The design settles ${settled.length} of ${points.length} points of the playbook. The table at the end of the draft shows every answer.`
+        + (otherPoints.length ? ' The others:' : '') + '</div>' : '')
+    + (otherPoints.length ? dataTable(['Point', 'What to settle', 'Result', 'Reason'], otherPoints.map((p) => [`<strong>${esc(p.id)}</strong>`, esc(p.text),
+        p.result === 'not_applicable' ? 'Does not apply' : badge('No answer', C.warn, C.warn_soft), esc(p.note || 'no reason was given')])) : '')
+    + (askCategory && points.length ? `<div style="font-size:13px;color:${C.muted}">These points come from the playbook of the category above. If you choose another category, request changes too, so that the design answers the points of that playbook.</div>` : '');
   // The module's name, when the requester asked for one: that one, or the one a person asked for later. A module the client has is changed.
   const mn = ctx.module_name, moduleText = !mn ? '' : `<strong><code>${esc(ctx.module)}</code></strong> · `
     + (ctx.module === mn.asked ? 'the name asked for. ' : `not <code>${esc(mn.asked)}</code>, which was asked for at the start: ${esc(mn.reason || 'no reason was given')} `)
@@ -1602,7 +1615,7 @@ if (gate === 'questions') {
     content_html: callout(md(ctx.summary), C.accent, C.accent_soft) + '%%DRIVE%%'
       + factsTable([['Draft', `<strong>Technical spec draft v${version}</strong>`], ['Module', moduleText], ['Category', `<strong>${esc(catLabel(ctx.category))}</strong> · ${esc(catSource)}`],
         ...(ctx.license != null ? [['Licence of the module', ctx.license ? esc(ctx.license) : 'not stated in the draft']] : []), ...(docs ? [['Documents read', docs]] : []), ["Client's glossary", glossaryText]])
-      + reqHtml + ocaHtml + licenceHtml + '<div style="height:12px"></div>' + md(ctx.ts_draft),
+      + reqHtml + pointHtml + ocaHtml + licenceHtml + '<div style="height:12px"></div>' + md(ctx.ts_draft),
     fields: [{ name: 'decision', type: 'radio', label: 'Decision', options: ['Approve', 'Request changes', 'Reject'], required: true,
         hint: 'Request changes: the agent writes a new draft with your comment. Reject: the request is not needed or not right, so the run closes and the requester is told why.' },
       ...(askCategory ? [{ name: 'category', type: 'radio', label: 'Category', options: __CATEGORIES__.map(cap),

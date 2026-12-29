@@ -10,6 +10,7 @@ n8n calls it over HTTP inside Docker (`http://runner:8000`); no port is publishe
 | `app.py` | Small web service, Python standard library only (endpoints below) |
 | `stages.py` | The real stages: analyse, build, review, retro (Claude Code, headless) and remember |
 | `deployment.py` | What a person needs to bring a merged change to production, and what is filed below the as-built spec (below, Deployment) |
+| `checklist.py` | The playbook checklist: every point a design has to settle has an answer (below, The playbook checklist) |
 | `traceability.py` | The table from the customer's requirements to criteria, tests and code (below, From requirement to test) |
 | `prompts/` | Built-in instructions for each stage, used where `playbooks/<category>/` has none ([prompts/README.md](prompts/README.md)) |
 | `check_server.py` | The Gate 2 sandboxes (services `odoo-check` for 20.0, `odoo-check-16` for 16.0): run `adapters/odoo/check.py` on a copy of the files, away from every secret and every run's workspace |
@@ -263,6 +264,19 @@ order they were made), needs a test that failed before its code was written.
 - **Where to see it:** the check `test_first` in the emails, gate pages and run report; the table "Tests written first" in the pull request
   (criterion, test, how it failed, whether it changed later); the logs `report/check-tests-<build>.log` and `check-…-first-<n>.log`.
 - **What it does not prove:** that a test is a good one. The reviewer is told to judge that.
+
+**The playbook checklist** (`checklist.py`). The agent answers every point that the playbook tells the design to settle, and nobody has to guess what it
+left out.
+
+1. **The points** are the list items under "Settle in the design" in `rules/domain.md` and the guide of the category. The runner numbers them in the
+   run's copy: (report-3). While the category is open, the guide of the category the agent suggests counts.
+2. **Analyse** returns one answer per number, with a draft and with questions: answered, asked, or not applicable, each with a note.
+3. **The runner checks** that every number has an answer with a note. What is missing goes back to the agent once, together with the other mistakes of a
+   draft.
+4. **The runner writes the table** at the end of the draft. Gate 1 lists the points that do not apply or have no answer (`details.playbook`,
+   `details.playbook_problems`). A point that stays open does not stop the run, as a person decides there.
+
+- **What it does not prove:** that an answer is right or complete. The person at Gate 1 judges that.
 
 **From requirement to test** (`traceability.py`). Every change can be followed from a requirement of the customer's document to the criteria, tests and
 code that answer it.
@@ -545,6 +559,10 @@ git repository in place of GitHub, in a throwaway container (seconds). That the 
 What a deployment needs and what is filed below the as-built spec, in a throwaway container (a second). How the stages use it: `Stages.test_2h`, `3a`:
 
     docker run --rm --init --network none --entrypoint python3 -e RUNNER_DIR=/runner -v "$PWD/runner/tests:/t:ro" code-automation/runner:dev /t/test_deployment.py
+
+The playbook checklist, in a throwaway container (seconds). How the stages use it: `Stages.test_9p`, `9q`:
+
+    docker run --rm --init --network none --entrypoint python3 -e RUNNER_DIR=/runner -v "$PWD/runner/tests:/t:ro" code-automation/runner:dev /t/test_checklist.py
 
 The table from requirement to test, in a throwaway container (seconds). How the stages use it is in the stages' tests (`Stages.test_9h`, `9i`, `1`):
 

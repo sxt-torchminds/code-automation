@@ -73,6 +73,7 @@ from datetime import datetime
 
 import agent_checks
 import deployment
+import checklist
 import glossary
 import refs_sync
 import secret_scan
@@ -189,6 +190,9 @@ SCHEMAS = {
             "type": "object", "required": ["id", "text", "criteria"], "properties": {
                 "id": {"type": "string"}, "text": {"type": "string"}, "criteria": {"type": "array", "items": {"type": "string"}},
                 "reason": {"type": "string"}}}},
+        "playbook": {"type": "array", "maxItems": 200, "items": {
+            "type": "object", "required": ["id", "result", "note"], "properties": {
+                "id": {"type": "string"}, "result": {"enum": ["answered", "asked", "not_applicable"]}, "note": {"type": "string", "maxLength": 1000}}}},
         "oca_proposals": {"type": "array", "maxItems": MAX_OCA_PROPOSALS, "items": {
             "type": "object", "required": ["repo", "modules", "reason"], "properties": {
                 "repo": {"type": "string"}, "modules": {"type": "array", "items": {"type": "string"}, "maxItems": 10},
@@ -815,12 +819,14 @@ def make(h):
         """The conventions this run follows, in its workspace (rules/), where the agent can read but not change them:
         the ones for every Odoo version, how to settle the client's business (words, objects, rules), where to look for
         OCA modules, and the guide of the run's category (while the category is still open, every category's). Rewritten
-        before every stage: Gate 1 may change the category.
+        before every stage: Gate 1 may change the category. The points to settle in the design get their numbers here (checklist.py),
+        and f["points"] keeps them: {"domain" or the category: [{"id", "text"}]}.
         Returns the lines that present them in CLAUDE.md."""
         folder = os.path.join(f["ws"], "rules")
         shutil.rmtree(folder, ignore_errors=True)
         os.makedirs(folder)
         lines = []
+        f["points"] = {}
 
         def add(name, text, what):
             with open(os.path.join(folder, name), "w", encoding="utf-8") as fh:
@@ -828,12 +834,14 @@ def make(h):
             lines.append(f"- rules/{name}: {what}")
 
         add("common.md", read_rules(os.path.join(RULES_DIR, "common.md")), "conventions for every Odoo version")
-        add("domain.md", read_rules(os.path.join(RULES_DIR, "domain.md")), "the client's words, and the business questions to settle before the code")
+        text, f["points"]["domain"] = checklist.numbered(read_rules(os.path.join(RULES_DIR, "domain.md")), "domain")
+        add("domain.md", text, "the client's words, and the business questions to settle before the code")
         add("oca.md", read_rules(os.path.join(RULES_DIR, "oca.md")), "where to look for an OCA module first")
         for category in ([r["category"]] if r["category"] in CATEGORIES else CATEGORIES):
             path = os.path.join(PLAYBOOKS_DIR, category, "guide.md")
             if os.path.isfile(path):
-                add(f"{category}.md", read_rules(path), f"what to settle, build, test and review for category {category}")
+                text, f["points"][category] = checklist.numbered(read_rules(path), category)
+                add(f"{category}.md", text, f"what to settle, build, test and review for category {category}")
         return "\n".join(lines)
 
     def spec_list_text(ws):
@@ -1608,6 +1616,14 @@ Rules:
             return [], []
         return traceability.read(answer.get("requirements"), str(answer.get("ts_draft") or ""), bool(r.get("documents")))
 
+    def playbook_of(r, f, answer):
+        """(rows, problems) of the playbook checklist (checklist.py), of a draft and of questions: a point that is forgotten is best asked together
+        with the others. As with the requirements, a problem that stays does not stop the run. While the category is open, the agent's suggestion
+        says which guide counts."""
+        category = r["category"] if r["category"] in CATEGORIES else (answer.get("category") or {}).get("value")
+        asks = answer["status"] == "needs_input" or bool(state(f["ws"]).get("asked"))
+        return checklist.read(answer.get("playbook"), f["points"]["domain"] + f["points"].get(category, []), asks)
+
     def module_there(f, name):
         """Does the client's base branch have this module already?"""
         return os.path.isfile(os.path.join(f["repo"], name, "__manifest__.py"))
@@ -1679,8 +1695,9 @@ Rules:
                                       + (name_section(f, wanted) if wanted else "") + number, f, resume)
         state(f["ws"], sessions={**st.get("sessions", {}), "analyse": session})
         wrong, (rows, untraced), misnamed = wrong_standard_tests(f, answer), requirements_of(r, answer), wrong_name(r, f, answer)
-        if wrong or untraced or misnamed:          # found now, and not by Gate 2 or a person after the spec was approved. One round of corrections
-            h.log("draft_corrections", run_id=r["run_id"], standard_tests=wrong[:10], requirements=untraced[:10], **({"module": misnamed} if misnamed else {}))
+        points, unsettled = playbook_of(r, f, answer)
+        if wrong or untraced or misnamed or unsettled:          # found now, and not by Gate 2 or a person after the spec was approved. One round of corrections
+            h.log("draft_corrections", run_id=r["run_id"], standard_tests=wrong[:10], requirements=untraced[:10], playbook=unsettled[:10], **({"module": misnamed} if misnamed else {}))
             listed = lambda items: "\n".join(f"- {x}" for x in items)      # noqa: E731
             answer, session, cost = agent(job, "analyse", "\n\n".join([
                 *([misnamed] if misnamed else []),
@@ -1688,20 +1705,27 @@ Rules:
                    + "\n\nLook in the Odoo source for ones that exist, or write none with the reason."] if wrong else []),
                 *(["The list of requirements (the field requirements) and the acceptance criteria of your draft do not fit together:\n\n"
                    + listed(untraced) + "\n\nCorrect the list. When a criterion is missing, add it to the draft too."] if untraced else []),
-                "Return the whole answer again, the draft included, and change nothing else."]), f, session)
+                *(["The playbook checklist (the field playbook) is not complete:\n\n" + listed(unsettled)
+                   + "\n\nSettle each of these points, and correct the list. What the documents, the code and earlier answers do not say, and what changes "
+                   + ("the design, is one more question: add it to your questions." if answer["status"] == "needs_input" else
+                      "the design, is a question for a person: then return status \"needs_input\" with it. Otherwise say in the draft what you decided.")]
+                  if unsettled else []),
+                "Return the whole answer again, the " + ("questions" if answer["status"] == "needs_input" else "draft") + " included, and change nothing else."]), f, session)
             state(f["ws"], sessions={**st.get("sessions", {}), "analyse": session})
             wrong, (rows, untraced), misnamed = wrong_standard_tests(f, answer), requirements_of(r, answer), wrong_name(r, f, answer)
+            points, unsettled = playbook_of(r, f, answer)
             if misnamed:
                 raise AgentFailed(f"The draft still does not have the right module name. {misnamed}"[:1500], True, cost, session)
             if wrong:
                 raise AgentFailed("The draft still names standard Odoo tests that cannot be run: " + "; ".join(wrong)[:1500], True, cost, session)
         if answer["status"] == "needs_input":
+            state(f["ws"], asked=True)
             return asked(answer, session, cost)
         module, draft = str(answer.get("module", "")).strip(), str(answer.get("ts_draft", "")).strip()
         if not MODULE_NAME.match(module) or not draft:
             raise AgentFailed(f"The draft is incomplete: module {module!r} is not a valid module name, or the "
                               "technical spec is empty.", True, cost, session)
-        draft = traceability.with_section(draft, rows)
+        draft = checklist.with_section(traceability.with_section(draft, rows), points)
         with open(os.path.join(f["ws"], "report", f"ts_draft_v{version}.md"), "w", encoding="utf-8") as fh:
             fh.write(draft)
         category = answer.get("category") or {}
@@ -1720,6 +1744,8 @@ Rules:
                             **({"license": licence, "license_warnings": licence_warnings} if licence_warnings is not None else {}),
                             **({"requirements": rows} if rows or untraced else {}),
                             **({"requirements_problems": untraced} if untraced else {}),
+                            **({"playbook": points} if points or unsettled else {}),
+                            **({"playbook_problems": unsettled} if unsettled else {}),
                             **({"glossary": f["glossary"]} if f["glossary"] else {}),
                             "documents": [{k: d.get(k) for k in ("kind", "name", "bytes", "sha256")}
                                           for d in r.get("documents") or []],

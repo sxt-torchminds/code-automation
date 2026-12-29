@@ -13,6 +13,9 @@ The runner reads the files below from a category's folder, and no others. Every 
 
 What the spec must contain, the reviewer's questions and how to test belong in `guide.md`, under the heading of their stage.
 
+**Each list item under `## Settle in the design (analyse)` is a point the agent must answer.** The runner numbers them and sends a design back that skips one
+(`runner/checklist.py`). So write one subject per item, as a full question: "In which languages must the report exist?" and not "Languages?".
+
 ## The categories
 
 | Category | The work |

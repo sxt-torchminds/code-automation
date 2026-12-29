@@ -11,6 +11,7 @@ test can prove that each piece of information reached the stage that needs it.
 """
 import re
 
+import checklist
 import deployment
 import glossary
 import traceability
@@ -125,6 +126,27 @@ def requirements(request, draft):
     return traceability.read(given, draft, True)
 
 
+PLAYBOOK = """## Settle in the design (analyse)
+
+- Which standard model is the business object already?
+- Who may see and use it, and does it differ per company?
+- Does it change data that is already stored?
+"""
+
+
+def playbook(request):
+    """(rows, problems) of the playbook checklist, checked as a real stage does (checklist.py)."""
+    project = request.get("project", "")
+    if NO_LIST_MARK in project:
+        return [], []
+    given = [{"id": "domain-1", "result": "answered", "note": "The sales order (sale.order), as the specification says."},
+             {"id": "domain-2", "result": "asked", "note": "The override group, for all companies, as you answered."},
+             {"id": "domain-3", "result": "not_applicable", "note": "The new field starts empty, so stored records stay as they are."}]
+    if WRONG_LIST_MARK in project:
+        given = given[1:]
+    return checklist.read(given, checklist.numbered(PLAYBOOK, "domain")[1], True)
+
+
 def failed(stage, message, retryable=False):
     return {"status": "failed", "summary": f"{message} (simulated)",
             "error": {"code": "stage_error", "message": f"{message} (simulated)", "retryable": retryable}}
@@ -229,6 +251,7 @@ def analyse(request, outcome):
             f"- Field {i:05d}: a long description that makes this draft about two hundred kilobytes in size."
             for i in range(2600)]
     rows, problems = requirements(request, "\n".join(lines))
+    points, unsettled = playbook(request)
     return {"status": "done",
             "summary": f"Technical spec draft ready: {len(acs)} acceptance criteria, 1 new module, "
                        f"{len(docs)} document{'s' if len(docs) != 1 else ''} read (simulated).",
@@ -236,8 +259,9 @@ def analyse(request, outcome):
             "details": {"simulated": True, "module": module,
                         **({"module_name": {"asked": wanted, "exists": THERE_MARK in project,
                                             "reason": "Asked for in the change request at Gate 1 (simulated)." if module != wanted else ""}} if wanted else {}),
-                        "ts_draft": traceability.with_section("\n".join(lines), rows),
+                        "ts_draft": checklist.with_section(traceability.with_section("\n".join(lines), rows), points),
                         **({"requirements": rows} if rows else {}), **({"requirements_problems": problems} if problems else {}),
+                        **({"playbook": points} if points else {}), **({"playbook_problems": unsettled} if unsettled else {}),
                         "category": suggest_category(request),
                         **({"license": licence(request), "license_warnings": licence_warnings(request)} if client_oca(request) or proposals else {}),
                         **({"glossary": glossary_facts(re.sub(r"^https://github\.com/|\.git$", "", request["client_profile"]["memory_repo"]))}
