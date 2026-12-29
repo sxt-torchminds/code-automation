@@ -169,6 +169,8 @@ def suggest_category(request):
         return {"value": "workflow", "reason": "The specification says who approves and what happens next, so it is a workflow (simulated)."}
     if re.search(r"\b(interface|exchange)s?\b", project):
         return {"value": "interface", "reason": "The specification describes messages with another system, so it is an interface (simulated)."}
+    if re.search(r"\b(conversion|opening|migration)s?\b", project):
+        return {"value": "conversion", "reason": "The specification loads data of an old system once, so it is a conversion (simulated)."}
     return {"value": "enhancement", "reason": "The specification changes how an existing business flow behaves, so it is an "
                                               "enhancement (simulated)."}
 

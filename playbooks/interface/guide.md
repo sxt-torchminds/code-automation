@@ -1,8 +1,8 @@
 # Category guide: interface
 
 A repeated exchange of data with another system: Odoo sends, fetches or receives messages (JSON, XML, files), when something
-happens or on a schedule. Not an interface: data loaded once, for example when a client starts with Odoo.
-When the work is only that, say so in your questions instead of designing an interface.
+happens or on a schedule. Not an interface: data loaded once, for example when a client starts with Odoo (category
+conversion). When the work is only that, say so in your questions instead of designing an interface.
 
 ## Settle in the design (analyse)
 

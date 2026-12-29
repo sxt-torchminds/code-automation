@@ -57,6 +57,8 @@ Then do one of two things:
      escalations. One more check or field on a step that exists is an enhancement
    - **interface**: a repeated exchange of data with another system, in or out, by event or on a schedule: messages, errors, sending again.
      Data that is loaded once is not an interface
+   - **conversion**: data of another system or of files, loaded once or a few times until the go-live: master data, opening balances, stock.
+     An exchange that goes on is an interface; new values for a module's own records during its update belong to the category of that change
    When the work has parts of several, take the category of its main result.
 
    Also return **requirements**: every requirement of the specification documents in reading order, so that people see what each one leads to.

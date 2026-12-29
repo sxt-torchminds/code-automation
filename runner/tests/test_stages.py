@@ -1763,7 +1763,9 @@ class Stages(unittest.TestCase):
                  ("R-20261220-0028", "16.0", "workflow", {"workflow.md"}, "security/ir.model.access.csv", "_commit_progress"),
                  ("R-20261220-0081", "20.0", "interface", {"interface.md"}, "security/ir.access.csv", "<tree> (Odoo 16"),
                  ("R-20261220-0082", "16.0", "interface", {"interface.md"}, "security/ir.model.access.csv", "_commit_progress"),
-                 ("R-20261220-0023", "20.0", "auto", {"enhancement.md", "report.md", "form.md", "workflow.md", "interface.md"}, "models.Constraint", "message_ids"))
+                 ("R-20261220-0083", "20.0", "conversion", {"conversion.md"}, "security/ir.access.csv", "<tree> (Odoo 16"),
+                 ("R-20261220-0084", "16.0", "conversion", {"conversion.md"}, "security/ir.model.access.csv", "_commit_progress"),
+                 ("R-20261220-0023", "20.0", "auto", {"enhancement.md", "report.md", "form.md", "workflow.md", "interface.md", "conversion.md"}, "models.Constraint", "message_ids"))
         for run, series, category, guides, has, has_not in cases:
             with self.subTest(series=series, category=category):
                 scenario(analyse="done")
@@ -1805,7 +1807,7 @@ class Stages(unittest.TestCase):
         with open(os.path.join(os.environ["CONTRACT_DIR"], "request.schema.json"), encoding="utf-8") as fh:
             contract = json.load(fh)["properties"]["category"]["enum"]
         self.assertEqual([*stages.CATEGORIES, "auto"], contract, "runner/stages.py (CATEGORIES) and contract/request.schema.json do not name the same categories")
-        for category in ("enhancement", "report", "form", "workflow", "interface"):
+        for category in ("enhancement", "report", "form", "workflow", "interface", "conversion"):
             self.assertIn(category, stages.CATEGORIES)
         self.assertEqual(stages.SCHEMAS["analyse"]["properties"]["category"]["properties"]["value"]["enum"], list(stages.CATEGORIES))
         with open(os.path.join(stages.PROMPTS_DIR, "analyse.md"), encoding="utf-8") as fh:
@@ -1815,7 +1817,7 @@ class Stages(unittest.TestCase):
         for category in stages.CATEGORIES:
             self.assertIn(f"**{category}**", prompt, "runner/prompts/analyse.md does not tell the agent what this category means")
             self.assertTrue(os.path.isfile(os.path.join(real, category, "guide.md")), f"playbooks/{category}/guide.md is missing")
-        for n, (asked, answered, expected) in enumerate((("auto", "form", "form"), ("report", "form", "form"), ("auto", "interface", "interface"),
+        for n, (asked, answered, expected) in enumerate((("auto", "form", "form"), ("report", "form", "form"), ("auto", "interface", "interface"), ("auto", "conversion", "conversion"),
                                                          ("auto", "workflow", "workflow"),
                                                          ("form", "no-such", "form"), ("auto", "no-such", "enhancement"))):
             with self.subTest(asked=asked, answered=answered):
