@@ -91,7 +91,16 @@ def session_total(session, cost):
     totals[session] = round((totals.get(session, 0) if resumed else 0) + cost, 6)
     json.dump(totals, open(path, "w"))
     return totals[session]
+def points(told):
+    """The playbook checklist: an answer for every number in rules/. points-fix and ask-points-fix forget one until the runner says so,
+    points-bad always does, points-none returns no list."""
+    ids = [i for name in sorted(os.listdir("rules")) for i in re.findall(r"^- \((\w+-\d+)\) ", open(os.path.join("rules", name), encoding="utf-8").read(), re.M)]
+    if mode == "points-bad" or mode in ("points-fix", "ask-points-fix") and not told:
+        ids.remove("domain-2")
+    return [] if mode == "points-none" else [{"id": i, "result": "answered", "note": "The specification says so, AC-7."} for i in ids]
 def reply(answer, cost=0.5, **extra):
+    if stage == "analyse" and "playbook" in props:
+        answer = {**answer, "playbook": points("The playbook checklist (the field playbook)" in argv[1])}
     session = resumed or f"sess-{stage}-{len(open(os.path.join(here, 'calls.jsonl')).readlines())}"
     print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "num_turns": 4, "result": "",
                       "structured_output": answer, "session_id": session,
@@ -117,7 +126,7 @@ if mode == "garbage":
     print("Something went wrong before the answer")
     sys.exit(1)
 if stage == "analyse":
-    if mode == "questions":
+    if mode in ("questions", "ask-points-fix"):
         reply({"status": "needs_input", "summary": "Two points are open.", "questions": ["1. Which currency?", "2. Who may override?"]})
     elif mode.startswith("licence"):                          # licence:<what the draft says>:<module,module>
         said, wanted = mode.split(":")[1:]
@@ -1999,6 +2008,59 @@ class Stages(unittest.TestCase):
         r, n = analyse(7, "done", [])
         self.assertEqual(n, 1)
         self.assertFalse([k for k in r["details"] if k.startswith("requirements")])
+
+    def test_9p_the_playbook_checklist(self):
+        """The agent reads numbered points and answers each one. A forgotten point goes back once, also with questions; after that Gate 1 says so."""
+        def analyse(number, mode):
+            scenario(analyse=mode)
+            before, run = len(calls()), f"R-20261229-06{number:02d}"
+            r = self.run_stage({**request(run, "analyse"), "documents": []})
+            self.assertNotEqual(r["status"], "failed", r.get("error"))
+            return r, len(calls()) - before
+        r, n = analyse(1, "done")
+        self.assertEqual(n, 1, "a complete checklist costs nothing extra")
+        self.assertNotIn("playbook_problems", r["details"])
+        with open(os.path.join(calls()[-1]["cwd"], "rules", "domain.md"), encoding="utf-8") as f:
+            self.assertIn("- (domain-1) ", f.read())
+        self.assertGreaterEqual(len([p for p in r["details"]["playbook"] if p["id"].startswith("domain-")]), 3)
+        draft = r["details"]["ts_draft"]
+        self.assertIn("## Playbook checklist", draft)
+        self.assertEqual(set(re.findall(r"\bAC-(\d+)\b", draft)), {"1", "2"}, "the checklist adds no criterion for Gate 2")
+        r, n = analyse(2, "points-fix")
+        self.assertEqual((n, r["cost_usd"]), (2, 1.0), "one round of corrections")
+        self.assertIn("domain-2 has no answer", calls()[-1]["argv"][1], "the agent is told which point it forgot")
+        self.assertNotIn("playbook_problems", r["details"])
+        r, n = analyse(3, "points-bad")
+        self.assertEqual((n, r["status"], len(r["details"]["playbook_problems"])), (2, "done", 1), "it does not stop the run")
+        self.assertIn("| **No answer** |", r["details"]["ts_draft"])
+        r, n = analyse(4, "points-none")
+        self.assertEqual((n, r["details"]["playbook"]), (2, []))
+        self.assertIn("no playbook checklist", r["details"]["playbook_problems"][0])
+        self.assertNotIn("Playbook checklist", r["details"]["ts_draft"])
+        r, n = analyse(5, "ask-points-fix")
+        self.assertEqual((n, r["status"]), (2, "needs_input"), "a forgotten point is asked together with the others")
+        self.assertIn("add it to your questions", calls()[-1]["argv"][1])
+        with open(os.path.join(calls()[-1]["cwd"], "run.json"), encoding="utf-8") as f:
+            self.assertTrue(json.load(f)["asked"])
+
+    def test_9q_the_points_of_the_real_playbooks(self):
+        """Every guide has points the runner can number, and only the guide of the run's category counts, also when the agent chose it."""
+        real = os.path.join(RUNNER, "playbooks")
+        folder = real if os.path.isdir(real) else os.path.join(os.path.dirname(RUNNER), "playbooks")
+        self.addCleanup(setattr, stages, "PLAYBOOKS_DIR", stages.PLAYBOOKS_DIR)
+        stages.PLAYBOOKS_DIR = folder
+        for category in stages.CATEGORIES:
+            with open(os.path.join(folder, category, "guide.md"), encoding="utf-8") as f:
+                text = f.read()
+            guide, points = stages.checklist.numbered(text, category)
+            with self.subTest(category=category):
+                self.assertGreaterEqual(len(points), 4)
+                self.assertEqual(re.sub(rf"^- \({category}-\d+\) ", "- ", guide, flags=re.M), text, "only the numbers are added")
+                self.assertFalse([p for p in points if len(p["text"]) < 20], "a point is a full question")
+        scenario(analyse="fitsreport")
+        r = self.run_stage({**request("R-20261229-0610", "analyse"), "category": "auto", "documents": []})
+        self.assertEqual({p["id"].split("-")[0] for p in r["details"]["playbook"]}, {"domain", "report"})
+        self.assertNotIn("playbook_problems", r["details"])
 
     def test_9i_the_table_in_the_pull_request(self):
         """Of a run whose spec has no table (approved before there was one): as before. A secret in a requirement stays out."""

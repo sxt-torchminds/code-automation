@@ -14,6 +14,16 @@ Read the conventions in rules/ (CLAUDE.md lists them). The category's guide and 
 settle: answer each point that applies, from the documents, the client's glossary (memory/client/glossary.md, when there is
 one), the code or a question.
 
+Each of these points has a number, such as (domain-1) or (report-3). Return **playbook**, with one entry for every number in rules/domain.md
+and in the category's guide, both with questions and with a draft. The runner checks that none is missing. While the category is still open,
+take the guide of the category that fits best, and return `category` with your questions too.
+   - `id`: the number (report-3)
+   - `result`: "answered" when the documents, the glossary, the code or you settle it; "asked" when a person has to say it, or has said it in an
+     answer; "not_applicable" when the point has no meaning for this work
+   - `note`: one or two short sentences. Answered: what was decided and where that comes from; say "my choice" when nobody told you, so that
+     the approver can object. Asked: the number of the question, and later the answer. Not applicable: why
+A point with several questions is settled only when the note covers all of them. The draft must say the same as this list.
+
 Check the client's OCA modules before designing new code (CLAUDE.md, "OCA modules", lists them with their folders):
 when one already does part of the work, read it and build on it (depend on it, extend it) rather than writing the
 same thing again. Only those OCA modules may be dependencies.

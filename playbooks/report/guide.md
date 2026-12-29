@@ -8,10 +8,15 @@ and graph), or (c) an export (XLSX or CSV).
 
 ## Settle in the design (analyse)
 
-- Who runs it, from where (menu, print button on a record, wizard with filters), and which groups may see it?
-- Which records: companies, date range, draft or posted, currency. How do the totals tie back to the source records?
-- Layout: given by the spec, or the standard `web.external_layout`? Paper format? Languages?
-- Accounting reports: `account_reports` is Odoo Enterprise. For a Community client, look at the OCA modules
+- Which kind is it, (a), (b) or (c), and why? Does a standard report show this already, or can it be extended?
+- Who runs it, and from where (menu, print button on a record, wizard with filters)?
+- Which groups may see it?
+- Which records count: which companies, which date range and by which date, draft or posted?
+- In which currency are the amounts, and what happens with records in another currency?
+- How do the totals tie back to the source records?
+- Which layout: given by the spec, or the standard `web.external_layout`? Which paper format?
+- In which languages must the report exist, and whose language counts: the user's or the customer's?
+- Is it an accounting report? `account_reports` is Odoo Enterprise. For a Community client, look at the OCA modules
   `account_financial_report` and `mis_builder` (rules/oca.md).
 
 ## Build

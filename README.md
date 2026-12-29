@@ -37,7 +37,7 @@ move to a supported version.
 1. **Intake:** a form in n8n (or the Intake API) with your company email, the client, project name, category, priority and the FS (TS, BRS optional). The run starts from the client's default branch.
    You may also give the **module name** (its technical name in Odoo, for example `tm_sale_credit_limit`). Left empty, the agent chooses one.
 2. **Analyse:** the agent checks the spec and asks questions; the person who submitted the run (the submitter) answers them by email.
-3. **Gate 1 (human):** the submitter approves the technical spec and acceptance criteria (each requirement of the document without a criterion is listed with the reason), asks for changes or rejects it, and confirms the category (the requester's choice, or the agent's suggestion when the requester was not sure).
+3. **Gate 1 (human):** the submitter approves the technical spec and acceptance criteria (each requirement of the document without a criterion is listed with the reason, and so is each point of the playbook that does not apply or has no answer), asks for changes or rejects it, and confirms the category (the requester's choice, or the agent's suggestion when the requester was not sure).
 4. **Build:** failing tests first (the runner proves that they fail, and commits them), then code until they pass.
 5. **Gate 2 (automatic):** lint (OCA's rules), dependencies, install, tests, coverage, no core changes, no secret in the change, and a test that ran for every acceptance criterion.
    When the client has the module already: its version, with data in it, is upgraded to the new one, and the client's modules that depend on it are tested. Also the tests of standard Odoo that the approved spec names.
