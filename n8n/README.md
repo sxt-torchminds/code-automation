@@ -468,8 +468,9 @@ The laptop build mirrors the server build; they differ only where they must:
 
 ### Versions of n8n
 
-The same workflow files run on n8n **2.48.4** (the laptop's main n8n) and **3.7.4** (the server). Nothing in them is made for one version.
-Both suites passed on 3.7.4 in both layouts on 2026-12-30 (`docs/test-report-2026-12-30-n8n-3.7.4.md`). Fix the version of the image, never
+Every n8n here is on **3.7.4** since 2026-12-30: the server, the laptop's main n8n and the test stack. The same workflow files also run on **2.48.4**, the
+version before. Both suites passed on 3.7.4 in both layouts (`docs/test-report-2026-12-30-n8n-3.7.4.md`); the forms, a live run and the update of the
+main n8n are in `docs/test-report-2026-12-30-n8n-3.7.4-live.md`. Fix the version of the image, never
 `latest`, and run both suites on a new version before the server gets it.
 
 - **There is no way back.** n8n 3 changes its database when it first starts, and 2.x cannot read it afterwards. Before the update, stop n8n and
