@@ -2402,8 +2402,8 @@ return [{ json: step }];
         waitBetweenTries=5000, onError="continueErrorOutput",
         notes="Starts the stage on the runner (202 at once). Retrying is safe: the same request_id never starts a "
               "second job. Spec documents travel with every analyse request.")
-    # Both waits (stage and decision) end at a fixed time, and the node after them checks that time: n8n (2.48.4,
-    # wait-tracker.js) does not cancel the timer of a wait that was answered just before its limit, and that timer
+    # Both waits (stage and decision) end at a fixed time, and the node after them checks that time: n8n (2.48.4 and
+    # 3.7.4, wait-tracker.js) does not cancel the timer of a wait that was answered just before its limit, and that timer
     # then wakes the run's next wait far too early. A run woken early, with no answer, goes back to waiting.
     code(wf, "Set the time limit", (1900, YS), """
 // From now, or from the moment the stage left the runner's queue ("Still working?" sends count_from).

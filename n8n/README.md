@@ -64,7 +64,7 @@ result, every decision) and returns the next action, the events to append, and t
 recomputed from that history. So the record cannot drift from what happened, and every rule is in one place:
 
 **Waits have a fixed end.** A stage waits until its time limit, a gate until its link expires, and the node after each
-wait checks that time. This matters because n8n (2.48.4) keeps the timer of a wait that was answered shortly before its
+wait checks that time. This matters because n8n (2.48.4 and 3.7.4) keeps the timer of a wait that was answered shortly before its
 limit, and that timer wakes the run's next wait. A run woken early with no answer simply goes on waiting.
 
 **Stage time limits:** analyse 60 minutes, build 240, review 90, retro 30 (runner README); n8n waits 10 minutes longer.
@@ -465,6 +465,20 @@ The laptop build mirrors the server build; they differ only where they must:
 | Intake form run mode | a field, defaulting to a test mode | no field: every form run is live |
 | Email | Mailpit, http://localhost:8025 | the real SMTP server (`Gate mail` credential) |
 | IDs of the `Code runner`, `Gate decision` and `Gate mail` credentials | the ones at the top of `build_workflows.py` | `SERVER_CREDENTIAL_IDS` in `build_workflows.py`: the ones on the server's n8n |
+
+### Versions of n8n
+
+The same workflow files run on n8n **2.48.4** (the laptop's main n8n) and **3.7.4** (the server). Nothing in them is made for one version.
+Both suites passed on 3.7.4 in both layouts on 2026-12-30 (`docs/test-report-2026-12-30-n8n-3.7.4.md`). Fix the version of the image, never
+`latest`, and run both suites on a new version before the server gets it.
+
+- **There is no way back.** n8n 3 changes its database when it first starts, and 2.x cannot read it afterwards. Before the update, stop n8n and
+  copy its whole data folder (the database and `config` with the encryption key belong together).
+- **Wait until n8n is ready, not only up.** `/healthz` answers while the database is still being changed; `/healthz/readiness` answers 200 only after
+  that. An `n8n import:...` command before then can collide with the change and fail (`SQLITE_ERROR: duplicate column name`).
+- **Runs that wait at a gate go on after the update**: the links in the emails already sent still work.
+- **Code nodes** may work 60 seconds in n8n 3, not 300 (`N8N_RUNNERS_TASK_TIMEOUT`). The slowest one here took 0.13 seconds in the tests.
+- n8n 3 names `WEBHOOK_URL` as outdated and wants `N8N_WEBHOOK_URL`. The old name still works in 3.7.4.
 
 ## A real run
 
