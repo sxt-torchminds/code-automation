@@ -19,6 +19,10 @@ enhancement).
 - Several companies: who approves for which company?
 - What may still be changed in each state, and by whom? Does a change after approval cancel the approval?
 - Reminders and escalations: after how many days, counted from which moment, how often, to whom, and when do they stop?
+- Who is told about each decision, and how (email, or only a line in the history)? Approval too, not only refusal: the
+  requester waits for both.
+- Who may still write a message on the record in each state? With standard rights only who may change the record can, so after
+  submitting the requester cannot even answer a question of the approver.
 - Records that exist already: which state do they get?
 
 ## Build
@@ -50,10 +54,21 @@ enhancement).
   state, also when two people click at the same moment: Odoo repeats the second one with the new state. Create it with
   `clean_context(self.env.context)` (from `odoo.tools`), or a `default_*` key of the caller's screen ends up in it.
 - Who has to act gets an activity: `activity_schedule` with an activity type of this module, `activity_feedback` when it is
-  done, `activity_unlink` when it is no longer needed. The requester may have no write access any more at that moment: use the
-  `sudo()` record. The members of a group: `group.users` (16.0), `group.all_user_ids` (20.0; `user_ids` leaves out who has it
-  through another group, `all_user_ids` has archived users too). Take only active users of the record's company. Nobody there:
-  refuse to submit and say so.
+  done, `activity_unlink` when it is no longer needed. Schedule it as the system user, with a comment that says why:
+  `record.with_user(SUPERUSER_ID).activity_schedule(...)` (`from odoo import SUPERUSER_ID`). With `sudo()` the requester stays
+  its creator, and who created an activity may close or delete it: the approver's task is then gone. For feedback and unlink
+  the `sudo()` record is right.
+- The members of a group: `group.users` (16.0), `group.all_user_ids` (20.0; `user_ids` leaves out who has it through another
+  group, `all_user_ids` has archived users too). Take only active users of the record's company. Nobody there: refuse to submit
+  and say so.
+- Messages by people who may only read the record, when the spec wants them: `_mail_post_access = "read"` on the model in
+  20.0. Not in 16.0: there it also lets every reader close and delete the activities of others. In 16.0 override
+  `_get_mail_message_access` (return `"read"` for the operation `create` on this model) and `_get_mail_thread_data` (set
+  `canPostOnReadonly`, which shows the buttons), both with `super()` for the rest.
+- Tell the requester about a decision with `message_post` and `partner_ids`. Without `partner_ids` and a subtype it is a note
+  in the history, which is emailed to nobody, also not to followers.
+- A date with a time in an email or message: `format_datetime(value, tz=user.tz)` with the user who receives it. Without `tz` a
+  scheduled action uses the time zone of OdooBot, or UTC. One message per time zone when the receivers differ.
 - Reminders: an `ir.cron` in `data/` (`noupdate="1"`, `state` code, `model._cron_<what>()`); in 16.0 also `numbercall` -1 and
   `doall` False, fields that 20.0 does not have. Safe when run twice: the record keeps the date of its last reminder and of its
   escalation, the search asks for them, and a new submit clears them. The number of days is a system parameter, not a number in
@@ -72,11 +87,16 @@ enhancement).
 - Around the buttons, as the API can, also as approver: `write({"state": ...})` forward and back to draft, `create` with a state,
   `with_context(default_state=...)`, the approval fields. All are refused. A copy starts in draft without approval data.
 - The same action twice: refused, and nothing is created twice. Several records at once.
+- The requester, and another user who may read the record, cannot close (`action_feedback`) or delete (`unlink`) the approver's
+  activity, with `with_user(...)`.
+- Who may write a message in each state can, and nobody else (`message_post` with `with_user(...)`).
+- Each decision reaches the people the spec names: look at the partners of the message, for approval too.
 - Refuse, return, cancel and reset: old approval data and activities are gone, and submitting again works.
 - The scheduled action, with `freeze_time` (`from freezegun import freeze_time`): nothing before the limit, one after it, still
   one when it runs again, none after the decision. Call the method, not the `ir.cron` record. A method that uses
   `_commit_progress` (20.0) cannot be called in a test, which must not commit: run it as `with self.registry_test_mode():
   self.env.ref("<cron>").method_direct_trigger()`.
+- A time in a reminder: give the receiver a time zone far from UTC, and a moment that falls on another day there.
 - Nobody can approve: the message says so.
 - List in your report what a person must check: the emails, and the buttons as each role sees them.
 
@@ -88,5 +108,7 @@ enhancement).
   context key?
 - Can a record get stuck: a state nobody can leave, an approver who does not exist?
 - Can a reminder go out twice or for ever?
-- Does the requester see who refused, and why?
+- Does the requester hear about every decision, and see who refused, and why?
+- Can anybody but the approver remove the approver's activity? Is every `activity_schedule` for another person done as the
+  system user?
 - Do filters, reports and other modules that use the state know the new ones?

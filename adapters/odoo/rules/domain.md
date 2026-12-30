@@ -24,6 +24,9 @@ business onto Odoo's models, not about building layers beside them.
 - Rules that must always hold ("an order on hold is never confirmed"): list them. For each, every way the record can
   change: screen, import, portal, scheduled action, another module.
 - Outside this change: which related objects stay as they are, and which module owns them?
+- Other modules: which of the client's modules and its OCA modules use or extend the same models, methods or views, also those
+  that do not depend on this one? Search their code for the model's name, `_inherit` and the external IDs of the views. Name each
+  module and what this change means for it. When there is none, say so.
 
 ## Build
 
