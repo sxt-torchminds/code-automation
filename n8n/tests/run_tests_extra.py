@@ -169,8 +169,10 @@ def t_github_closed():
     10-minute check, Check GitHub now. Check GitHub now also brings a change request."""
     hook, missed, button = (start("sim-github", f"PR closed: {w}") for w in ("webhook", "missed", "button"))
     together(*[lambda r=r: to_gate3(r) for r in (hook, missed, button)])
-    # an event for a run of another client is not trusted
-    code, text = github("pull_request", pr_payload(hook, "closed", True, repo="sxt-torchminds/test-client-addons"))
+    # an event for a run of another client is not trusted (that client's repository, as it is registered here)
+    other = next(c["code_repo"] for c in t.rows("ca_clients") if c["client"] == "test-client")
+    other = other.removeprefix("https://github.com/").removesuffix(".git")
+    code, text = github("pull_request", pr_payload(hook, "closed", True, repo=other))
     check(code == 200 and "belongs to client pilot, not to test-client" in text, f"another client's repo: {code} {text[:200]}")
     code, text = github("pull_request_review", t.review_payload(hook, "commented", "Just a remark."))
     check("does not decide" in text, f"a comment review: {text[:200]}")

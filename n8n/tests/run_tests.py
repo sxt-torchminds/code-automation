@@ -452,6 +452,12 @@ def t_happy():
         check("icence" not in page.replace("Licence: LGPL-3.", ""), f"the Gate 1 {where} speaks of licences without a reason")
     decide(run, "gate1", {"decision": "Approve", "comment": ""})
     wait_for(run, "waiting: Gate 3")
+    msg, link = decision_link(run, "gate3")
+    for where, page in (("email", strip(mail_html(msg))), ("page", strip(http("GET", link)[1]))):
+        for part in ("Playbook checklist of the review The code follows 2 of 4 points of the playbook, and 1 need no code.", "Look at the others:",
+                     "domain-review-1 Can any path go around a rule that must always hold? Open An import writes the state directly."):
+            check(part in page, f"the Gate 3 {where} lacks {part!r}: {page[:3500]}")
+        check("is not complete" not in page and "domain-1" not in page, f"the Gate 3 {where} shows more than what a person has to look at")
     _, page = decide(run, "gate3", {"outcome": "Merged", "comment": ""})
     check("Thank you" in page, "no confirmation page")
     wait_for(run, "waiting: Gate 4")
@@ -519,6 +525,9 @@ def t_happy():
     for part in ("From requirement to test The requirements and criteria are from the approved specification", "AC-1 Test: TestCreditLimit.test_ac1_blocked Code: x_happy_path/models/sale_order.py: SaleOrder.action_confirm",
                  "Not covered: The email to the finance team", "AC-3 Test: TestCreditLimit.test_ac3_standard Code: not named by the review", "Not covered: A speed goal"):
         check(part in strip(report), f"the run report lacks {part!r}: {strip(report)[:4000]}")
+    for part in ("Playbook checklist of the review Whether the code follows each point", "domain-1 Which standard model is the business object already? Followed The module extends sale.order. x_happy_path/models/sale_order.py: SaleOrder",
+                 "Needs no code The new field starts empty.", "Open An import writes the state directly."):
+        check(part in strip(report), f"the run report lacks {part!r}: {strip(report)[:6000]}")
     check(f"As-built specification {spec_file} in the client's memory" in strip(report), f"the report does not say where the spec is: {strip(report)[:1200]}")
     # which code worked on the run, and how often the agent ran the checks in the build
     now = runner_version()
@@ -576,9 +585,14 @@ def t_requirements():
         msg, link = decision_link(run, "gate1")
         for word in ("Requirement", "glossary", "Playbook checklist"):
             check(word not in strip(mail_html(msg)) + strip(http("GET", link)[1]), f"Gate 1 speaks of a {word} that the runner said nothing about")
+        decide(run, "gate1", {"decision": "Approve", "comment": ""})
+        wait_for(run, "waiting: Gate 3")
+        msg, link = decision_link(run, "gate3")
+        check("Playbook checklist" not in strip(mail_html(msg)) + strip(http("GET", link)[1]), "Gate 3 speaks of a checklist that the runner said nothing about")
         close(run)
         report = strip(attachment_text(mail_waiting(run, "closed"), f"{run} run report.html"))
         check("Gate 2: automated checks" in report and "equirement" not in report, f"the report speaks of requirements: {report[:3000]}")
+        check("Playbook checklist" not in report, "the report speaks of a checklist that the runner said nothing about")
 
     def wrong():
         run = start("sim-pass", "Mistakes [wrong-list]")
@@ -597,7 +611,21 @@ def t_requirements():
             check(part in report, f"the report lacks {part!r}: {report[:3000]}")
         check("From requirement to test" not in report, "tests and code are shown, but there was no review")
 
-    for scenario in (without, wrong):
+    def gaps():
+        run = start("sim-pass", "Gaps [review-gaps]")
+        wait_for(run, "waiting: Gate 1")
+        decide(run, "gate1", {"decision": "Approve", "comment": ""})
+        wait_for(run, "waiting: Gate 3")
+        msg, link = decision_link(run, "gate3")
+        for page in (strip(mail_html(msg)), strip(http("GET", link)[1])):
+            for part in ("The checklist of the review is not complete.", 'domain-1 says "followed" but names no place in the module that exists', "domain-2 has no answer: Who may see",
+                         "The code follows 1 of 4 points", "Look at the others:", "No answer no reason was given"):
+                check(part in page, f"Gate 3 lacks {part!r}: {page[:2500]}")
+        close(run)
+        report = strip(attachment_text(mail_waiting(run, "closed"), f"{run} run report.html"))
+        check("Not complete: domain-1 says" in report, f"the report does not say what is missing: {report[:4000]}")
+
+    for scenario in (without, wrong, gaps):
         scenario()
 
 

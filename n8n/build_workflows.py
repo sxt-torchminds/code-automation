@@ -1399,7 +1399,8 @@ if (inp.kind === 'start') {
     const build = doneOf('build');
     next = toGate('gate3', { stage: st, summary: b.summary, pr_url: b.pull_request?.url ?? '', branch: b.branch ?? build?.branch ?? '',
       checks: b.checks ?? build?.checks ?? {}, source: run.mode === 'live' || run.mode === 'sim-github' ? 'github' : 'page',
-      oca_dependencies: b.details?.oca_dependencies ?? build?.details?.oca_dependencies ?? [], license_warnings: b.details?.license_warnings ?? [] });
+      oca_dependencies: b.details?.oca_dependencies ?? build?.details?.oca_dependencies ?? [], license_warnings: b.details?.license_warnings ?? [],
+      playbook: b.details?.playbook ?? [], playbook_problems: b.details?.playbook_problems ?? [] });
   } else if (st === 'retro') {
     const candidates = b.memory_candidates ?? [];
     next = candidates.length ? toGate('gate5', { stage: st, summary: b.summary, candidates, spec: !!asBuiltOf(decisions, results) })
@@ -1632,13 +1633,24 @@ if (gate === 'questions') {
     document: { kind: 'TS draft', version } };
 } else if (gate === 'gate3') {
   const viaGitHub = ctx.source === 'github';
+  // The review's answers to the playbook checklist (the runner's checklist.py, reviewed()): how many points the code follows, and each one that is
+  // open or has no answer. Nothing for a review from before there was one.
+  const points = ctx.playbook ?? [], pointProblems = ctx.playbook_problems ?? [];
+  const count = (result) => points.filter((p) => p.result === result).length, toLookAt = points.filter((p) => !['followed', 'no_code'].includes(p.result));
+  const pointHtml = !points.length && !pointProblems.length ? '' : `<div style="font-weight:600;margin:16px 0 8px">Playbook checklist of the review</div>`
+    + (pointProblems.length ? callout(`<strong>The checklist of the review is not complete.</strong> The agent could not correct it, so look at these points in the code before you decide:`
+        + `<ul style="margin:8px 0 0;padding-left:20px">${pointProblems.map((p) => `<li>${esc(p)}</li>`).join('')}</ul>`, C.warn, C.warn_soft) : '')
+    + (points.length ? `<div style="margin:0 0 8px">The code follows ${count('followed')} of ${points.length} points of the playbook, and ${count('no_code')} need no code. The pull request shows every answer with its place in the code.`
+        + (toLookAt.length ? ' Look at the others:' : '') + '</div>' : '')
+    + (toLookAt.length ? dataTable(['Point', 'What to follow', 'Result', 'What the review says'], toLookAt.map((p) => [`<strong>${esc(p.id)}</strong>`, esc(p.text),
+        badge(p.result === 'open' ? 'Open' : 'No answer', C.warn, C.warn_soft), esc(p.note || 'no reason was given')])) : '');
   page = { kicker: 'Gate 3 · pull request', title: viaGitHub ? 'The pull request is ready for peer review' : 'Review and merge the pull request',
     intro: viaGitHub
       ? 'A developer other than the requester reviews the pull request in GitHub: <strong>Approve</strong> in a review, then merge (or request changes, or close it there). A merge without an approving review, or with commits added after the checks, is reported to the admins. The run continues by itself when GitHub reports it, at the latest within about 10 minutes. To continue at once, press <strong>Check GitHub now</strong>: it reads the pull request on GitHub, and only what GitHub confirms is recorded.'
       : 'Review the change, then record what happened: merged, changes requested, or closed.',
     content_html: callout(md(ctx.summary), C.accent, C.accent_soft)
       + factsTable([['Pull request', prLink], ['Branch', `<code>${esc(ctx.branch)}</code>`]])
-      + `<div style="font-weight:600;margin:16px 0 8px">Gate 2: automated checks</div>` + checksTable(ctx.checks)
+      + `<div style="font-weight:600;margin:16px 0 8px">Gate 2: automated checks</div>` + checksTable(ctx.checks) + pointHtml
       + ((ctx.oca_dependencies ?? []).length ? `<div style="font-weight:600;margin:16px 0 8px">OCA dependencies</div>`
         + `<div style="margin:0 0 8px;font-size:14px">Production must have these OCA modules installed, from the same commits, before this change is installed.</div>`
         + dataTable(['Module', 'Repository', 'Commit', 'Licence'], ctx.oca_dependencies.map((d) => [`<code>${esc(d.module)}</code>${d.direct ? '' : ' <span style="font-size:12px">(needed by another)</span>'}`,
@@ -1831,6 +1843,13 @@ if (finishing) {
     : planned.length ? `<h2>Requirements and acceptance criteria</h2><p>From the last specification draft. The run ended before the review, so tests and code are not listed.</p>`
       + docTable(['Requirement', 'What it asks for', 'Acceptance criteria', 'Not covered, and why'], planned.map((r) => [esc(r.id), esc(r.text), esc((r.criteria ?? []).join(', ')) || '<b>None</b>',
         esc(r.reason || ((r.criteria ?? []).length ? '' : 'no reason was given'))])) : '';
+  // The review's answers to the playbook checklist, every point with its place in the code.
+  const reviewed = review?.details?.playbook ?? [], reviewGaps = review?.details?.playbook_problems ?? [];
+  const reviewedAs = { followed: 'Followed', no_code: 'Needs no code', open: '<b>Open</b>', missing: '<b>No answer</b>' };
+  const reviewedHtml = !reviewed.length && !reviewGaps.length ? '' : `<h2>Playbook checklist of the review</h2><p>Whether the code follows each point of the playbook, as the AI review answered. The runner checked that the code it names exists.</p>`
+    + (reviewGaps.length ? `<p><b>Not complete:</b></p><ul>${reviewGaps.map((p) => `<li>${esc(p)}</li>`).join('')}</ul>` : '')
+    + (reviewed.length ? docTable(['Point', 'What to follow', 'Result', 'Answer and code'], reviewed.map((p) => [esc(p.id), esc(p.text), reviewedAs[p.result] ?? esc(p.result),
+        (esc(p.note) || '-') + ((p.code ?? []).length ? `<br>${codes(p.code, '')}` : '')])) : '');
   // For whoever installs the change: the runner's facts about the merged module, and the release notes. In one place, near the top.
   const toDeploy = retroB?.details?.deployment ?? '', releaseNotes = retroB?.details?.release_notes ?? '';
   const deployHtml = !toDeploy && !releaseNotes ? '' : `<h2>Deployment and release notes</h2>`
@@ -1839,7 +1858,7 @@ if (finishing) {
   const docBody = `<h2>Summary</h2><p>${esc(j.reason || 'Done.')}</p>` + deployHtml
     + `<h2>What changed</h2>` + (files.length ? `<ul>${files.map((f) => `<li>${MD_DOC.code(esc(f))}</li>`).join('')}</ul>` : '<p>No code was changed.</p>')
     + (checks.length ? `<h3>Gate 2: automated checks</h3>` + docTable(['Check', 'Result', 'Details'], checks.map(([k, c]) => [esc(k.replace(/_/g, ' ')), c.ok ? 'Passed' : '<b>Failed</b>', esc(c.summary)])) : '')
-    + traceHtml + ocaHtml + licenceHtml
+    + traceHtml + reviewedHtml + ocaHtml + licenceHtml
     + `<h2>Decisions</h2>` + (entries.length ? docTable(['Gate', 'Decision', 'When', 'By', 'Comment'], entries.map((e) => [esc(GATE_NAMES[e.gate] ?? e.gate), esc(cap(e.label)), esc(when(e.at)), esc(e.by), esc(String(e.comment).slice(0, 1500))])) : '<p>None.</p>')
     + `<h2>Time and agent cost</h2>` + (figures.length ? docTable(['Stage', 'Model', 'Attempts', 'Agent time', 'Cost'], [...stageRows, stageTotal]) : '<p>No stage ran.</p>')
     + (run.mode !== 'live' ? '<p style="color:#6b7280;font-size:9pt">Test run: sample results and sample cost figures, nothing was charged.</p>' : '')

@@ -25,6 +25,18 @@ commit; the runner does.
 Your summary is shown to the approver and opens the pull request description: say what you found and
 changed, in plain words. Do not mention committing, pushing or the pull request; the runner adds those facts.
 
+Each point under "Settle in the design" and each question under "Review" in rules/domain.md and the category's guide has a number, such as
+(domain-1), (report-3) or (report-review-1). Return **playbook**, with one entry for every number of both files. The approved spec's table "Playbook
+checklist" says what was decided about the points of the design; here you say what the code does. The runner checks that none is missing.
+   - `id`: the number (report-3)
+   - `result`: "followed" when the code does what the point and the approved spec ask; "no_code" when there is nothing to build for it: standard
+     Odoo does it already, or the point has no meaning for this work; "open" when the code does not follow it, or you cannot tell
+   - `note`: one or two short sentences on what you saw in the code, not what the spec promises. No code: why. Open: what is missing, and what a person has to
+     decide. A question about something that must not happen is "followed" when it does not: say what prevents it
+   - `places`: for "followed", the one to three places in the module that show it, written as in `code` below. A test is not a place
+Look at the code for each answer. Repair what is not followed when that is a small, safe change; then it is "followed". Otherwise it is "open" and also in
+your report. The approver sees every open point, so an honest "open" is better than a wrong "followed".
+
 Return status "done" with report: a Markdown list of findings, each marked fixed or left open with the reason.
 The report becomes part of the pull request description.
 
