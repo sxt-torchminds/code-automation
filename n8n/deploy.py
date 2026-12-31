@@ -18,7 +18,8 @@ Safe to run again at any time (idempotent):
     waiting in it (a waiting run would resume into the new version); --force overrides that.
 
 Needs: an n8n API key in secrets/n8n_api_key (n8n: Settings > n8n API > Create an API key), and docker
-access to the n8n container (for the n8n CLI). Standard library only.
+access to the n8n container (for the n8n CLI). The key of a Member is enough when that user can edit the CA workflows:
+what the API allows only owners and admins (listing credentials), the CLI does. Standard library only.
 """
 import argparse
 import json
@@ -102,6 +103,21 @@ def docker(container, args, stdin=None):
 def put_file(container, path, content):
     docker(container, ["sh", "-c", f"umask 077 && mkdir -p {os.path.dirname(path)} && cat > {path}"],
            stdin=content.encode("utf-8"))
+
+
+# The n8n API lists credentials only for the key of an owner or admin (scope credential:list), so the n8n CLI does it.
+# Its export holds the encrypted values: it stays in the container, only IDs and names come out, and it is deleted.
+LIST_CREDENTIALS = r"""
+umask 077; d=$(mktemp -d) || exit 1; trap 'rm -rf "$d"' EXIT
+n8n export:credentials --all --output="$d/c.json" >"$d/log" 2>&1; r=$?
+if [ $r -ne 0 ]; then grep -q "No credentials found" "$d/log" && { echo "[]"; exit 0; }; tail -c 800 "$d/log" >&2; exit $r; fi
+node -e 'const c = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); console.log(JSON.stringify(c.map(({ id, name }) => ({ id, name }))))' "$d/c.json"
+"""
+
+
+def list_credentials(container):
+    """{id: name} of every credential in this n8n."""
+    return {c["id"]: c["name"] for c in json.loads(docker(container, ["sh", "-c", LIST_CREDENTIALS]))}
 
 
 # ---------------------------------------------------------------- steps
@@ -198,9 +214,9 @@ def clients(api, ids, check):
     return new
 
 
-def credentials(api, container, target, check):
+def credentials(container, target, check):
     print("Credentials")
-    have = {c["id"]: c for c in api.all("/credentials")}
+    have = list_credentials(container)
     # (credential, secrets/ file with its value, create that file with a random value if missing)
     wanted = [(B.CODE_RUNNER, None, False), (B.GATE_MAIL, None, False), (B.GATE_DECISION, None, False),
               (B.CA_API, "ca_api_token", True), (B.CA_ADMIN, "ca_admin_token", True), (B.N8N_API, "n8n_api_key", False)]
@@ -318,7 +334,7 @@ def main():
         ids = {t["name"]: t["id"] for t in api.all("/data-tables") if t["name"] in B.TABLES}
     settings(api, ids, a.check, a.url)
     client_rows = clients(api, ids, a.check)
-    credentials(api, a.container, a.target, a.check)
+    credentials(a.container, a.target, a.check)
     workflows(api, a.container, a.target, a.check, a.force, a.layout, client_rows)
     print("Done." if not a.check else "Check finished; nothing was changed.")
 
