@@ -292,6 +292,9 @@ left out.
 - **When the reviewer's fixes are not kept** (they broke Gate 2), the checklist says so, and code that is gone is taken out of it.
 - **What it does not prove:** that the code at that place does what the point asks. The developer who reviews the pull request judges that.
 
+**What a person must check.** The review also returns what the automatic checks cannot show (`details.person_checks`): an email in a real mailbox, a printed PDF, the
+buttons as each role sees them, the other system, a trial with real files. Gate 4 lists it above the answer, so that it is tested before somebody records Released.
+
 **From requirement to test** (`traceability.py`). Every change can be followed from a requirement of the customer's document to the criteria, tests and
 code that answer it.
 

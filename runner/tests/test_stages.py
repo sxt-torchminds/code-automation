@@ -108,7 +108,8 @@ def reply(answer, cost=0.5, **extra):
                 x["places"] = ["models/none.py: Nothing"]
             if x["id"] == "domain-review-1" and mode == "points-open":
                 x.update(result="open", note="The message says customer, the label says partner.", places=[])
-        answer = {**answer, "playbook": given}
+        answer = {**answer, "playbook": given, **({} if mode == "points-none" else {"person_checks": [] if mode == "points-open" else
+                  ["Print the order and compare it with the sample.", " Print the  order and compare it with the sample. ", "", "Read the email in a real mailbox."]})}
     if stage == "analyse" and "playbook" in props:
         answer = {**answer, "playbook": points("The playbook checklist (the field playbook)" in argv[1])}
     session = resumed or f"sess-{stage}-{len(open(os.path.join(here, 'calls.jsonl')).readlines())}"
@@ -2132,6 +2133,20 @@ class Stages(unittest.TestCase):
             r, n, body = review(5, "points-none")
             self.assertEqual((n, r["details"]["playbook"]), (2, []))
             self.assertIn("no playbook checklist", body)
+
+    def test_9u_what_a_person_must_check(self):
+        """The review says what only a person can test, for Gate 4. No list (an old reviewer) is not the same as an empty one."""
+        self.assertIn("person_checks", stages.SCHEMAS["review"]["required"])
+        for number, (mode, want) in enumerate((("done", ["Print the order and compare it with the sample.", "Read the email in a real mailbox."]),
+                                               ("points-open", []), ("points-none", None))):
+            with self.subTest(mode=mode), self.without_checks():
+                run = f"R-20261231-062{number}"
+                self.prepared(run)
+                scenario(review=mode)
+                self.assertEqual(self.run_stage(request(run, "build"))["status"], "done")
+                r = self.run_stage(request(run, "review"))
+                self.assertEqual(r["status"], "done", r.get("error"))
+                self.assertEqual(r["details"].get("person_checks"), want)
 
     def test_9t_the_checklist_when_the_fixes_are_not_kept(self):
         """The reviewer's fixes broke Gate 2 and are gone: its answers may be about code that is not there, and Gate 3 says so."""

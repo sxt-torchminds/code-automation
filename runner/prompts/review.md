@@ -40,6 +40,12 @@ your report. The approver sees every open point, so an honest "open" is better t
 Return status "done" with report: a Markdown list of findings, each marked fixed or left open with the reason.
 The report becomes part of the pull request description.
 
+Also return person_checks: what the automatic checks cannot show and a person has to test before the release, such as an email in a real mailbox, a
+printed PDF next to its sample, the buttons as each role sees them, the other system's real answers, or a trial with the client's real files. The
+category's guide names such things, and so do the requirements in the approved spec that are checked in another way than by a test. One short sentence
+each, which says what to do and what must be seen, in words that a person who does not read code understands. Only what this change touches; an empty
+list when nothing is left. The person who records the test result at Gate 4 sees this list, so give it also when your report names the same things.
+
 Also return code: for every AC-n of the spec, the one to three places that make it work, as `path in the module: Class.method`,
 `path: field name` or `path: XML ID` (`models/sale_order.py: SaleOrder.action_confirm`). The runner puts them next to the requirement and
 its tests in the pull request, and leaves out a file or a name it cannot find. Leave out a criterion that needed no code.
