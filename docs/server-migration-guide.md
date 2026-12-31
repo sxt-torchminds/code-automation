@@ -1,11 +1,11 @@
 # Moving code-automation to the server (Lenovo mini PC)
 
-Written 2026-12-29, Phase 1 added 2026-12-30. Status: **Phase 1 done except its live run; the server has not been touched.** The migration waits until all tests are finished and the user
-says to start.
+Written 2026-12-29, Phase 1 added 2026-12-30, server state added 2026-12-31. Status: **a teammate has set up the server; both stacks run and one
+live run finished there.** Two things still have to be fixed and some checked: see [State on 2026-12-31](#state-on-2026-12-31).
 
 This guide holds no password, token or key. Never write one into it.
 
-> **Rule 1: analyse first, every time.** What is written here was true on 2026-12-29. Before anything is changed, do
+> **Rule 1: analyse first, every time.** What is written here was true on the date it names. Before anything is changed, do
 > Phase 0 again on the repository, the laptop and the server, and compare. Where reality differs, reality counts:
 > update this guide first, then migrate.
 >
@@ -15,6 +15,7 @@ This guide holds no password, token or key. Never write one into it.
 
 - [Overview](#overview)
 - [Files and folders on the server](#files-and-folders-on-the-server)
+- [State on 2026-12-31](#state-on-2026-12-31)
 - [What was found on 2026-12-29](#what-was-found-on-2026-12-29)
 - [Decisions the user has to make](#decisions-the-user-has-to-make)
 - [Phase 0: analyse everything again](#phase-0-analyse-everything-again)
@@ -110,6 +111,47 @@ C:\Users\Torchminds\
 
 **Why under `C:\Users\Torchminds`:** n8n is there already, so nothing has to move, and Windows lets only this user and administrators
 read it. Do not put these folders in Documents, Desktop or OneDrive: a sync would copy the secrets to the cloud.
+
+## State on 2026-12-31
+
+Seen on the server between 10:24 and 10:30, only by reading, while a live run was building. This replaces the tables of 2026-12-29 below
+where they differ; those stay as the record of the state before the setup.
+
+| Phase | State | Seen |
+|---|---|---|
+| 2: release | Not done | No new tag. The server runs commit `4ed27cc`, which is GitHub's `main`; `FRAMEWORK_VERSION=4ed27cc` |
+| 3: mini PC | Done | Git, Python 3.13.17, `.wslconfig` with 24 GB (Docker has 23.5 GiB). Windows Update's active hours not looked at |
+| 4: n8n | Done, except the new tunnel token | The compose file of Phase 4, n8n 3.7.4, cloudflared 2026.12.2, volume `n8n-docker_n8n_data`, network `code-runner` (internal), the same encryption key as before. The public address answers |
+| 5: runner | Done | All six services up; n8n reaches the runner; `git status` clean. The server's own GitHub App is on selected repositories, with the right webhook address. The self-test was not run again |
+| 6: workflows | Done, except the API key's rights | The six workflows are published and equal to the repository, apart from the client list in the intake form, which is meant to differ. The old six are archived. Tables and settings are complete; the only client is `test-client` |
+| 7: tests | Partly done | A free run (`sim-pass`) and a live run (USD 4.81, 25 agent minutes) passed all five gates; the merge of the live run was seen on GitHub. A second live run was building. The PC restart is not tested |
+| 8: real use | Not started | No real client. The daily backup is already set up |
+
+### To fix
+
+- [ ] **New tunnel token.** The token in `.env` is still the one from the old compose file. Replace it in Cloudflare, put the new one in
+  `n8n-docker\.env`, and run `docker compose up -d`. The public address is offline for a moment, so not while someone answers a gate
+- [ ] **n8n API key.** `GET /credentials` answers 403 for the key in `secrets\n8n_api_key`, so `deploy.py` stops at the credentials, before
+  the workflows. Give the key the credential rights, or make a new one as the owner. The n8n credential *n8n API* holds this key too: change
+  both. Then `deploy.py --check` must run to its last line
+
+### To check or decide
+
+- [ ] **PC restart** (Phase 7, step 3). Windows last started on 2026-12-28, before the setup. Docker Desktop starts at sign-in and there is no
+  automatic sign-in, so n8n stays offline until someone signs in
+- [ ] **Backup at 03:00.** It stops n8n for about 35 seconds at the minute in which CA – scheduler starts the OCA update on Mondays, so that
+  update could be missed (not observed, only possible). Another time, such as 03:30, avoids it
+- [ ] **A copy of the backups on another machine.** Only the ones on the server's own disk were seen
+- [ ] **Admins.** `admin_emails` has two addresses, one on `tomobot.com`; `email_domains` has only `torchminds.com`. Admin emails go to both, so
+  both must be real mailboxes. An address on `tomobot.com` cannot be typed as *Your company email* on a form
+- [ ] **The GitHub repository is public.** Decide whether it should be. When it is private, the server needs a GitHub sign-in to fetch
+- [ ] **A tag** for the version that runs, and the same tag in `FRAMEWORK_VERSION`
+- [ ] **Old copies** in `Downloads` on the server (`code-automation`, `code-automation.zip`, `create-github-app.html`): delete them when nobody needs them
+
+### Not seen
+
+The credentials in n8n (the API key may not list them), Cloudflare's settings (Access, Rocket Loader) and the mailboxes. The finished runs
+suggest that the credentials and the mail server work.
 
 ## What was found on 2026-12-29
 
@@ -563,7 +605,11 @@ back up, `git fetch --tags`, `git checkout <tag>`, set `FRAMEWORK_VERSION`, `doc
 
 **A new version of n8n:** first Phase 1 with that version, then a backup, then change the image.
 
-**Backup of n8n**, in `C:\Users\Torchminds\n8n-docker`, with n8n stopped for a moment so the database is complete:
+**The daily backup** (seen on 2026-12-31): the Windows task *n8n daily backup* runs `C:\Users\Torchminds\backups\backup_n8n.py` at 03:00. It waits
+up to one hour until no workflow and no AI step is running, stops n8n for about 35 seconds, copies the volume to `backups\n8n\n8n-data-<date>.tgz`,
+checks the database in the file and keeps the newest 30. The result is in `backups\n8n\backup-log.txt`; look at it now and then.
+
+**Backup of n8n by hand**, in `C:\Users\Torchminds\n8n-docker`, with n8n stopped for a moment so the database is complete:
 
 ```powershell
 docker compose stop n8n
@@ -576,7 +622,7 @@ The secrets of both stacks belong in the password manager. The runner's volumes 
 
 ## What was tested and what was not
 
-**Nothing has been done on the server.** The workflows and `deploy.py` (laptop build) passed on n8n 3.7.4 on the laptop on 2026-12-30.
+**On the server**, see [State on 2026-12-31](#state-on-2026-12-31). The workflows and `deploy.py` (laptop build) passed on n8n 3.7.4 on the laptop on 2026-12-30.
 
 Tried on the laptop on 2026-12-29, with made-up data, throwaway names and n8n's 2.48.4 image:
 
@@ -590,5 +636,5 @@ Tried on the laptop on 2026-12-29, with made-up data, throwaway names and n8n's 
 | The test request of Phase 7 | Built correctly, but not sent |
 | n8n reaches the runner over `code-runner` | Works on the laptop's main stack |
 
-Not tried: everything on GitHub, Cloudflare and the mail server, the `.wslconfig` change, and `deploy.py --target server` against a
-real n8n.
+Not tried on the laptop: everything on GitHub, Cloudflare and the mail server, the `.wslconfig` change, and `deploy.py --target server` against a
+real n8n. The server's setup has since used them; the open points are in the state of 2026-12-31.
