@@ -28,6 +28,7 @@ This guide holds no password, token or key. Never write one into it.
 - [Phase 7: test on the server](#phase-7-test-on-the-server)
 - [Phase 8: start real use](#phase-8-start-real-use)
 - [Going back](#going-back)
+- [Add the map of a client's system](#add-the-map-of-a-clients-system)
 - [Later updates and backups](#later-updates-and-backups)
 - [What was tested and what was not](#what-was-tested-and-what-was-not)
 
@@ -78,6 +79,7 @@ C:\Users\Torchminds\
 │  │  ├─ ca_admin_token               made by deploy.py
 │  │  ├─ github-app\                  the server's own app: app.json, private-key.pem, webhook-secret
 │  │  └─ odoo-enterprise\             empty, or token (only for Enterprise clients)
+│  ├─ system-maps\<client>\         CLIENT DATA, never in Git: copied by hand (system-maps\README.md); optional
 │  └─ runner\  n8n\  adapters\  playbooks\  egress\  scripts\ ...     from Git, never edited here
 │
 └─ backups\                           SECRET: holds client data and keys
@@ -99,7 +101,7 @@ C:\Users\Torchminds\
 
 **Rules**
 
-1. **Change nothing inside `code-automation` by hand** except `.env` and `secrets\`. Every other change is made on the laptop, tested,
+1. **Change nothing inside `code-automation` by hand** except `.env`, `secrets\` and `system-maps\`. Every other change is made on the laptop, tested,
    tagged, and fetched. `git status` on the server must always be clean.
 2. **A secret is only in `.env` of `n8n-docker`, in `secrets\`, and in the password manager.** Not in a compose file, on the desktop,
    in Downloads or in a chat.
@@ -597,6 +599,58 @@ The test suites are for the laptop only (they need Mailpit).
 | After real use has begun | Stop new runs first. Going back to the backup of Phase 4 loses every run since then |
 
 Never start n8n with an older version than the one that last used the database.
+
+## Add the map of a client's system
+
+Written and tested on the laptop on 2026-12-31. **Not done on the server.** A map tells the agent which modules a client really runs and what they
+override (`system-maps\README.md`). It needs the version of the framework that can read maps, and a restart of the runner.
+
+The branch is `system-map-2026-12-31`: `main` up to commit `63cf14c`, plus the map. It does not hold pull request 8 (the review answers the playbook
+checklist), which was merged into GitHub's `main` before it was tested together with the map. Use `main` again as soon as both are in it.
+
+**Before you start:** no run is at work, and nothing is being built. The runner restarts in step 3, and that interrupts a stage. In
+`C:\Users\Torchminds\code-automation`:
+
+```powershell
+docker compose exec runner curl -s http://localhost:8000/health
+```
+
+It must say `"running": 0, "queued": 0`. Write down the version in `.env` (`FRAMEWORK_VERSION`): it is the way back.
+
+1. Fetch the version. `git status` must be clean first:
+
+   ```powershell
+   git status
+   git fetch origin
+   git checkout --detach origin/system-map-2026-12-31
+   git log -1 --oneline
+   ```
+
+2. Copy the map. Unzip the package somewhere else, then copy **the content** of the folder that holds `odoo-map` to `system-maps\<client>\`, where
+   `<client>` is the client's key in n8n. This file must exist afterwards: `system-maps\<client>\odoo-map\odoo-index.json`. `git status` stays clean.
+3. In `.env`, set `FRAMEWORK_VERSION` to the short commit that step 1 showed. Then, without `docker-compose.local.yml`:
+
+   ```powershell
+   docker compose up -d --build
+   docker compose ps
+   docker compose exec runner python3 /runner/app.py selftest
+   ```
+
+   Every part says `"ok": true`, and `system_maps` names the client, its release and the number of modules.
+4. Ask the map something. This costs nothing:
+
+   ```powershell
+   docker compose exec runner python3 /runner/adapters/odoo/odoo_index.py method sale.order action_confirm --release-dir /system-maps/<client>/odoo-map
+   ```
+
+**Do not follow the package's own steps** (a folder `odoo-map` next to the compose file, `setup_odoo_map.py --make-key`). They tell every client's runs
+about this client, and the key they make cannot work: the runner has no SSH, and only HTTPS gets out.
+
+- **n8n:** nothing to deploy. The workflows of this version are the same as those of `4ed27cc`.
+- **When a run uses it:** only when a client with exactly this key, and with the Odoo version of the map, is added in n8n. Until then the map lies there
+  unused, and every other client's runs are as before.
+- **Way back:** `git checkout --detach <old commit>`, the old `FRAMEWORK_VERSION` in `.env`, `docker compose up -d`. The old images are still there under
+  their version. To stop using only the map, take its folder away; no restart is needed.
 
 ## Later updates and backups
 
