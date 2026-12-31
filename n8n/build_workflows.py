@@ -1451,6 +1451,7 @@ if (inp.kind === 'start') {
         else if (a.merge_check) ev('merge verified', { gate: g, stage: 'review', outcome: 'ok', actor: a.actor ?? '',
           detail: `Approved by ${a.merge_check.approved_by.join(', ')}; merged commit ${String(a.merge_check.commit).slice(0, 12)} is the one Gate 2 checked.` });
         next = run.gate4_enabled ? toGate('gate4', { stage: 'review', pr_url: inp.ctx.pr_url, merge_check: a.merge_check ?? null,
+          person_checks: doneOf('review')?.details?.person_checks ?? null,
           summary: 'Merged; waiting for UAT and release sign-off.' }) : toStage('retro', 'Gate 3 merged');
       }
       else if (a.outcome === 'Changes requested') next = toStage('build', 'Gate 3 changes requested');
@@ -1663,9 +1664,15 @@ if (gate === 'questions') {
     submit: viaGitHub ? 'Check GitHub now' : 'Record the outcome', button: viaGitHub ? 'Check GitHub now' : 'Record the outcome' };
   primary = !viaGitHub;
 } else if (gate === 'gate4') {
+  // What the review leaves for a person to test. null: a review from before there was such a list, so the page says nothing about it.
+  const toTest = ctx.person_checks;
+  const testHtml = !toTest ? '' : `<div style="font-weight:600;margin:16px 0 8px">A person must check</div>`
+    + (toTest.length ? `<div style="margin:0 0 8px">The automatic checks cannot show these. Test them before you record Released:</div>`
+        + `<ul style="margin:0 0 16px;padding-left:20px">${toTest.map((x) => `<li style="margin:0 0 6px">${esc(x)}</li>`).join('')}</ul>`
+      : `<div style="margin:0 0 16px">The review names nothing beyond the usual UAT.</div>`);
   page = { kicker: 'Gate 4 · release', title: 'Record the UAT result and the release',
     intro: 'The pull request is merged. Once the client has tested it (UAT), record the result: released to production, or UAT failed with what must change.',
-    content_html: (ctx.merge_check && !ctx.merge_check.ok ? mergeProblems(ctx.merge_check) : '')
+    content_html: (ctx.merge_check && !ctx.merge_check.ok ? mergeProblems(ctx.merge_check) : '') + testHtml
       + factsTable([['Pull request', prLink],
         ...(ctx.merge_check?.approved_by?.length ? [['Approved by', esc(ctx.merge_check.approved_by.join(', '))]] : []),
         ...(ctx.merge_check?.commit ? [['Merged commit', `<code>${esc(ctx.merge_check.commit.slice(0, 12))}</code>`]] : [])]),

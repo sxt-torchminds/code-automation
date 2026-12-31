@@ -461,6 +461,10 @@ def t_happy():
     _, page = decide(run, "gate3", {"outcome": "Merged", "comment": ""})
     check("Thank you" in page, "no confirmation page")
     wait_for(run, "waiting: Gate 4")
+    msg, link = decision_link(run, "gate4")
+    for where, page in (("email", strip(mail_html(msg))), ("page", strip(http("GET", link)[1]))):
+        for part in ("A person must check The automatic checks cannot show these.", "only the manager sees the button", "Print the order as a PDF and compare it with the client"):
+            check(part in page, f"the Gate 4 {where} lacks {part!r}: {page[:2500]}")
     decide(run, "gate4", {"outcome": "Released", "defects": "0", "comment": ""})
     wait_for(run, "waiting: Gate 5")
     msg, link = decision_link(run, "gate5")

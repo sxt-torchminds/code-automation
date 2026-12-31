@@ -45,7 +45,7 @@ move to a supported version.
 6. **Review:** a second agent reviews the change and opens a pull request, with a table from every requirement to its criteria, tests and code.
    When the module's licence may not fit one of its dependencies (LGPL-3 on an AGPL-3 OCA module), Gate 1, the pull request, Gate 3 and the report say so; a person decides.
 7. **Gate 3 (human, in GitHub):** a developer other than the submitter approves the pull request in a GitHub review and merges it; GitHub tells n8n. A merge without an approval, or of another commit than Gate 2 checked, is reported to the admins at once.
-8. **Gate 4 (human):** the submitter records the UAT result and the release (can be switched off).
+8. **Gate 4 (human):** the submitter records the UAT result and the release (can be switched off). The page lists what a person must check.
 9. **Retro:** as-built TS, release notes and proposed lessons. The runner adds what a deployment needs: version, install or upgrade, new Python packages, new user groups.
 10. **Gate 5 (human):** the submitter keeps, edits or rejects each lesson and can add one; these go to the client's memory repo. Lessons are
     filed per client or per project: no client's run ever reads another client's memory.

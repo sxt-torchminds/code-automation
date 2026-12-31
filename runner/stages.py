@@ -177,6 +177,7 @@ DENIED = ["Read(//run/**)", "Read(//proc/**)", "Read(//etc/**)", "Read(//home/**
           "Read(//var/**)", "Read(//root/**)", "Edit(./repo/.git/**)", "Write(./repo/.git/**)", "WebFetch", "WebSearch",
           "Task", "NotebookEdit"]
 
+MAX_PERSON_CHECKS = 20             # what the review leaves for a person to test, shown at Gate 4
 QUESTIONS = {"type": "array", "items": {"type": "string", "maxLength": 2000}, "maxItems": 30}
 SCHEMAS = {
     "analyse": {"type": "object", "additionalProperties": False, "required": ["status", "summary"], "properties": {
@@ -206,9 +207,10 @@ SCHEMAS = {
         "explained": {"type": "array", "maxItems": 50, "items": {
             "type": "object", "required": ["id", "reason"], "properties": {
                 "id": {"type": "string"}, "reason": {"type": "string", "maxLength": 1000}}}}}},
-    "review": {"type": "object", "additionalProperties": False, "required": ["status", "summary", "report"],
+    "review": {"type": "object", "additionalProperties": False, "required": ["status", "summary", "report", "person_checks"],
                "properties": {"status": {"enum": ["done", "needs_input"]}, "summary": {"type": "string", "maxLength": 4000},
                               "questions": QUESTIONS, "report": {"type": "string"},
+                              "person_checks": {"type": "array", "maxItems": MAX_PERSON_CHECKS, "items": {"type": "string", "maxLength": 500}},
                               "code": {"type": "array", "maxItems": 100, "items": {"type": "object", "required": ["id", "places"], "properties": {
                                   "id": {"type": "string"}, "places": {"type": "array", "maxItems": 10, "items": {"type": "string"}}}}},
                               "playbook": {"type": "array", "maxItems": 200, "items": {"type": "object", "required": ["id", "result", "note"], "properties": {
@@ -1691,6 +1693,15 @@ Rules:
         return checklist.reviewed(answer.get("playbook"), f["points"]["domain"] + f["points"].get(r["category"], []),
                                   lambda named: traceability.existing(named, f["repo"], f["module"]))
 
+    def person_checks(answer):
+        """What the reviewer says only a person can check, for Gate 4: {"person_checks": [text]}. {} when it gave no list, which is not the same as
+        an empty one (nothing to check)."""
+        given = answer.get("person_checks")
+        if not isinstance(given, list):
+            return {}
+        texts = [" ".join(x.split())[:500] for x in given if isinstance(x, str)]
+        return {"person_checks": [x for x in dict.fromkeys(texts) if x][:MAX_PERSON_CHECKS]}
+
     def analyse(job):
         r = job["request"]
         inp = r.get("input") or {}
@@ -1878,7 +1889,7 @@ Rules:
         used = oca_details(f)                      # the retro names them for the deployment
         state(f["ws"], needs={"oca": used.get("oca_dependencies", []), "enterprise": used.get("enterprise_dependencies", [])})
         details = {**used, **({"traceability": f["traced"]} if f["traced"] else {}), **({"playbook": points} if points or unsettled else {}),
-                   **({"playbook_problems": unsettled} if unsettled else {})}
+                   **({"playbook_problems": unsettled} if unsettled else {}), **person_checks(answer)}
         done = {None: "", True: "The runner committed the reviewer's fixes. ",
                 False: "The reviewer's fixes broke Gate 2, so the runner did not keep them. "}[kept]
         return {"status": "done", "summary": f"{answer['summary']} {done}Pull request #{pr['number']} is open."[:4000],

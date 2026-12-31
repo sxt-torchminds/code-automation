@@ -152,6 +152,10 @@ def playbook(request):
     return checklist.read(given, checklist.numbered(PLAYBOOK, "domain")[1], True)
 
 
+PERSON_CHECKS = ["Open the order as a salesperson and as a manager: only the manager sees the button \"Override\".",
+                 "Print the order as a PDF and compare it with the client's sample."]
+
+
 def reviewed(request):
     """(rows, problems) of the review's answers to the same points and to one question of the review (checklist.py)."""
     project, module = request.get("project", ""), module_of(request)
@@ -376,6 +380,7 @@ def review(request, outcome, code_repo):
             "report": "## Review\n\n- Missing translation of the error message: fixed.\n- Unused import: removed.",
             "details": {"simulated": True, "findings_fixed": 2, "license_warnings": licence_warnings(request), **({"traceability": traced} if traced else {}),
                         **({"playbook": points} if points else {}), **({"playbook_problems": unsettled} if unsettled else {}),
+                        **({} if NO_LIST_MARK in request.get("project", "") else {"person_checks": PERSON_CHECKS}),
                         **({"oca_dependencies": oca_dependencies(request)} if oca_dependencies(request) else {})}}
 
 
