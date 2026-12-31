@@ -99,6 +99,16 @@ def points(told):
         ids.remove("domain-2")
     return [] if mode in ("points-none", "copied") else [{"id": i, "result": "answered", "note": "The specification says so, AC-7."} for i in ids]
 def reply(answer, cost=0.5, **extra):
+    if stage == "review" and "playbook" in props:
+        told = "The playbook checklist (the field playbook) of your review" in argv[1]
+        given = [] if mode == "points-none" else [{"id": i, "result": "followed", "note": "The check on the customer does it.", "places": ["models/res_partner.py: ResPartner.x_check_credit"]}
+                 for i in re.findall(r"^- \(([\w-]+-\d+)\) ", "".join(open(os.path.join("rules", n), encoding="utf-8").read() for n in sorted(os.listdir("rules"))), re.M)]
+        for x in given:
+            if x["id"] == "domain-1" and (mode == "points-bad" or mode == "points-fix" and not told):
+                x["places"] = ["models/none.py: Nothing"]
+            if x["id"] == "domain-review-1" and mode == "points-open":
+                x.update(result="open", note="The message says customer, the label says partner.", places=[])
+        answer = {**answer, "playbook": given}
     if stage == "analyse" and "playbook" in props:
         answer = {**answer, "playbook": points("The playbook checklist (the field playbook)" in argv[1])}
     session = resumed or f"sess-{stage}-{len(open(os.path.join(here, 'calls.jsonl')).readlines())}"
@@ -1769,17 +1779,17 @@ class Stages(unittest.TestCase):
         real = os.path.join(RUNNER, "playbooks")
         stages.PLAYBOOKS_DIR = real if os.path.isdir(real) else os.path.join(os.path.dirname(RUNNER), "playbooks")
         self.addCleanup(setattr, stages, "PLAYBOOKS_DIR", playbooks)
-        cases = (("R-20261220-0021", "20.0", "enhancement", {"enhancement.md"}, "security/ir.access.csv", "<tree> (Odoo 16"),
-                 ("R-20261220-0022", "16.0", "report", {"report.md"}, "security/ir.model.access.csv", "_commit_progress"),
-                 ("R-20261220-0025", "20.0", "form", {"form.md"}, "security/ir.access.csv", "<tree> (Odoo 16"),
-                 ("R-20261220-0026", "16.0", "form", {"form.md"}, "security/ir.model.access.csv", "_commit_progress"),
-                 ("R-20261220-0027", "20.0", "workflow", {"workflow.md"}, "security/ir.access.csv", "<tree> (Odoo 16"),
-                 ("R-20261220-0028", "16.0", "workflow", {"workflow.md"}, "security/ir.model.access.csv", "_commit_progress"),
-                 ("R-20261220-0081", "20.0", "interface", {"interface.md"}, "security/ir.access.csv", "<tree> (Odoo 16"),
-                 ("R-20261220-0082", "16.0", "interface", {"interface.md"}, "security/ir.model.access.csv", "_commit_progress"),
-                 ("R-20261220-0083", "20.0", "conversion", {"conversion.md"}, "security/ir.access.csv", "<tree> (Odoo 16"),
-                 ("R-20261220-0084", "16.0", "conversion", {"conversion.md"}, "security/ir.model.access.csv", "_commit_progress"),
-                 ("R-20261220-0023", "20.0", "auto", {"enhancement.md", "report.md", "form.md", "workflow.md", "interface.md", "conversion.md"}, "models.Constraint", "message_ids"))
+        cases = (("R-20261220-0921", "20.0", "enhancement", {"enhancement.md"}, "security/ir.access.csv", "<tree> (Odoo 16"),
+                 ("R-20261220-0922", "16.0", "report", {"report.md"}, "security/ir.model.access.csv", "_commit_progress"),
+                 ("R-20261220-0925", "20.0", "form", {"form.md"}, "security/ir.access.csv", "<tree> (Odoo 16"),
+                 ("R-20261220-0926", "16.0", "form", {"form.md"}, "security/ir.model.access.csv", "_commit_progress"),
+                 ("R-20261220-0927", "20.0", "workflow", {"workflow.md"}, "security/ir.access.csv", "<tree> (Odoo 16"),
+                 ("R-20261220-0928", "16.0", "workflow", {"workflow.md"}, "security/ir.model.access.csv", "_commit_progress"),
+                 ("R-20261220-0981", "20.0", "interface", {"interface.md"}, "security/ir.access.csv", "<tree> (Odoo 16"),
+                 ("R-20261220-0982", "16.0", "interface", {"interface.md"}, "security/ir.model.access.csv", "_commit_progress"),
+                 ("R-20261220-0983", "20.0", "conversion", {"conversion.md"}, "security/ir.access.csv", "<tree> (Odoo 16"),
+                 ("R-20261220-0984", "16.0", "conversion", {"conversion.md"}, "security/ir.model.access.csv", "_commit_progress"),
+                 ("R-20261220-0923", "20.0", "auto", {"enhancement.md", "report.md", "form.md", "workflow.md", "interface.md", "conversion.md"}, "models.Constraint", "message_ids"))
         for run, series, category, guides, has, has_not in cases:
             with self.subTest(series=series, category=category):
                 scenario(analyse="done")
@@ -1803,7 +1813,7 @@ class Stages(unittest.TestCase):
                 self.assertEqual([p for p in named if not os.path.exists(p)], [], "every example exists in this Odoo")
                 self.assertFalse([t for t in argv if t.startswith(("Edit(", "Write(")) and "rules" in t])
         # Gate 1 changed the category: the next stage gets that category's guide only
-        req = request("R-20261220-0023", "analyse", feedback=[{"gate": "gate1", "outcome": "Request changes", "comment": "x"}])
+        req = request("R-20261220-0923", "analyse", feedback=[{"gate": "gate1", "outcome": "Request changes", "comment": "x"}])
         req["category"] = "report"
         self.assertEqual(self.run_stage(req)["status"], "done")
         self.assertEqual(set(os.listdir(os.path.join(calls()[-1]["cwd"], "rules"))), {"common.md", "domain.md", "oca.md", "report.md"})
@@ -1812,7 +1822,7 @@ class Stages(unittest.TestCase):
         self.addCleanup(setattr, stages, "RULES_DIR", rules)
         before = len(calls())
         with self.assertRaisesRegex(app.StageError, "rebuild the runner image"):
-            self.run_stage(request("R-20261220-0024", "analyse"))
+            self.run_stage(request("R-20261220-0924", "analyse"))
         self.assertEqual(len(calls()), before, "Claude was not called")
 
     def test_9d_categories(self):
@@ -2079,11 +2089,60 @@ class Stages(unittest.TestCase):
             with self.subTest(category=category):
                 self.assertGreaterEqual(len(points), 4)
                 self.assertEqual(re.sub(rf"^- \({category}-\d+\) ", "- ", guide, flags=re.M), text, "only the numbers are added")
-                self.assertFalse([p for p in points if len(p["text"]) < 20], "a point is a full question")
+                asked, questions = stages.checklist.numbered(text, f"{category}-review", stages.checklist.REVIEW)
+                self.assertGreaterEqual(len(questions), 3)
+                self.assertEqual(re.sub(rf"^- \({category}-review-\d+\) ", "- ", asked, flags=re.M), text)
+                self.assertFalse([p for p in points + questions if len(p["text"]) < 20], "a point is a full question")
         scenario(analyse="fitsreport")
         r = self.run_stage({**request("R-20261229-0610", "analyse"), "category": "auto", "documents": []})
         self.assertEqual({p["id"].split("-")[0] for p in r["details"]["playbook"]}, {"domain", "report"})
+        self.assertFalse([p for p in r["details"]["playbook"] if "review" in p["id"]], "the design does not answer the questions of the review")
         self.assertNotIn("playbook_problems", r["details"])
+
+    def test_9s_the_checklist_of_the_review(self):
+        """The reviewer answers every point about the code, and the questions of the review. A place that is not there goes back once; after that Gate 3 says so."""
+        def review(number, mode):
+            run = f"R-20261231-06{number:02d}"
+            self.prepared(run)
+            scenario(review=mode)
+            self.assertEqual(self.run_stage(request(run, "build"))["status"], "done")
+            before = len(calls())
+            r = self.run_stage(request(run, "review"))
+            self.assertEqual(r["status"], "done", r.get("error"))
+            return r, len(calls()) - before, GH.pulls[r["pull_request"]["number"]]["body"]
+        with self.without_checks():
+            r, n, body = review(1, "done")
+            points = r["details"]["playbook"]
+            self.assertEqual((n, r["cost_usd"]), (1, 0.61), "a complete checklist costs nothing extra")
+            self.assertNotIn("playbook_problems", r["details"])
+            self.assertTrue({"domain-1", "domain-review-1"} <= {p["id"] for p in points})
+            self.assertEqual({(p["result"], *p["code"]) for p in points}, {("followed", f"{MODULE}/models/res_partner.py: ResPartner.x_check_credit")})
+            self.assertIn(f"Of {len(points)} points of the playbook, the code follows {len(points)}, 0 need no code and 0 are open.", body)
+            r, n, _ = review(2, "points-fix")
+            self.assertEqual((n, r["cost_usd"]), (2, 1.22), "one round of corrections")
+            self.assertIn("domain-1 says \"followed\" but names no place in the module that exists", calls()[-1]["argv"][1])
+            self.assertIn("--resume", calls()[-1]["argv"])
+            self.assertNotIn("playbook_problems", r["details"])
+            r, n, body = review(3, "points-bad")
+            self.assertEqual((n, len(r["details"]["playbook_problems"])), (2, 1), "it does not stop the run")
+            self.assertIn("**Not complete, look at these points yourself:**", body)
+            r, n, body = review(4, "points-open")
+            self.assertEqual(n, 1, "an open point is an answer")
+            self.assertIn("- **domain-review-1** ", body)
+            r, n, body = review(5, "points-none")
+            self.assertEqual((n, r["details"]["playbook"]), (2, []))
+            self.assertIn("no playbook checklist", body)
+
+    def test_9t_the_checklist_when_the_fixes_are_not_kept(self):
+        """The reviewer's fixes broke Gate 2 and are gone: its answers may be about code that is not there, and Gate 3 says so."""
+        run = "R-20261231-0610"
+        self.prepared(run)
+        scenario(review="breaks")
+        self.assertEqual(self.run_stage(request(run, "build"))["status"], "done")
+        r = self.run_stage(request(run, "review"))
+        self.assertEqual(r["status"], "done", r.get("error"))
+        self.assertIn("did not keep them", r["summary"])
+        self.assertIn("own fixes were not kept", r["details"]["playbook_problems"][0])
 
     def test_9i_the_table_in_the_pull_request(self):
         """Of a run whose spec has no table (approved before there was one): as before. A secret in a requirement stays out."""

@@ -102,25 +102,33 @@ def with_section(draft, rows):
     return f"{without_section(draft).rstrip()}\n\n{section(rows)}" if rows else TABLE.sub("", draft)
 
 
-def places(given, repo, module):
-    """{"AC-1": ["x_mod/models/sale.py: Sale.action_confirm"]}: the code the reviewer names per criterion, and only what is there: a file of the
-    module, no test, no link; and the name in it only when the file has that name."""
-    found = {}
+def existing(named, repo, module):
+    """["x_mod/models/sale.py: Sale.action_confirm"]: of the places the reviewer names, only what is there: a file of the module, no test, no link;
+    and the name in it only when the file has that name."""
+    found = []
     root = os.path.realpath(os.path.join(repo, module))
+    for place in [named] if isinstance(named, str) else named if isinstance(named, list) else []:
+        path, _, name = str(place or "").strip().strip("`").partition(":")
+        path = os.path.normpath(path.strip().strip("`")).replace(os.sep, "/")
+        path = path.removeprefix("repo/").removeprefix(module + "/")
+        full = os.path.join(root, path)
+        if not path or path.startswith(("..", "/", "tests/")) or os.path.realpath(full) != full or not os.path.isfile(full):
+            continue
+        name = re.sub(r"\(.*", "", name).strip().strip("`")
+        with open(full, encoding="utf-8", errors="replace") as f:
+            there = re.fullmatch(r"[A-Za-z_][\w.-]{0,150}", name) and re.search(rf"(?<!\w){re.escape(name.rsplit('.', 1)[-1])}(?!\w)", f.read())
+        shown = f"{module}/{path}" + (f": {name}" if there else "")
+        if shown not in found and len(found) < 10:
+            found.append(shown)
+    return found
+
+
+def places(given, repo, module):
+    """{"AC-1": ["x_mod/models/sale.py: Sale.action_confirm"]}: the code the reviewer names per criterion, as existing() finds it."""
+    found = {}
     for x in given if isinstance(given, list) else []:
         number = NAMED.search(str(x.get("id"))) if isinstance(x, dict) else None
-        named = (x.get("places") or []) if number else []
-        for place in [named] if isinstance(named, str) else named if isinstance(named, list) else []:
-            path, _, name = str(place or "").strip().strip("`").partition(":")
-            path = os.path.normpath(path.strip().strip("`")).replace(os.sep, "/")
-            path = path.removeprefix("repo/").removeprefix(module + "/")
-            full = os.path.join(root, path)
-            if not path or path.startswith(("..", "/", "tests/")) or os.path.realpath(full) != full or not os.path.isfile(full):
-                continue
-            name = re.sub(r"\(.*", "", name).strip().strip("`")
-            with open(full, encoding="utf-8", errors="replace") as f:
-                there = re.fullmatch(r"[A-Za-z_][\w.-]{0,150}", name) and re.search(rf"(?<!\w){re.escape(name.rsplit('.', 1)[-1])}(?!\w)", f.read())
-            shown = f"{module}/{path}" + (f": {name}" if there else "")
+        for shown in existing(x.get("places"), repo, module) if number else []:
             mine = found.setdefault(f"AC-{int(number[1])}", [])
             if shown not in mine and len(mine) < 10:
                 mine.append(shown)

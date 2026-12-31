@@ -1,10 +1,11 @@
 """
 Unit tests for the playbook checklist (runner/checklist.py). No Claude, no Odoo, no internet. How the stages use it: test_stages.py
-(test_9p and test_9q).
+(test_9p, test_9q and test_9s).
 
     docker run --rm --init --network none --entrypoint python3 -e RUNNER_DIR=/runner -v "$PWD/runner/tests:/t:ro" code-automation/runner:dev /t/test_checklist.py
 """
 import os
+import re
 import sys
 import unittest
 
@@ -91,6 +92,53 @@ class Read(unittest.TestCase):
         points = [{"id": f"x-{n}", "text": "A question?"} for n in range(1, 41)]
         problems = cl.read([{"id": "x-1", "result": "answered", "note": "Decided."}], points, True)[1]
         self.assertEqual((len(problems), problems[-1]), (21, "and 19 more"))
+
+
+class Reviewed(unittest.TestCase):
+    """The review's answers about the code."""
+    GOOD = [{"id": "report-1", "result": "followed", "note": "A menu for the sales team.", "places": ["views/menu.xml: menu_x"]},
+            {"id": "report-2", "result": "no_code", "note": "Everybody reads English."}, {"id": "report-3", "result": "open", "note": "Drafts are counted too."}]
+
+    def read(self, *changes):
+        given = [{**g, **c} for g, c in zip(self.GOOD, (*changes, {}, {}, {}))]
+        return cl.reviewed(given, POINTS, lambda places: [f"x_mod/{p}" for p in places or [] if "none" not in p])
+
+    def test_the_questions_of_the_review_get_their_own_numbers(self):
+        guide = GUIDE + "\n## Review\n\n- Is there a query\n  inside a loop?\n\n### More\n\n- Do the totals match?\n\n## Notes\n\n- No question.\n"
+        text, points = cl.numbered(guide, "report-review", cl.REVIEW)
+        self.assertEqual(points, [{"id": "report-review-1", "text": "Is there a query inside a loop?"}, {"id": "report-review-2", "text": "Do the totals match?"}])
+        self.assertEqual(re.sub(r"\(report-review-\d\) ", "", text), guide)
+        self.assertEqual(cl.numbered(text, "report")[1], POINTS, "the points of the design stay the same")
+
+    def test_a_complete_list(self):
+        rows, problems = self.read()
+        self.assertEqual(problems, [], "an open point is an answer")
+        self.assertEqual([(r["result"], r["code"]) for r in rows], [("followed", ["x_mod/views/menu.xml: menu_x"]), ("no_code", []), ("open", [])])
+
+    def test_what_is_wrong(self):
+        self.assertIn('report-1 says "followed" but names no place in the module that exists', self.read({"places": ["models/none.py"]})[1][0])
+        self.assertIn("names no place", self.read({"places": None})[1][0])
+        self.assertIn('"needs no code" but not why', self.read({}, {"note": ""})[1][0])
+        self.assertIn('"open" but not why', self.read({}, {}, {"note": "?"})[1][0])
+        for result in ("answered", "missing", None):
+            rows, problems = self.read({"result": result})
+            self.assertEqual((rows[0]["result"], rows[0]["code"], len(problems)), ("missing", [], 1), "the design's words do not count here")
+        for nothing in (None, [], "text", [{"id": "form-1", "result": "followed", "note": "Another guide."}]):
+            rows, problems = cl.reviewed(nothing, POINTS, list)
+            self.assertEqual((rows, len(problems)), ([], 1))
+        self.assertEqual(cl.reviewed(None, [], list), ([], []))
+
+    def test_the_pull_request(self):
+        self.assertEqual(cl.markdown([], []), "")
+        text = cl.markdown(*self.read({"note": "For sales | managers."}))
+        self.assertIn("the code follows 1, 1 need no code and 1 is open", text)
+        self.assertIn("- **report-3** Which records count? Drafts are counted too.", text)
+        self.assertIn("| Followed | For sales \\| managers.<br>`x_mod/views/menu.xml: menu_x` |", text)
+        self.assertNotIn("Not complete", text)
+        text = cl.markdown(*self.read({"result": "missing"}))
+        self.assertIn("Not complete, look at these points yourself:**\n\n- report-1 has no answer", text)
+        self.assertIn("2 are open", text)
+        self.assertIn("no playbook checklist", cl.markdown([], cl.reviewed(None, POINTS, list)[1]))
 
 
 class Section(unittest.TestCase):
