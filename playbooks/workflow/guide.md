@@ -13,14 +13,18 @@ enhancement).
   message, another record). What is not in the table is refused. Every state has a way out or is named as final.
 - The other ways, each a line of that table: refuse (is a reason required? may the requester correct it and submit again?),
   return, cancel (until when, by whom, what happens to what was created), reset to draft (which approval data is cleared).
-- Who approves: a group, a person named on the record, or levels by amount (limit included or not, which currency)? May
-  people approve their own request, also an administrator? What is an own request: who created it, or for whom it is?
+- Who approves: a group, a person named on the record, or levels by amount? May people approve their own request, also an
+  administrator? What is an own request: who created it, or for whom it is?
+- Approval by amount: which total (with or without tax), in which currency, and does an amount of exactly the limit need
+  approval? Does a higher amount after an approval need a new one? Amounts are compared after rounding to the currency.
 - The approver is away, has left, or nobody has the role: a substitute, a second group, or an escalation? To whom?
 - Several companies: who approves for which company?
 - What may still be changed in each state, and by whom? Does a change after approval cancel the approval?
 - Reminders and escalations: after how many days, counted from which moment, how often, to whom, and when do they stop?
 - Who is told about each decision, and how (email, or only a line in the history)? Approval too, not only refusal: the
   requester waits for both.
+- Who must not be told? The followers of a record get every message with the subtype `mail.mt_comment`, and a customer is often
+  one of them. Name the receivers of each message; "the followers" is an answer only when a customer may read it.
 - Who may still write a message on the record in each state? With standard rights only who may change the record can, so after
   submitting the requester cannot even answer a question of the approver.
 - Records that exist already: which state do they get?
@@ -43,6 +47,9 @@ enhancement).
 - A standard document (an order) that needs one more approval: standard code writes its `state` without `sudo()`, so leave that
   field alone. Keep the approval in fields of its own, protected as above, and refuse the confirmed state without it in
   `@api.constrains("state")`: that covers every way.
+- Compare amounts with `currency.compare_amounts(amount, limit) > 0`, after converting both to that currency, and never with `>`
+  or `==`: a sum of floats that shows 500.00 can be a little more, and then asks for an approval that nobody expects. One method
+  answers "does this need an approval?", and the button, the check in Python and the scheduled action all call it.
 - Own request: compare with the requester field and with `create_uid`, in Python.
 - Rights: one group per role, the higher one with `implied_ids` of the lower. Access rights and record rules per role: own
   records for requesters, the company's for approvers, a company rule for everybody. Changes only in the states that allow it
@@ -54,10 +61,13 @@ enhancement).
   state, also when two people click at the same moment: Odoo repeats the second one with the new state. Create it with
   `clean_context(self.env.context)` (from `odoo.tools`), or a `default_*` key of the caller's screen ends up in it.
 - Who has to act gets an activity: `activity_schedule` with an activity type of this module, `activity_feedback` when it is
-  done, `activity_unlink` when it is no longer needed. Schedule it as the system user, with a comment that says why:
-  `record.with_user(SUPERUSER_ID).activity_schedule(...)` (`from odoo import SUPERUSER_ID`). With `sudo()` the requester stays
-  its creator, and who created an activity may close or delete it: the approver's task is then gone. For feedback and unlink
-  the `sudo()` record is right.
+  done, `activity_unlink` when it is no longer needed. In 16.0 and 20.0 two others can close or delete the approver's task:
+  - Who created it. So schedule it as the system user, with a comment that says why:
+    `record.with_user(SUPERUSER_ID).activity_schedule(...)` (`from odoo import SUPERUSER_ID`). With `sudo()` the requester stays
+    its creator. For feedback and unlink the `sudo()` record is right.
+  - Everybody who may write the record. When somebody else than the approvers may do that while it waits, override `write` and
+    `unlink` of `mail.activity`: for activities of this module's type, only the assigned user and `self.env.su` may go on. Read
+    type and user with `sudo()`, and leave every other activity type alone.
 - The members of a group: `group.users` (16.0), `group.all_user_ids` (20.0; `user_ids` leaves out who has it through another
   group, `all_user_ids` has archived users too). Take only active users of the record's company. Nobody there: refuse to submit
   and say so.
@@ -65,8 +75,10 @@ enhancement).
   20.0. Not in 16.0: there it also lets every reader close and delete the activities of others. In 16.0 override
   `_get_mail_message_access` (return `"read"` for the operation `create` on this model) and `_get_mail_thread_data` (set
   `canPostOnReadonly`, which shows the buttons), both with `super()` for the rest.
-- Tell the requester about a decision with `message_post` and `partner_ids`. Without `partner_ids` and a subtype it is a note
-  in the history, which is emailed to nobody, also not to followers.
+- Tell people about a decision or a reminder with `message_notify(partner_ids=..., subject=..., body=...)`: it reaches only these
+  partners. It does not show in the history, so write the decision there with `_message_log(body=...)`, an internal note that is
+  sent to nobody. `message_post` with `mail.mt_comment` also goes to every follower, the customer too: use it only when the spec
+  wants that.
 - A date with a time in an email or message: `format_datetime(value, tz=user.tz)` with the user who receives it. Without `tz` a
   scheduled action uses the time zone of OdooBot, or UTC. One message per time zone when the receivers differ.
 - Reminders: an `ir.cron` in `data/` (`noupdate="1"`, `state` code, `model._cron_<what>()`); in 16.0 also `numbercall` -1 and
@@ -87,10 +99,14 @@ enhancement).
 - Around the buttons, as the API can, also as approver: `write({"state": ...})` forward and back to draft, `create` with a state,
   `with_context(default_state=...)`, the approval fields. All are refused. A copy starts in draft without approval data.
 - The same action twice: refused, and nothing is created twice. Several records at once.
-- The requester, and another user who may read the record, cannot close (`action_feedback`) or delete (`unlink`) the approver's
-  activity, with `with_user(...)`.
+- The requester, another user who may read the record, and one who may write it but is not the approver, cannot close
+  (`action_feedback`), change (`write`) or delete (`unlink`) the approver's activity, with `with_user(...)`.
 - Who may write a message in each state can, and nobody else (`message_post` with `with_user(...)`).
 - Each decision reaches the people the spec names: look at the partners of the message, for approval too.
+- Nobody else gets it: with a customer and another user as followers of the record, do every transition and the reminder, and
+  compare the receivers (`mail.notification` of the new messages) with the list in the spec.
+- Amounts: just below the limit, the limit itself, just above it, and a sum of lines that floats do not add up exactly (0.1 and
+  0.2 against 0.3). After an approval: the same amount again, and one cent more.
 - Refuse, return, cancel and reset: old approval data and activities are gone, and submitting again works.
 - The scheduled action, with `freeze_time` (`from freezegun import freeze_time`): nothing before the limit, one after it, still
   one when it runs again, none after the decision. Call the method, not the `ir.cron` record. A method that uses
@@ -109,6 +125,9 @@ enhancement).
 - Can a record get stuck: a state nobody can leave, an approver who does not exist?
 - Can a reminder go out twice or for ever?
 - Does the requester hear about every decision, and see who refused, and why?
-- Can anybody but the approver remove the approver's activity? Is every `activity_schedule` for another person done as the
-  system user?
+- Who receives each message? Follow every `message_post`, `message_notify` and mail template to its receivers: can a follower,
+  such as the customer, get something that is meant for colleagues?
+- Is every amount compared with `compare_amounts`, through one method, and is the limit itself on the side the spec says?
+- Can anybody but the approver remove the approver's activity, also who may write the record? Is every
+  `activity_schedule` for another person done as the system user?
 - Do filters, reports and other modules that use the state know the new ones?
