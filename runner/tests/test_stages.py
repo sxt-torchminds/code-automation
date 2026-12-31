@@ -1770,7 +1770,7 @@ class Stages(unittest.TestCase):
         stages.PLAYBOOKS_DIR = real if os.path.isdir(real) else os.path.join(os.path.dirname(RUNNER), "playbooks")
         self.addCleanup(setattr, stages, "PLAYBOOKS_DIR", playbooks)
         cases = (("R-20261220-0021", "20.0", "enhancement", {"enhancement.md"}, "security/ir.access.csv", "<tree> (Odoo 16"),
-                 ("R-20261220-0022", "16.0", "report", {"report.md"}, "security/ir.model.access.csv", "_commit_progress"),
+                 ("R-20261220-0085", "16.0", "report", {"report.md"}, "security/ir.model.access.csv", "_commit_progress"),
                  ("R-20261220-0025", "20.0", "form", {"form.md"}, "security/ir.access.csv", "<tree> (Odoo 16"),
                  ("R-20261220-0026", "16.0", "form", {"form.md"}, "security/ir.model.access.csv", "_commit_progress"),
                  ("R-20261220-0027", "20.0", "workflow", {"workflow.md"}, "security/ir.access.csv", "<tree> (Odoo 16"),
@@ -1779,7 +1779,7 @@ class Stages(unittest.TestCase):
                  ("R-20261220-0082", "16.0", "interface", {"interface.md"}, "security/ir.model.access.csv", "_commit_progress"),
                  ("R-20261220-0083", "20.0", "conversion", {"conversion.md"}, "security/ir.access.csv", "<tree> (Odoo 16"),
                  ("R-20261220-0084", "16.0", "conversion", {"conversion.md"}, "security/ir.model.access.csv", "_commit_progress"),
-                 ("R-20261220-0023", "20.0", "auto", {"enhancement.md", "report.md", "form.md", "workflow.md", "interface.md", "conversion.md"}, "models.Constraint", "message_ids"))
+                 ("R-20261220-0086", "20.0", "auto", {"enhancement.md", "report.md", "form.md", "workflow.md", "interface.md", "conversion.md"}, "models.Constraint", "message_ids"))
         for run, series, category, guides, has, has_not in cases:
             with self.subTest(series=series, category=category):
                 scenario(analyse="done")
@@ -1803,7 +1803,7 @@ class Stages(unittest.TestCase):
                 self.assertEqual([p for p in named if not os.path.exists(p)], [], "every example exists in this Odoo")
                 self.assertFalse([t for t in argv if t.startswith(("Edit(", "Write(")) and "rules" in t])
         # Gate 1 changed the category: the next stage gets that category's guide only
-        req = request("R-20261220-0023", "analyse", feedback=[{"gate": "gate1", "outcome": "Request changes", "comment": "x"}])
+        req = request("R-20261220-0086", "analyse", feedback=[{"gate": "gate1", "outcome": "Request changes", "comment": "x"}])
         req["category"] = "report"
         self.assertEqual(self.run_stage(req)["status"], "done")
         self.assertEqual(set(os.listdir(os.path.join(calls()[-1]["cwd"], "rules"))), {"common.md", "domain.md", "oca.md", "report.md"})
@@ -1976,6 +1976,71 @@ class Stages(unittest.TestCase):
         for n, edition in ((2, "enterprise"), (3, "community")):        # a Community client may move to Enterprise one day
             refused(f"R-20261227-012{n}", "x_ee_feature", "x_ee_feature is a module of Odoo Enterprise 20.0", edition=edition)
 
+    def test_9s_the_map_of_the_clients_system(self):
+        """A client with a map of its system gets the lookups in every stage. A client without one gets exactly what it always got."""
+        maps = os.path.join(TMP, "system-maps")
+        old, stages.SYSTEM_MAPS_DIR = stages.SYSTEM_MAPS_DIR, maps
+        self.addCleanup(setattr, stages, "SYSTEM_MAPS_DIR", old)
+        rule = f"Bash(python3 {stages.SYSTEM_MAP_SCRIPT}:*)"
+
+        def analyse(number, **more):
+            scenario(analyse="done")
+            before = len(calls())
+            r = self.run_stage({**request(f"R-20261230-09{number:02d}", "analyse"), **more})
+            made = calls()[before:]
+            if not made:
+                return r, None, None
+            with open(os.path.join(made[-1]["cwd"], "CLAUDE.md"), encoding="utf-8") as fh:
+                return r, made[-1], fh.read().replace(f"R-20261230-09{number:02d}", "RUN")
+
+        def put(client, release, owner=None):
+            folder = os.path.join(maps, client, "odoo-map")
+            write(os.path.join(folder, "client.txt"), owner or client)
+            write(os.path.join(folder, "installed.json"), json.dumps({"date": "2026-12-29", "modules": ["acme_sauce"]}))
+            write(os.path.join(folder, "odoo-index.json"), json.dumps({
+                "meta": {"release": release, "layout": "package"}, "views": [], "problems": [],
+                "modules": {"acme_sauce": {"origin": "addon", "depends": ["base"], "version": "20.0.1.0.0", "name": "Sauce", "repo": "acme-modules",
+                                           "url": "git@github.com:acme/acme-modules.git", "commit": "a" * 40, "prefix": ""}},
+                "classes": [{"cls": "P", "line": 3, "file": "acme_sauce/models.py", "model": "res.partner", "extends": True, "parents": [], "delegates": [],
+                             "registry": "model", "fields": {}, "methods": {"write": [5, True]}, "module": "acme_sauce", "origin": "addon", "loaded": True}]}))
+        r, call, plain = analyse(1)
+        self.assertEqual(r["status"], "done", r.get("error"))
+        self.assertNotIn(rule, call["argv"])
+        self.assertNotIn("The client's system", plain)
+        put("rival", "rival.20.0.1")
+        r, call, text = analyse(2)
+        self.assertEqual((text, rule in call["argv"]), (plain, False), "another client's map changes nothing, and is not spoken of")
+
+        put("acme", "acme.20.0.1")
+        r, call, text = analyse(3)
+        self.assertEqual(r["status"], "done", r.get("error"))
+        self.assertIn(rule, call["argv"])
+        self.assertFalse([a for a in call["argv"] if "system-maps" in a or "odoo_index" in a], "the agent reads the map only through the lookup")
+        self.assertIn("## The client's system: what it really runs", text)
+        self.assertNotIn("rival", text)
+        rest = text.split("\n## The client's system: what it really runs")[0].replace(
+            "- What the client's system really runs, module by module: look it up (below, \"The client's system\").\n", "")
+        self.assertEqual(rest, plain, "everything else of CLAUDE.md is as it was")
+        found = subprocess.run([sys.executable, stages.SYSTEM_MAP_SCRIPT, "method", "res.partner", "write"], cwd=call["cwd"], capture_output=True, text=True)
+        self.assertIn("acme_sauce/models.py:5 [acme-modules]  calls super", found.stdout, found.stderr)
+        for stage in ("analyse", "build", "review", "retro"):
+            self.assertIn(rule, stages.tools(stage, mapped=True))
+            self.assertNotIn(rule, stages.tools(stage))
+
+        # a name of the client's system that is not in its repository: refused before anything is spent
+        r, call, _ = analyse(4, module_name="acme_sauce")
+        self.assertEqual((r["status"], call), ("failed", None))
+        self.assertIn("acme_sauce is a module of the client's system already (release acme.20.0.1, from acme-modules)", r["error"]["message"])
+
+        # the map of another Odoo version, and another client's map in this client's folder: not used, and the agent says so
+        for number, release, owner, why in ((5, "acme.16.0.1", None, "it is a map of Odoo 16.0"), (6, "acme.20.0.1", "rival", "the map of another client")):
+            put("acme", release, owner)
+            r, call, text = analyse(number)
+            self.assertEqual((r["status"], rule in call["argv"]), ("done", False))
+            self.assertIn(why, text)
+            self.assertNotIn("rival", text)
+            self.assertFalse(os.path.exists(os.path.join(call["cwd"], "system-map.json")))
+
     def test_9h_the_list_of_requirements(self):
         """A list that is missing or wrong goes back to the agent once. After that the run goes on: Gate 1 says what is wrong."""
         def analyse(number, mode, documents=DOCUMENTS):
@@ -2132,7 +2197,8 @@ class Stages(unittest.TestCase):
             with self.subTest(checks=checks):
                 scenario(checks=checks)
                 req = request(run, "build")
-                req["request_id"] = f"{run}-build-{expected}"
+                # a new number every time: the sandbox counts on for a number it knows, until it starts again
+                req["request_id"] = f"{run}-build-{expected}-{time.time_ns()}"
                 job = {"request": req, "started_at": app.now_iso(), "runner_version": "dev (x)", "agent_checks": 0}
                 result = app.make_result(job, self.table["build"][1](job))
                 self.assertEqual(result["status"], "done", result.get("error"))

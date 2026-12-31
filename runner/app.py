@@ -1113,10 +1113,20 @@ def check_oca_refs():
             **({"error": "some repositories could not be synced or reached: " + "; ".join(problems)} if problems else {})}
 
 
+def check_system_maps():
+    """The maps of clients' systems (system-maps/README.md). None is fine; one that cannot be used is a problem."""
+    found = {c: stages.system_map.find(stages.SYSTEM_MAPS_DIR, c) for c in stages.system_map.clients(stages.SYSTEM_MAPS_DIR)}
+    problems = [f"{c}: {m['problem']}" for c, m in found.items() if m["state"] != "there"]
+    return {"ok": not problems, "clients": {c: f"{m['release']}, {m['modules']} modules, " + (
+        f"{m['installed']} installed on {m['installed_on']}" if m["installed_on"] else "no installed list") for c, m in found.items() if m["state"] == "there"} or "none",
+            **({"error": "not used: " + "; ".join(problems)} if problems else {})}
+
+
 def selftest():
     checks = {"claude": check_claude(), "github": check_github(), "egress": check_egress(), "test_db": check_database(),
               "gate2_sandbox": check_sandbox(), "odoo_versions": check_odoo_versions(),
-              "agent_settings": check_agent_settings(), "secret_scan": check_secret_scan(), "oca_refs": check_oca_refs()}
+              "agent_settings": check_agent_settings(), "secret_scan": check_secret_scan(), "oca_refs": check_oca_refs(),
+              "system_maps": check_system_maps()}
     result = {"ok": all(c["ok"] for c in checks.values()), "version": VERSION, "runner_version": RUNNER_VERSION, **checks}
     log("selftest", ok=result["ok"], **{name: c["ok"] for name, c in checks.items()})
     return result

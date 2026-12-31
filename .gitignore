@@ -3,6 +3,10 @@
 secrets/
 config/clients.json
 
+# maps of clients' systems: a client's data, never commit
+system-maps/*
+!system-maps/README.md
+
 # leftovers
 __pycache__/
 *.bak*

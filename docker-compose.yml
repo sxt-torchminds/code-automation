@@ -68,6 +68,7 @@ services:
       # secrets, so the runner starts (simulations only) before the app is set up.
       - ./secrets/github-app:/run/github-app:ro
       - refs:/refs:ro                          # the OCA library: the agent reads the client's repositories only
+      - ./system-maps:/system-maps:ro          # maps of what clients' systems run (system-maps/README.md); a run sees its client's only
     networks: [code-runner, runner-db, refs-sync]   # internal only: no direct internet
     depends_on:
       egress: { condition: service_started }

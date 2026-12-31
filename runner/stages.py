@@ -14,6 +14,7 @@ run lives in its workspace, so a gate can pause the run for days and the next st
                               by the runner before every stage
   /work/<run_id>/CLAUDE.md    the run's facts and rules for the agent, written by the runner before every stage
   /work/<run_id>/oca.json     the client's OCA repositories for the Gate 2 checks, written before every stage
+  /work/<run_id>/system-map.json  which map of the client's system the agent may look things up in; only for a client that has one
   /work/<run_id>/run.json     what the runner keeps between stages: the module name, the agent sessions and the test-first proof
 
 OCA (refs_sync.py): the shared, read-only OCA library is /refs/oca-<series>/<repo>/. The agent may read only the
@@ -100,6 +101,9 @@ CHECK_SCRIPT = os.path.join(RUNNER_DIR, "adapters", "odoo", "check.py")
 sys.path.append(os.path.dirname(CHECK_SCRIPT))
 import licences  # noqa: E402  (adapters/odoo/licences.py: which licence of a dependency a person has to look at)
 import regression  # noqa: E402  (adapters/odoo/regression.py: what the approved spec says about regression)
+import system_map  # noqa: E402  (adapters/odoo/system_map.py: the map of what a client's system really runs)
+SYSTEM_MAP_SCRIPT = os.path.join(os.path.dirname(CHECK_SCRIPT), "system_map.py")
+SYSTEM_MAPS_DIR = os.environ.get("SYSTEM_MAPS_DIR", "/system-maps")       # one folder per client, read-only (system-maps/README.md)
 RULES_DIR = os.path.join(RUNNER_DIR, "adapters", "odoo", "rules")      # common.md, domain.md, oca.md and one file per series
 CATEGORIES = ("enhancement", "report", "form", "workflow", "interface", "conversion")  # the categories a run can have (as in the contract)
 ODOO_SOURCE = os.environ.get("ODOO_SOURCE", "/usr/lib/python3/dist-packages/odoo")
@@ -156,10 +160,10 @@ def oca_dirs(commits, series=None):
     return [refs_sync.pin_path(oca_library_path(series), r, c) for r, c in commits.items()]
 
 
-def tools(stage, folders=(), ws="", only=()):
+def tools(stage, folders=(), ws="", only=(), mapped=False):
     """only: the files in repo/ the agent may write (the tests step), instead of all of them. folders: what the agent may read besides the workspace: the client's Odoo source first, then the client's OCA
     repositories and (for an Enterprise client) Odoo Enterprise. ws: the workspace, so that the read-only git commands
-    also work with the repository's full path, which agents tend to use."""
+    also work with the repository's full path, which agents tend to use. mapped: the client has a map of its system, so the lookup in it too."""
     source, *more = list(folders) or [ODOO_SOURCE]
     read = ["Read(./**)", f"Read(/{source}/**)", "Glob(./**)", f"Glob(/{source}/**)", "Grep(./**)",
             f"Grep(/{source}/**)"]
@@ -167,6 +171,8 @@ def tools(stage, folders=(), ws="", only=()):
              for command in ("log", "show", "diff", "status")]
     for folder in more:
         read += [f"Read(/{folder}/**)", f"Glob(/{folder}/**)", f"Grep(/{folder}/**)"]
+    if mapped:
+        read.append(f"Bash(python3 {SYSTEM_MAP_SCRIPT}:*)")
     if stage in ("build", "review"):
         return read + [f"{tool}(./repo/{path})" for path in (only or ["**"]) for tool in ("Edit", "Write")] + [
             f"Bash(python3 {CHECK_SCRIPT}:*)"]
@@ -278,16 +284,16 @@ def lesson_level(level):
     return {"client": "client", "global": "client"}.get(level, "project")
 
 
-def claude_argv(stage, prompt, system, kind, resume=None, folders=(), ws="", only=(), budget=None):
+def claude_argv(stage, prompt, system, kind, resume=None, folders=(), ws="", only=(), budget=None, mapped=False):
     """The Claude Code command line of one stage. folders: what the agent may read besides the workspace (see tools):
     the client's Odoo source, its own OCA repositories and, for an Enterprise client, Odoo Enterprise; nothing else. only: see
-    tools. budget: what is left of the stage's spending cap, for a second call in one stage."""
+    tools. budget: what is left of the stage's spending cap, for a second call in one stage. mapped: see tools."""
     argv = ["claude", "-p", "Read CLAUDE.md in the working directory first.\n\n" + prompt,
             "--output-format", "json", "--json-schema", json.dumps(SCHEMAS[stage]),
             "--max-budget-usd", f"{STAGE_BUDGET_USD[stage] if budget is None else budget:g}",
             "--permission-mode", "dontAsk", "--permission-prompts", "none",
             "--append-system-prompt", system, "--add-dir", *(list(folders) or [ODOO_SOURCE]),
-            "--allowedTools", *tools(stage, folders, ws, only), "--disallowedTools", *DENIED]
+            "--allowedTools", *tools(stage, folders, ws, only, mapped), "--disallowedTools", *DENIED]
     if kind == "api_key":
         argv.insert(1, "--bare")       # no local hooks or settings: every run starts the same way
     argv += ["--model", STAGE_MODEL[stage], "--effort", STAGE_EFFORT[stage]]
@@ -640,7 +646,16 @@ def make(h):
                  "enterprise": enterprise, "enterprise_commit": ent["commit"] if enterprise else "",
                  "enterprise_problem": ent["problem"], "glossary": words,
                  "folders": [odoo["source"], *oca_dirs(commits, series), *([enterprise] if enterprise else [])]}
+        facts["map"] = client_map(r, ws, series)
         write_claude_md(r, facts)
+        return facts
+
+    def client_map(r, ws, series):
+        """The map of what this client's system runs (system_map.find), or None. Only this client's: no run hears of another one's."""
+        facts = system_map.find(SYSTEM_MAPS_DIR, r["client"], series)
+        system_map.write_facts(ws, facts)
+        if facts:
+            h.log("system_map", run_id=r["run_id"], state=facts["state"], release=facts["release"], problem=facts["problem"])
         return facts
 
     def client_glossary(job, mem_path, repo):
@@ -873,7 +888,7 @@ def make(h):
 {spec_list_text(f['ws'])}- report/    technical spec drafts (ts_draft_v<n>.md), the approved spec (ts_approved.md), check logs.
 - rules/     the conventions to follow (below). Read-only.
 - Odoo {f['series']} source, read-only: {f['source']} (standard modules in {f['source']}/addons/).
-{spec_pictures(f['ws'])}
+{map_line(f)}{spec_pictures(f['ws'])}
 ## Conventions
 
 Read these before you design, write or review code:
@@ -907,9 +922,13 @@ another one (cd, ;, &&, |) is refused as a whole. Read, list and search files wi
 
 {odoo_rules(f['series'], f['source'])}
 {enterprise_rule(f)}
-{oca_section(f)}"""
+{oca_section(f)}{system_map.markdown(f['map'], f"python3 {SYSTEM_MAP_SCRIPT}", f['series'])}"""
         with open(os.path.join(f["ws"], "CLAUDE.md"), "w", encoding="utf-8") as fh:
             fh.write(text)
+
+    def map_line(f):
+        return ("- What the client's system really runs, module by module: look it up (below, \"The client's system\").\n"
+                if f["map"] and f["map"]["state"] == "there" else "")
 
     def oca_section(f):
         propose = ("- An OCA module from a repository not listed here would help? Do not depend on it and do not copy "
@@ -1014,7 +1033,7 @@ Rules:
         if budget <= 0:
             raise AgentFailed(f"Claude Code stopped: {capped}", False, spent, resume)
         argv = claude_argv(stage, prompt, instructions(r["category"], "system"), kind, resume, f["folders"],
-                           workspace(r), only, budget)
+                           workspace(r), only, budget, bool(f["map"] and f["map"]["state"] == "there"))
         timeout = max(300, round(f["deadline"] - time.monotonic()))
         h.log("agent_started", request_id=r["request_id"], stage=stage, resume=bool(resume),
               budget_usd=budget, model=STAGE_MODEL[stage], effort=STAGE_EFFORT[stage])
@@ -1641,7 +1660,11 @@ Rules:
         if os.path.lexists(os.path.join(f["repo"], name)):
             return f"the client's repository has something else called {name}, which is not an Odoo module"
         repo = next((repo for repo, entry in f["oca_library"].items() if name in (entry.get("modules") or {})), "")
-        return f"{name} is a module of OCA/{repo}, which the client runs" if repo else ""
+        if repo:
+            return f"{name} is a module of OCA/{repo}, which the client runs"
+        known = (f["map"] or {}).get("names") or {}
+        return (f"{name} is a module of the client's system already (release {f['map']['release']}, from {known[name] or 'an unknown place'}), but it is not in "
+                "the client's code repository, so this run cannot change it and a new module of that name would replace it") if name in known else ""
 
     def name_section(f, asked):
         """What the agent is told when the requester asked for a module name. Without one the prompt is as it always was."""

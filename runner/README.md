@@ -469,6 +469,24 @@ without one, so nobody noticed when it was missing. The runner now says it, and 
   when the page opens empty.
 - **Not judged:** whether the words are right or enough. Words kept as lessons ("Term: ...") work without a glossary, and do not count as one.
 
+**The map of a client's system** (`adapters/odoo/system_map.py`). A client's production has more modules than its repository: standard Odoo, OCA and older
+modules of its own that override the same methods. A map of them, made outside this framework for one release, can be put in `system-maps/<client>/`
+([system-maps/README.md](../system-maps/README.md)). It is optional: a client without one gets exactly the `CLAUDE.md` and the tools it always got.
+
+- **What the agent gets, in every stage:** nine lookups (`model`, `method`, `field`, `view`, `views`, `module`, `find`, `code`, `file`) and a section in
+  `CLAUDE.md` that says how to use them. They answer the point "Other modules" of `rules/domain.md`.
+- **Only its own client's.** The runner picks the map by the client's key, `client.txt` in it must name the same client, and its Odoo version must be the
+  client's. The run's `system-map.json` names the map; the agent cannot choose another one, and never hears that there are others.
+- **Only lookups.** The tool of a package can do more (show the first line of any file, write folders, open another map), so the agent cannot start it.
+  The copy in the image is used, never the program in the package.
+- **`code` and `file`** download from the public repositories the map names, at the release's commit, through the egress proxy and without any key or
+  token. The copies stay in the `claude_data` volume, per client. The code of a private repository cannot be read; the answer says so.
+- **A map that cannot be used** (damaged, another client's, another Odoo version) never stops a run. The agent is told, and says it in its summary; the
+  self-test names it (`system_maps`), and the log has `system_map` for every stage of a client with a map.
+- **A module name the map knows** is refused when a requester asks for it and the client's repository does not have it: it would replace that module.
+- **Not covered:** Gate 2 does not install the modules of the map, so a clash with one that is neither in the repository nor in the client's OCA list only
+  shows when a person tests. Nothing checks how old a map is, and Gate 1 has no field of its own for it.
+
 **Licence warning** (`adapters/odoo/licences.py`). A module under LGPL-3 (what the rules give a new one) or a proprietary licence that depends on an
 AGPL-3 module may have to be under AGPL-3 too. The framework finds this in the manifests and tells a person; it never decides, and nothing fails.
 
@@ -534,6 +552,10 @@ The licence warning: the table, the way through other modules, and what Gate 2 r
 the stages' tests (`Stages.test_9j`, `9k`, `7`):
 
     docker run --rm --init --network none --entrypoint python3 -e RUNNER_DIR=/runner -v "$PWD/runner/tests:/t:ro" code-automation/runner:dev /t/test_licences.py
+
+The map of a client's system, with a small map made on the spot (seconds):
+
+    docker run --rm --init --network none --entrypoint python3 -e RUNNER_DIR=/runner -v "$PWD/runner/tests:/t:ro" code-automation/runner:dev /t/test_system_map.py
 
 The conventions check, on small good and bad modules and on some of Odoo's own (under a minute):
 
