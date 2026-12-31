@@ -123,7 +123,7 @@ where they differ; those stay as the record of the state before the setup.
 | 3: mini PC | Done | Git, Python 3.13.17, `.wslconfig` with 24 GB (Docker has 23.5 GiB). Windows Update's active hours not looked at |
 | 4: n8n | Done, except the new tunnel token | The compose file of Phase 4, n8n 3.7.4, cloudflared 2026.12.2, volume `n8n-docker_n8n_data`, network `code-runner` (internal), the same encryption key as before. The public address answers |
 | 5: runner | Done | All six services up; n8n reaches the runner; `git status` clean. The server's own GitHub App is on selected repositories, with the right webhook address. The self-test was not run again |
-| 6: workflows | Done, except the API key's rights | The six workflows are published and equal to the repository, apart from the client list in the intake form, which is meant to differ. The old six are archived. Tables and settings are complete; the only client is `test-client` |
+| 6: workflows | Done; `deploy.py` needs the version of 2026-12-31 (see below) | The six workflows are published and equal to the repository, apart from the client list in the intake form, which is meant to differ. The old six are archived. Tables and settings are complete; the only client is `test-client` |
 | 7: tests | Partly done | A free run (`sim-pass`) and a live run (USD 4.81, 25 agent minutes) passed all five gates; the merge of the live run was seen on GitHub. A second live run was building. The PC restart is not tested |
 | 8: real use | Not started | No real client. The daily backup is already set up |
 
@@ -131,9 +131,10 @@ where they differ; those stay as the record of the state before the setup.
 
 - [ ] **New tunnel token.** The token in `.env` is still the one from the old compose file. Replace it in Cloudflare, put the new one in
   `n8n-docker\.env`, and run `docker compose up -d`. The public address is offline for a moment, so not while someone answers a gate
-- [ ] **n8n API key.** `GET /credentials` answers 403 for the key in `secrets\n8n_api_key`, so `deploy.py` stops at the credentials, before
-  the workflows. Give the key the credential rights, or make a new one as the owner. The n8n credential *n8n API* holds this key too: change
-  both. Then `deploy.py --check` must run to its last line
+- [ ] **n8n API key.** The key in `secrets\n8n_api_key` belongs to `user1`, a Member, and n8n lets only owners and admins list credentials
+  (403), so `deploy.py` stopped there, before the workflows. Repaired in `deploy.py` on 2026-12-31: it lists them with the n8n CLI, so the
+  key can stay. Tested on the laptop with a simulated Member key, in check mode. Still to do on the server: fetch this version, then
+  `deploy.py --check` must run to its last line. A completely new workflow or credential may still need the owner once
 
 ### To check or decide
 

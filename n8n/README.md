@@ -531,7 +531,7 @@ python n8n/deploy.py --target server --url https://<n8n address> --container <n8
 ```
 
 `deploy.py` needs an n8n API key in `secrets/n8n_api_key` (n8n: Settings > n8n API) and docker access to the n8n
-container. It is safe to run again: it only adds what is missing (tables, columns, settings values, credentials),
+container. A Member's key is enough when that user can edit the CA workflows. It is safe to run again: it only adds what is missing (tables, columns, settings values, credentials),
 never drops or overwrites, and it refuses to replace CA – code run while a run waits in it (`--force` overrides).
 Credentials keep fixed IDs; their values come from `secrets/` and are never printed. The three original credentials
 (`Code runner`, `Gate mail`, `Gate decision`) are created by hand once per instance, so the server has its own IDs for
