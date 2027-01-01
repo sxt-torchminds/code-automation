@@ -183,6 +183,7 @@ DENIED = ["Read(//run/**)", "Read(//proc/**)", "Read(//etc/**)", "Read(//home/**
           "Read(//var/**)", "Read(//root/**)", "Edit(./repo/.git/**)", "Write(./repo/.git/**)", "WebFetch", "WebSearch",
           "Task", "NotebookEdit"]
 
+MAX_PERSON_CHECKS = 20             # what the review leaves for a person to test, shown at Gate 4
 QUESTIONS = {"type": "array", "items": {"type": "string", "maxLength": 2000}, "maxItems": 30}
 SCHEMAS = {
     "analyse": {"type": "object", "additionalProperties": False, "required": ["status", "summary"], "properties": {
@@ -212,11 +213,15 @@ SCHEMAS = {
         "explained": {"type": "array", "maxItems": 50, "items": {
             "type": "object", "required": ["id", "reason"], "properties": {
                 "id": {"type": "string"}, "reason": {"type": "string", "maxLength": 1000}}}}}},
-    "review": {"type": "object", "additionalProperties": False, "required": ["status", "summary", "report"],
+    "review": {"type": "object", "additionalProperties": False, "required": ["status", "summary", "report", "person_checks"],
                "properties": {"status": {"enum": ["done", "needs_input"]}, "summary": {"type": "string", "maxLength": 4000},
                               "questions": QUESTIONS, "report": {"type": "string"},
+                              "person_checks": {"type": "array", "maxItems": MAX_PERSON_CHECKS, "items": {"type": "string", "maxLength": 500}},
                               "code": {"type": "array", "maxItems": 100, "items": {"type": "object", "required": ["id", "places"], "properties": {
-                                  "id": {"type": "string"}, "places": {"type": "array", "maxItems": 10, "items": {"type": "string"}}}}}}},
+                                  "id": {"type": "string"}, "places": {"type": "array", "maxItems": 10, "items": {"type": "string"}}}}},
+                              "playbook": {"type": "array", "maxItems": 200, "items": {"type": "object", "required": ["id", "result", "note"], "properties": {
+                                  "id": {"type": "string"}, "result": {"enum": ["followed", "no_code", "open"]}, "note": {"type": "string", "maxLength": 1000},
+                                  "places": {"type": "array", "maxItems": 10, "items": {"type": "string"}}}}}}},
     "retro": {"type": "object", "additionalProperties": False, "required": ["status", "summary"], "properties": {
         "status": {"enum": ["done", "needs_input"]}, "summary": {"type": "string", "maxLength": 4000},
         "questions": QUESTIONS, "ts_asbuilt": {"type": "string"}, "release_notes": {"type": "string"},
@@ -835,7 +840,8 @@ def make(h):
         the ones for every Odoo version, how to settle the client's business (words, objects, rules), where to look for
         OCA modules, and the guide of the run's category (while the category is still open, every category's). Rewritten
         before every stage: Gate 1 may change the category. The points to settle in the design get their numbers here (checklist.py),
-        and f["points"] keeps them: {"domain" or the category: [{"id", "text"}]}.
+        and f["points"] keeps them: {"domain" or the category: [{"id", "text"}]}. For the review, the questions under "Review" get one too, and
+        are in f["points"] after them; no other stage has to answer those.
         Returns the lines that present them in CLAUDE.md."""
         folder = os.path.join(f["ws"], "rules")
         shutil.rmtree(folder, ignore_errors=True)
@@ -843,20 +849,25 @@ def make(h):
         lines = []
         f["points"] = {}
 
+        def points_of(text, name):
+            text, f["points"][name] = checklist.numbered(text, name)
+            if r["stage"] == "review":
+                text, questions = checklist.numbered(text, f"{name}-review", checklist.REVIEW)
+                f["points"][name] += questions
+            return text
+
         def add(name, text, what):
             with open(os.path.join(folder, name), "w", encoding="utf-8") as fh:
                 fh.write(text)
             lines.append(f"- rules/{name}: {what}")
 
         add("common.md", read_rules(os.path.join(RULES_DIR, "common.md")), "conventions for every Odoo version")
-        text, f["points"]["domain"] = checklist.numbered(read_rules(os.path.join(RULES_DIR, "domain.md")), "domain")
-        add("domain.md", text, "the client's words, and the business questions to settle before the code")
+        add("domain.md", points_of(read_rules(os.path.join(RULES_DIR, "domain.md")), "domain"), "the client's words, and the business questions to settle before the code")
         add("oca.md", read_rules(os.path.join(RULES_DIR, "oca.md")), "where to look for an OCA module first")
         for category in ([r["category"]] if r["category"] in CATEGORIES else CATEGORIES):
             path = os.path.join(PLAYBOOKS_DIR, category, "guide.md")
             if os.path.isfile(path):
-                text, f["points"][category] = checklist.numbered(read_rules(path), category)
-                add(f"{category}.md", text, f"what to settle, build, test and review for category {category}")
+                add(f"{category}.md", points_of(read_rules(path), category), f"what to settle, build, test and review for category {category}")
         return "\n".join(lines)
 
     def spec_list_text(ws):
@@ -1569,7 +1580,7 @@ Rules:
         body = (f"**Run {r['run_id']}** · {r['project']} · client {r['client']} · category {r['category']}\n\n"
                 f"{summary}\n\n## Gate 2: automated checks\n\n{checks_table(checks)}\n\n{traceability.markdown(f.get('traced') or [])}{proof_markdown(f)}"
                 f"{oca_markdown(f)}{licences.markdown(f.get('licenses') or [])}"
-                f"## AI review\n\n{review_report or 'No findings.'}\n\n"
+                f"## AI review\n\n{review_report or 'No findings.'}\n\n{checklist.markdown(*f.get('reviewed') or ([], []))}"
                 f"<details><summary>Technical specification (approved at Gate 1)</summary>\n\n{ts[:40000]}\n\n</details>\n\n"
                 "---\nOpened by the code-automation runner. Review here, as a developer other than the requester: "
                 "**Approve** in a review, then **Merge**; or **Request changes**. That decides Gate 3 of the run. A commit "
@@ -1697,6 +1708,22 @@ Rules:
         if not re.search(rf"(?<![a-z0-9_]){re.escape(name)}(?![a-z0-9_])", str(answer.get("ts_draft") or "")):
             return f"The specification does not name the module `{name}`. Name it there too: people approve the text."
         return ""
+
+    def reviewed_of(r, f, answer):
+        """(rows, problems) of the reviewer's answers to the playbook checklist (checklist.py)."""
+        if answer["status"] != "done":
+            return [], []
+        return checklist.reviewed(answer.get("playbook"), f["points"]["domain"] + f["points"].get(r["category"], []),
+                                  lambda named: traceability.existing(named, f["repo"], f["module"]))
+
+    def person_checks(answer):
+        """What the reviewer says only a person can check, for Gate 4: {"person_checks": [text]}. {} when it gave no list, which is not the same as
+        an empty one (nothing to check)."""
+        given = answer.get("person_checks")
+        if not isinstance(given, list):
+            return {}
+        texts = [" ".join(x.split())[:500] for x in given if isinstance(x, str)]
+        return {"person_checks": [x for x in dict.fromkeys(texts) if x][:MAX_PERSON_CHECKS]}
 
     def analyse(job):
         r = job["request"]
@@ -1842,6 +1869,14 @@ Rules:
         answer, session, cost = agent(job, "review", instructions(r["category"], "review") + from_people(inp, "review") + (
             "\n\n## No test that failed first\n\nThe build gave these reasons. Say in your report whether each one is right:\n\n"
             + "\n".join(reasons) if reasons else ""), f)
+        points, unsettled = reviewed_of(r, f, answer)
+        if unsettled:                                   # one round of corrections, before the checks run on what the reviewer leaves behind
+            h.log("review_corrections", run_id=r["run_id"], playbook=unsettled[:10])
+            answer, session, cost = agent(job, "review", "\n\n".join([
+                "The playbook checklist (the field playbook) of your review is not complete:", "\n".join(f"- {x}" for x in unsettled),
+                "Look at the code for each of these points, and correct the list. When the code does not follow a point, repair it as the review asks, or say "
+                "\"open\" with the reason.", "Return the whole answer again, report and code included, and change nothing else in them."]), f, session)
+            points, unsettled = reviewed_of(r, f, answer)
         if answer["status"] == "needs_input":
             return asked(answer, session, cost)
         report = (answer.get("report") or "").strip()
@@ -1868,10 +1903,16 @@ Rules:
         proof = {k: c for x in f.get("proof") or [] for k, c in x["criteria"].items()}
         f["traced"] = traceability.complete(state(f["ws"]).get("requirements") or [], proof,
                                             traceability.places(answer.get("code"), f["repo"], f["module"]))
+        if kept is False and points:                    # the reviewer's fixes are gone, so its answers are about code that is not there
+            unsettled = ["the reviewer's own fixes were not kept, so answers that rest on them are no longer right", *unsettled]
+            for x in points:
+                x["code"] = traceability.existing(x["code"], f["repo"], f["module"])
+        f["reviewed"] = points, unsettled
         pr = open_pull_request(job, f, answer["summary"], checks, report)
         used = oca_details(f)                      # the retro names them for the deployment
         state(f["ws"], needs={"oca": used.get("oca_dependencies", []), "enterprise": used.get("enterprise_dependencies", [])})
-        details = {**used, **({"traceability": f["traced"]} if f["traced"] else {})}
+        details = {**used, **({"traceability": f["traced"]} if f["traced"] else {}), **({"playbook": points} if points or unsettled else {}),
+                   **({"playbook_problems": unsettled} if unsettled else {}), **person_checks(answer)}
         done = {None: "", True: "The runner committed the reviewer's fixes. ",
                 False: "The reviewer's fixes broke Gate 2, so the runner did not keep them. "}[kept]
         return {"status": "done", "summary": f"{answer['summary']} {done}Pull request #{pr['number']} is open."[:4000],

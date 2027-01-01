@@ -25,8 +25,26 @@ commit; the runner does.
 Your summary is shown to the approver and opens the pull request description: say what you found and
 changed, in plain words. Do not mention committing, pushing or the pull request; the runner adds those facts.
 
+Each point under "Settle in the design" and each question under "Review" in rules/domain.md and the category's guide has a number, such as
+(domain-1), (report-3) or (report-review-1). Return **playbook**, with one entry for every number of both files. The approved spec's table "Playbook
+checklist" says what was decided about the points of the design; here you say what the code does. The runner checks that none is missing.
+   - `id`: the number (report-3)
+   - `result`: "followed" when the code does what the point and the approved spec ask; "no_code" when there is nothing to build for it: standard
+     Odoo does it already, or the point has no meaning for this work; "open" when the code does not follow it, or you cannot tell
+   - `note`: one or two short sentences on what you saw in the code, not what the spec promises. No code: why. Open: what is missing, and what a person has to
+     decide. A question about something that must not happen is "followed" when it does not: say what prevents it
+   - `places`: for "followed", the one to three places in the module that show it, written as in `code` below. A test is not a place
+Look at the code for each answer. Repair what is not followed when that is a small, safe change; then it is "followed". Otherwise it is "open" and also in
+your report. The approver sees every open point, so an honest "open" is better than a wrong "followed".
+
 Return status "done" with report: a Markdown list of findings, each marked fixed or left open with the reason.
 The report becomes part of the pull request description.
+
+Also return person_checks: what the automatic checks cannot show and a person has to test before the release, such as an email in a real mailbox, a
+printed PDF next to its sample, the buttons as each role sees them, the other system's real answers, or a trial with the client's real files. The
+category's guide names such things, and so do the requirements in the approved spec that are checked in another way than by a test. One short sentence
+each, which says what to do and what must be seen, in words that a person who does not read code understands. Only what this change touches; an empty
+list when nothing is left. The person who records the test result at Gate 4 sees this list, so give it also when your report names the same things.
 
 Also return code: for every AC-n of the spec, the one to three places that make it work, as `path in the module: Class.method`,
 `path: field name` or `path: XML ID` (`models/sale_order.py: SaleOrder.action_confirm`). The runner puts them next to the requirement and

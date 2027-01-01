@@ -29,6 +29,7 @@ LARGE_SPEC_MARK = "[large-spec]"   # test hook: a project name containing this g
 OCA_MARK = "[oca]"                 # test hook: analyse proposes OCA repositories for Gate 1 (one checked, one not)
 NO_LIST_MARK = "[no-list]"                    # test hook: analyse returns no list of requirements and nothing about the glossary, as older runners
 WRONG_LIST_MARK = "[wrong-list]"              # test hook: the list still has mistakes after the round of corrections
+REVIEW_GAPS_MARK = "[review-gaps]"            # test hook: the review's playbook checklist still has gaps after the round of corrections
 AGPL_MARK = "[agpl]"                # test hook: the module is under AGPL-3 (otherwise LGPL-3), so its OCA dependencies need no licence warning
 THERE_MARK = "[there]"             # test hook: the client's repository has the module that the requester named
 NAMES_TAKEN = {"sale": "a module of standard Odoo 20.0", "helpdesk": "a module of Odoo Enterprise 20.0"}      # test hook: names analyse refuses, as a real one does
@@ -131,6 +132,10 @@ PLAYBOOK = """## Settle in the design (analyse)
 - Which standard model is the business object already?
 - Who may see and use it, and does it differ per company?
 - Does it change data that is already stored?
+
+## Review
+
+- Can any path go around a rule that must always hold?
 """
 
 
@@ -145,6 +150,25 @@ def playbook(request):
     if WRONG_LIST_MARK in project:
         given = given[1:]
     return checklist.read(given, checklist.numbered(PLAYBOOK, "domain")[1], True)
+
+
+PERSON_CHECKS = ["Open the order as a salesperson and as a manager: only the manager sees the button \"Override\".",
+                 "Print the order as a PDF and compare it with the client's sample."]
+
+
+def reviewed(request):
+    """(rows, problems) of the review's answers to the same points and to one question of the review (checklist.py)."""
+    project, module = request.get("project", ""), module_of(request)
+    if NO_LIST_MARK in project:
+        return [], []
+    points = checklist.numbered(PLAYBOOK, "domain")[1] + checklist.numbered(PLAYBOOK, "domain-review", checklist.REVIEW)[1]
+    given = [{"id": "domain-1", "result": "followed", "note": "The module extends sale.order.", "places": [f"{module}/models/sale_order.py: SaleOrder"]},
+             {"id": "domain-2", "result": "followed", "note": "The override checks the group.", "places": [f"{module}/models/sale_order.py: SaleOrder._check_credit_limit"]},
+             {"id": "domain-3", "result": "no_code", "note": "The new field starts empty."},
+             {"id": "domain-review-1", "result": "open", "note": "An import writes the state directly. A person has to decide whether that is allowed."}]
+    if REVIEW_GAPS_MARK in project:
+        given = [{**given[0], "places": []}, *given[2:]]
+    return checklist.reviewed(given, points, lambda places: list(places or []))
 
 
 def failed(stage, message, retryable=False):
@@ -345,6 +369,7 @@ def review(request, outcome, code_repo):
     proof = {f"AC-{i}": {"tests": {f"TestCreditLimit.test_ac{i}_{name}": "AssertionError"}} for i, name in ((1, "blocked"), (2, "override_by_manager"), (3, "standard"))}
     traced = traceability.complete(rows, proof, {"AC-1": [f"{module}/models/sale_order.py: SaleOrder.action_confirm"],
                                                  "AC-2": [f"{module}/models/sale_order.py: SaleOrder._check_credit_limit"]})
+    points, unsettled = reviewed(request)
     return {"status": "done", "branch": f"run/{request['run_id']}", "commit": sim_commit(request["request_id"]),
             "summary": "Review passed; 2 findings fixed; pull request opened (simulated: the link opens the "
                        "repository's pull request list).",
@@ -354,6 +379,8 @@ def review(request, outcome, code_repo):
                        "coverage": {"ok": True, "summary": "93% (80% needed)"}},
             "report": "## Review\n\n- Missing translation of the error message: fixed.\n- Unused import: removed.",
             "details": {"simulated": True, "findings_fixed": 2, "license_warnings": licence_warnings(request), **({"traceability": traced} if traced else {}),
+                        **({"playbook": points} if points else {}), **({"playbook_problems": unsettled} if unsettled else {}),
+                        **({} if NO_LIST_MARK in request.get("project", "") else {"person_checks": PERSON_CHECKS}),
                         **({"oca_dependencies": oca_dependencies(request)} if oca_dependencies(request) else {})}}
 
 

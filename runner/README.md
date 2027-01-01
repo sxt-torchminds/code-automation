@@ -10,7 +10,7 @@ n8n calls it over HTTP inside Docker (`http://runner:8000`); no port is publishe
 | `app.py` | Small web service, Python standard library only (endpoints below) |
 | `stages.py` | The real stages: analyse, build, review, retro (Claude Code, headless) and remember |
 | `deployment.py` | What a person needs to bring a merged change to production, and what is filed below the as-built spec (below, Deployment) |
-| `checklist.py` | The playbook checklist: every point a design has to settle has an answer (below, The playbook checklist) |
+| `checklist.py` | The playbook checklist: every point a design has to settle has an answer, and the review says where the code follows it (below, The playbook checklist) |
 | `traceability.py` | The table from the customer's requirements to criteria, tests and code (below, From requirement to test) |
 | `prompts/` | Built-in instructions for each stage, used where `playbooks/<category>/` has none ([prompts/README.md](prompts/README.md)) |
 | `check_server.py` | The Gate 2 sandboxes (services `odoo-check` for 20.0, `odoo-check-16` for 16.0): run `adapters/odoo/check.py` on a copy of the files, away from every secret and every run's workspace |
@@ -279,6 +279,21 @@ left out.
 - **A new draft without answers** never keeps the table of the draft before, when the agent copied it along. A checklist that the agent wrote into the draft
   itself stays.
 - **What it does not prove:** that an answer is right or complete. The person at Gate 1 judges that.
+
+**The same checklist in the review.** The reviewer answers every point again, now about the code, and every question under "Review" in the same two files, numbered
+(report-review-1) for this stage only.
+
+1. **Each answer** is followed, with one to three places in the module; needs no code, with the reason; or open, with what a person has to decide.
+2. **The runner checks** that no point is missing and that a followed point names a place that exists: a file of the module, not a test. What is missing goes back to
+   the reviewer once, in the same session and before the last Gate 2 checks, so that a repair is checked too.
+3. **Gate 3** lists the points that are open or have no answer (`details.playbook`, `details.playbook_problems`). The pull request and the run report have every point.
+   An open point does not stop the run, as a person decides there.
+
+- **When the reviewer's fixes are not kept** (they broke Gate 2), the checklist says so, and code that is gone is taken out of it.
+- **What it does not prove:** that the code at that place does what the point asks. The developer who reviews the pull request judges that.
+
+**What a person must check.** The review also returns what the automatic checks cannot show (`details.person_checks`): an email in a real mailbox, a printed PDF, the
+buttons as each role sees them, the other system, a trial with real files. Gate 4 lists it above the answer, so that it is tested before somebody records Released.
 
 **From requirement to test** (`traceability.py`). Every change can be followed from a requirement of the customer's document to the criteria, tests and
 code that answer it.
@@ -586,7 +601,7 @@ What a deployment needs and what is filed below the as-built spec, in a throwawa
 
     docker run --rm --init --network none --entrypoint python3 -e RUNNER_DIR=/runner -v "$PWD/runner/tests:/t:ro" code-automation/runner:dev /t/test_deployment.py
 
-The playbook checklist, in a throwaway container (seconds). How the stages use it: `Stages.test_9p`, `9q`:
+The playbook checklist, in a throwaway container (seconds). How the stages use it: `Stages.test_9p`, `9q`, `9s`:
 
     docker run --rm --init --network none --entrypoint python3 -e RUNNER_DIR=/runner -v "$PWD/runner/tests:/t:ro" code-automation/runner:dev /t/test_checklist.py
 

@@ -61,6 +61,10 @@ Absent or empty means no OCA, exactly as before.
   criterion. A result without them is from a run without a specification document, or from before there was a list.
 - `analyse` returns `details.playbook` (`[{id, text, result, note}]`): the points the playbook tells the design to settle, each `answered`, `asked`,
   `not_applicable` or `missing`, and `details.playbook_problems` when the checklist is still not complete. A result without them is from before there was one.
+- `review` returns the same two fields about the code (`[{id, text, result, note, code}]`): each point, and each question under "Review" (`report-review-1`), is
+  `followed`, `no_code`, `open` or `missing`; `code` holds the places the reviewer names that exist in the module. It never makes a stage fail.
+- `review` returns `details.person_checks` (`[text]`): what the automatic checks cannot show and a person has to test before the release. Gate 4 lists it. An
+  empty list means nothing to test beyond the usual UAT; a result without it is from before there was one.
 - `analyse`, `build` and `review` return `details.license_warnings` (`[{module, license, from, via, own, problem, before, text}]`): the dependencies whose
   licence a person has to look at, with the sentence people read in `text`. It never makes a stage fail. An empty list means nothing to say; a
   result without it is from before the runner looked, or from a draft that names no dependencies. `analyse` also returns the module's `license`, and each

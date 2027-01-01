@@ -56,7 +56,7 @@ PART = {
         "4d_lessons_carry_the_local_date", "5_refusals", "6_model_settings", "7b_a_commit_that_cannot_be_had", "9_oca_library",
         "9f_time_for_the_checks", "9i_the_table_in_the_pull_request", "9j_licences_at_gate1", "9k_licences_of_the_change",
         "9l_the_clients_glossary", "9m_the_module_name", "9p_the_playbook_checklist", "9q_the_points_of_the_real_playbooks", "9r_a_copied_draft_loses_the_old_tables",
-        "9n_a_module_name_of_oca_or_enterprise", "9s_the_map_of_the_clients_system")),
+        "9n_a_module_name_of_oca_or_enterprise", "9v_the_map_of_the_clients_system")),
         "TestFirst.test_h_an_interruption_does_not_repeat_the_tests_step",
         *(f"TokenEnds.test_{n}" for n in (
             "a_an_old_token_at_the_start", "b_steps_longer_than_a_tokens_life", "c_between_the_push_and_the_pull_request", "d_the_lessons",

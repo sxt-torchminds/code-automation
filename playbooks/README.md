@@ -16,6 +16,9 @@ What the spec must contain, the reviewer's questions and how to test belong in `
 **Each list item under `## Settle in the design (analyse)` is a point the agent must answer.** The runner numbers them and sends a design back that skips one
 (`runner/checklist.py`). So write one subject per item, as a full question: "In which languages must the report exist?" and not "Languages?".
 
+**The review answers the same points again, about the code, and each list item under `## Review`.** For each it names the place in the code, says why none is needed,
+or leaves it open for a person. So write a review question that can be answered by looking at the code.
+
 ## The categories
 
 | Category | The work |
