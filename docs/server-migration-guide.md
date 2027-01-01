@@ -29,6 +29,7 @@ This guide holds no password, token or key. Never write one into it.
 - [Phase 8: start real use](#phase-8-start-real-use)
 - [Going back](#going-back)
 - [Add the map of a client's system](#add-the-map-of-a-clients-system)
+- [Update to the version of 2027-01-01](#update-to-the-version-of-2027-01-01)
 - [Later updates and backups](#later-updates-and-backups)
 - [What was tested and what was not](#what-was-tested-and-what-was-not)
 
@@ -605,8 +606,8 @@ Never start n8n with an older version than the one that last used the database.
 Written and tested on the laptop on 2026-12-31. **Not done on the server.** A map tells the agent which modules a client really runs and what they
 override (`system-maps\README.md`). It needs the version of the framework that can read maps, and a restart of the runner.
 
-The branch is `system-map-2026-12-31`: `main` up to commit `63cf14c`, plus the map. It does not hold pull request 8 (the review answers the playbook
-checklist), which was merged into GitHub's `main` before it was tested together with the map. Use `main` again as soon as both are in it.
+Since 2027-01-01 the map is in GitHub's `main`, together with pull requests 8, 9 and 10. The branch `system-map-2026-12-31` is no longer needed. On a server
+that runs an older version, do [Update to the version of 2027-01-01](#update-to-the-version-of-2027-01-01) first, then only steps 2 to 4 below.
 
 **Before you start:** no run is at work, and nothing is being built. The runner restarts in step 3, and that interrupts a stage. In
 `C:\Users\Torchminds\code-automation`:
@@ -622,7 +623,7 @@ It must say `"running": 0, "queued": 0`. Write down the version in `.env` (`FRAM
    ```powershell
    git status
    git fetch origin
-   git checkout --detach origin/system-map-2026-12-31
+   git checkout --detach origin/main
    git log -1 --oneline
    ```
 
@@ -646,11 +647,58 @@ It must say `"running": 0, "queued": 0`. Write down the version in `.env` (`FRAM
 **Do not follow the package's own steps** (a folder `odoo-map` next to the compose file, `setup_odoo_map.py --make-key`). They tell every client's runs
 about this client, and the key they make cannot work: the runner has no SSH, and only HTTPS gets out.
 
-- **n8n:** nothing to deploy. The workflows of this version are the same as those of `4ed27cc`.
+- **n8n:** the map itself needs nothing there. The version of 2027-01-01 has new workflows (see its section).
 - **When a run uses it:** only when a client with exactly this key, and with the Odoo version of the map, is added in n8n. Until then the map lies there
   unused, and every other client's runs are as before.
 - **Way back:** `git checkout --detach <old commit>`, the old `FRAMEWORK_VERSION` in `.env`, `docker compose up -d`. The old images are still there under
   their version. To stop using only the map, take its folder away; no restart is needed.
+
+## Update to the version of 2027-01-01
+
+Tested on the laptop, not done on the server. New: the review answers the playbook checklist (Gate 3 and the run report show it), Gate 4 lists what a person must
+check, and the Workflow playbook says more about messages and amounts. **The runner and the workflows both change**, so do all steps. The compose file, `.env` (apart from
+the version), the secrets, the data tables and the settings stay as they are.
+
+**Before you start:** no run is at work or waiting at a gate (n8n, Executions), and nothing is being built:
+
+```powershell
+cd C:\Users\Torchminds\code-automation
+docker compose exec runner curl -s http://localhost:8000/health
+git log -1 --oneline
+```
+
+It must say `"running": 0, "queued": 0`. Write down the commit: it is the way back. Make a backup of n8n ([below](#later-updates-and-backups)).
+
+1. Fetch the version. `git status` must be clean first:
+
+   ```powershell
+   git status
+   git fetch origin
+   git checkout --detach origin/main
+   git log -1 --oneline
+   ```
+
+2. In `.env`, set `FRAMEWORK_VERSION` to the short commit that step 1 showed. Then, without `docker-compose.local.yml`:
+
+   ```powershell
+   docker compose up -d --build
+   docker compose ps
+   docker compose exec runner python3 /runner/app.py selftest
+   ```
+
+   Every part of the self-test says `"ok": true`. It asks Claude one short question (about USD 0.02).
+3. The workflows. First only look, then deploy:
+
+   ```powershell
+   python n8n/deploy.py --target server --url http://127.0.0.1:5678 --container n8n-docker-n8n-1 --check
+   python n8n/deploy.py --target server --url http://127.0.0.1:5678 --container n8n-docker-n8n-1
+   ```
+
+   The last line is `Done.` It refuses while a run waits in CA – code run: let that run end first, and do not use `--force`.
+4. A free run with sample results (Phase 7, step 1). Gate 3 shows *Playbook checklist of the review*, and Gate 4 shows *A person must check*.
+
+**Way back:** `git checkout --detach <old commit>`, the old `FRAMEWORK_VERSION` in `.env`, `docker compose up -d`, then `deploy.py` again. The old images are still there
+under their version.
 
 ## Later updates and backups
 
